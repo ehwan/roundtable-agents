@@ -14,6 +14,16 @@ Runtime transcript summaries and formatted status lines follow the session's act
 
 Warnings emit once at 80% of each numeric budget. Optional per-sub-CLI token caps (`--token-budget claude:50000:strict` or `[token_budgets.*]`) block the next call once reported usage reaches the cap; host conversation tokens are reported as unmeasured.
 
+## Workflow Recipes (`--recipe`)
+
+Built-in Tier 1 recipes bundle common read-only workflows for `meeting.sh init --recipe <name>` and `config.sh show --recipe <name>`. Precedence is `CLI flags > --recipe > environment variables > repo .roundtable.toml > user config.toml > profile/defaults`, while preserving all repository trust and budget clamping rules.
+
+| Recipe | Overrides | Summary |
+| --- | --- | --- |
+| `review` | `defaults.mode = "review"` | Standalone independent review against `HEAD` by default (includes uncommitted and untracked files in Git; pass `--base <ref>` for a branch diff). |
+| `plan` | `defaults.mode = "plan"` | Read-only design and architecture alignment ending in a `DECISION` with proposed `allowed_paths`. |
+| `brainstorm` | `defaults.mode = "discuss"`, `defaults.profile = "fast"` | Fast read-only discussion reusing the `fast` 8-call discussion cap for exploring options and trade-offs. |
+
 ---
 
 ## 1. Environment & Installation Wrappers
@@ -144,14 +154,15 @@ repo: /path/to/repo/.roundtable.toml (missing)
 
 ### `config show`
 
-Show explicit overrides or the full resolved effective configuration with source labels (`default`, `profile`, `user`, `repo`, `env`, `flag`).
+Show explicit overrides or the full resolved effective configuration with source labels (`default`, `profile`, `user`, `repo`, `env`, `recipe`, `flag`).
 
-Use `--setup` for a read-only preview of profile, mode, language, and isolation. It defaults to the current project's root and prints sources for the displayed settings. With `--json`, the response also includes each option's choices and a `first_run` boolean based on the absence of saved meeting metadata for the project under the active state root. The preview uses the same repo config trust rules as `meeting.sh init`. Pass `--no-repo-config` to skip the repo layer; `--trust-repo-config` opts into allowed trusted overrides.
+Use `--setup` for a read-only preview of profile, mode, language, and isolation. It defaults to the current project's root and prints sources for the displayed settings. Pass `--recipe review|plan|brainstorm` to preview the exact settings resolved for that recipe. With `--json`, the response also includes `recipe`, each option's choices, and a `first_run` boolean based on the absence of saved meeting metadata for the project under the active state root. The preview uses the same repo config trust rules as `meeting.sh init`. Pass `--no-repo-config` to skip the repo layer; `--trust-repo-config` opts into allowed trusted overrides.
 
 ```bash
 ./scripts/config.sh show --effective --sources --repo /path/to/repo
 ./scripts/config.sh show --effective --json
 ./scripts/config.sh show --setup --repo /path/to/repo
+./scripts/config.sh show --setup --repo /path/to/repo --recipe brainstorm --json
 ./scripts/config.sh show --setup --repo /path/to/repo --no-repo-config --json
 ```
 
@@ -265,7 +276,7 @@ Start a new isolated roundtable session with fresh native CLI session IDs.
   --model codex:gpt-5.4 --effort codex:medium --effort claude:high
 ```
 
-Optional flags: `--moderator`, `--reviewer`, `--base HEAD|<REF>|dirty`, `--language auto|ko|en`, `--host-conversation <ID>`, `--excerpt`, `--excerpt-file`, `--id`, `--max-*`, `--token-budget <cli:max[:strict]>`, `--trust-repo-config`, `--no-repo-config`.
+Optional flags: `--recipe review|plan|brainstorm`, `--moderator`, `--reviewer`, `--base HEAD|<REF>|dirty`, `--language auto|ko|en`, `--host-conversation <ID>`, `--excerpt`, `--excerpt-file`, `--id`, `--max-*`, `--token-budget <cli:max[:strict]>`, `--trust-repo-config`, `--no-repo-config`.
 
 Sample output:
 
@@ -277,8 +288,10 @@ Sample output:
   "host": "agy",
   "configured_participants": ["agy", "codex", "claude"],
   "moderator": "agy",
+  "mode": "full",
   "isolation": "worktree",
   "profile": "balanced",
+  "recipe": null,
   "language": "auto",
   "participant_models": {"codex": "gpt-5.4"},
   "participant_efforts": {"codex": "medium", "claude": "high"},

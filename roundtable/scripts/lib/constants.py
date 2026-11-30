@@ -61,6 +61,7 @@ ROLES = ("host", "moderator", "participant", "implementer", "reviewer", "user", 
 MODES = ("full", "discuss", "plan", "review")
 ISOLATION_MODES = ("worktree", "inplace")
 PROFILES = ("fast", "balanced", "deep")
+RECIPES = ("review", "plan", "brainstorm")
 LANGUAGES = ("auto", "ko", "en")
 PHASES = ("discuss", "decide", "implement", "review", "complete", "paused", "aborted")
 STATUSES = ("active", "paused", "completed", "aborted", "blocked")
@@ -163,6 +164,41 @@ PROFILE_PRESETS: dict[str, dict[str, Any]] = {
         },
         "exploration_guidance": (
             "PROFILE=DEEP: Perform thorough verification across affected call sites, concurrency/security edge cases, and tests."
+        ),
+    },
+}
+
+RECIPE_DEFINITIONS: dict[str, dict[str, Any]] = {
+    "review": {
+        "overrides": {
+            "defaults.mode": "review",
+        },
+        "summary": "Standalone independent code review against HEAD by default (use --base <ref> for branch diffs).",
+        "guidance": (
+            "RECIPE=REVIEW: Inspect the target diff and surrounding repository files read-only, "
+            "report concrete severity-ranked findings bound to snapshot_id, and note any unverified scope."
+        ),
+    },
+    "plan": {
+        "overrides": {
+            "defaults.mode": "plan",
+        },
+        "summary": "Read-only architecture and implementation planning ending with a DECISION and proposed allowed_paths.",
+        "guidance": (
+            "RECIPE=PLAN: Compare options with concrete file evidence, surface material ambiguities for host/user "
+            "clarification before locking the decision, and finish with a DECISION naming scope, rationale, "
+            "proposed allowed_paths, and acceptance criteria without editing project code."
+        ),
+    },
+    "brainstorm": {
+        "overrides": {
+            "defaults.mode": "discuss",
+            "defaults.profile": "fast",
+        },
+        "summary": "Fast read-only discussion for exploring options, trade-offs, and open questions.",
+        "guidance": (
+            "RECIPE=BRAINSTORM: Explore distinct options concisely under the fast discussion budget, "
+            "highlight key trade-offs, and converge on prioritized recommendations or next validation questions."
         ),
     },
 }

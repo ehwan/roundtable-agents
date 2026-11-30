@@ -88,6 +88,7 @@ class PromptsUnitTests(HermeticUnitTestCase):
         # First call for codex gets full agenda + all knowledge entries
         first = build_participant_prompt(st, transcript, "codex", "participant", "read-only", task="Discuss")
         self.assertEqual(first["call_kind"], "first")
+        self.assertNotIn("| RECIPE:", first["prompt"])
         self.assertEqual(first["delivered_knowledge_seq"], 2)
         self.assertEqual(first["included_seqs"], [1, 2, 3])
         self.assertIn("STRICTLY READ-ONLY", first["prompt"])
@@ -112,6 +113,19 @@ class PromptsUnitTests(HermeticUnitTestCase):
         self.assertIn("Decision D-1", rec["prompt"])
         self.assertIn("Allowed write paths ONLY: src/", rec["prompt"])
         self.assertEqual(rec["included_seqs"], [2, 3])
+
+    def test_recipe_header_and_guidance_injected_when_set(self) -> None:
+        st = self._base_state(sid="RT-PROMPT-RECIPE")
+        st["mode"] = "plan"
+        st["recipe"] = "plan"
+        st["recipe_guidance"] = "RECIPE=PLAN: Compare options and lock DECISION without editing code."
+        transcript = [
+            {"seq": 1, "speaker": "user", "role": "user", "type": "USER_INPUT", "summary": "Start", "content": "Plan"},
+        ]
+        built = build_participant_prompt(st, transcript, "codex", "participant", "read-only", task="Plan")
+        self.assertIn("| RECIPE: plan", built["prompt"])
+        self.assertIn("RECIPE=PLAN: Compare options", built["prompt"])
+        self.assertIn('"recipe": "plan"', built["prompt"])
 
     def test_nonce_collision_avoidance_handoff_truncation_and_byte_budget(self) -> None:
         with mock.patch("lib.prompts.secrets.token_hex", side_effect=["deadbeef", "cafebabe"]):

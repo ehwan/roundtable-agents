@@ -28,6 +28,8 @@ from .constants import (
     PARTICIPANTS,
     PROFILE_PRESETS,
     PROFILES,
+    RECIPE_DEFINITIONS,
+    RECIPES,
     SECRET_PATTERNS,
     SUB_CLIS,
     redact_secrets,
@@ -1106,17 +1108,28 @@ def get_configured_cli_setting(key: str) -> str | None:
     return str(val) if val is not None else None
 
 
+def validate_recipe_name(recipe: str | None) -> str | None:
+    """Validate an optional built-in workflow recipe name."""
+    if recipe is None:
+        return None
+    if not isinstance(recipe, str) or recipe not in RECIPES:
+        raise ValueError(f"Invalid recipe: {recipe!r}. Must be one of {RECIPES}")
+    return recipe
+
+
 def resolve_effective_config(
     *,
     repo_root: str | Path | None = None,
     cli_overrides: dict[str, Any] | None = None,
+    recipe: str | None = None,
     trust_repo_config: bool = False,
     use_repo_config: bool = True,
 ) -> dict[str, Any]:
     """Resolve layered configuration with exact source attribution per key.
 
-    Precedence: CLI flags > env vars > repo .roundtable.toml (allowlisted) > user config > profile/defaults.
+    Precedence: CLI flags > --recipe > env vars > repo .roundtable.toml (allowlisted) > user config > profile/defaults.
     """
+    validated_recipe = validate_recipe_name(recipe)
     user_path = get_user_config_path()
     user_cfg = load_config_file(user_path, is_repo_config=False) if user_path.exists() else {}
 
@@ -1212,6 +1225,11 @@ def resolve_effective_config(
                 values[opt.key] = validate_config_entry(opt.key, env_val)
                 sources[opt.key] = "env"
 
+    if validated_recipe is not None:
+        for key, val in RECIPE_DEFINITIONS[validated_recipe]["overrides"].items():
+            values[key] = validate_config_entry(key, val)
+            sources[key] = "recipe"
+
     for key, val in (cli_overrides or {}).items():
         if val is None:
             continue
@@ -1262,6 +1280,7 @@ def resolve_effective_config(
             }
 
     return {
+        "recipe": validated_recipe,
         "values": values,
         "sources": sources,
         "effective_limits": effective_limits,
@@ -1613,6 +1632,8 @@ def format_effective_config_table(
         status = f"loaded{trust_note}" if repo_info["exists"] else "not found"
         lines.append(f"Repo config : {repo_info['path']} ({status})")
     lines.append(f"State dir   : {resolved['resolved_state_dir']}")
+    if resolved.get("recipe"):
+        lines.append(f"Recipe      : {resolved['recipe']}")
     lines.append("")
 
     values = resolved["values"]

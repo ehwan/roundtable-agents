@@ -769,6 +769,103 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self.assertNotEqual(preview.returncode, 0)
         self.assertIn("tracked or staged contents", preview.stderr)
 
+    def test_recipes_precedence_setup_preview_and_session_metadata(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "recipe-project")
+        self.config_file.parent.mkdir(parents=True, exist_ok=True)
+        self.config_file.write_text(
+            '[defaults]\nmode = "full"\nprofile = "deep"\nlanguage = "ko"\n'
+            '[limits]\nmax_discussion_calls = 6\n',
+            encoding="utf-8",
+        )
+        repo_config = repo / ".roundtable.toml"
+        repo_config.write_text(
+            '[defaults]\nmode = "full"\nlanguage = "en"\nisolation = "inplace"\n',
+            encoding="utf-8",
+        )
+
+        # Tier 1 brainstorm overrides user/repo mode and profile while preserving repo trust & explicit limits
+        preview = self._run_config(repo, "show", "--setup", "--recipe", "brainstorm", "--json")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        setup = json.loads(preview.stdout)
+        self.assertEqual(setup["recipe"], "brainstorm")
+        self.assertEqual(setup["settings"]["defaults.mode"]["value"], "discuss")
+        self.assertEqual(setup["settings"]["defaults.mode"]["source"], "recipe")
+        self.assertEqual(setup["settings"]["defaults.profile"]["value"], "fast")
+        self.assertEqual(setup["settings"]["defaults.profile"]["source"], "recipe")
+        self.assertEqual(setup["settings"]["defaults.language"]["value"], "en")
+        self.assertEqual(setup["settings"]["defaults.language"]["source"], "repo")
+        self.assertEqual(setup["repo_skipped"][0]["key"], "defaults.isolation")
+
+        text_preview = self._run_config(repo, "show", "--setup", "--recipe", "brainstorm")
+        self.assertEqual(text_preview.returncode, 0, text_preview.stderr)
+        self.assertIn("Recipe      : brainstorm", text_preview.stdout)
+        self.assertIn("[recipe]", text_preview.stdout)
+
+        # Explicit CLI flags beat --recipe in resolve_effective_config and meeting init
+        resolved = resolve_effective_config(
+            repo_root=repo,
+            recipe="brainstorm",
+            cli_overrides={"defaults.profile": "balanced"},
+        )
+        self.assertEqual(resolved["recipe"], "brainstorm")
+        self.assertEqual(resolved["values"]["defaults.mode"], "discuss")
+        self.assertEqual(resolved["sources"]["defaults.mode"], "recipe")
+        self.assertEqual(resolved["values"]["defaults.profile"], "balanced")
+        self.assertEqual(resolved["sources"]["defaults.profile"], "flag")
+        self.assertEqual(resolved["effective_limits"]["max_discussion_calls"], 6)
+        self.assertEqual(resolved["limit_sources"]["max_discussion_calls"], "user")
+
+        with self.assertRaises(ValueError):
+            resolve_effective_config(repo_root=repo, recipe="unknown")
+
+        # meeting.sh init --recipe brainstorm matches setup preview and surfaces recipe in status/view/list
+        brainstorm = self._start_meeting(repo, "--recipe", "brainstorm")
+        self.assertEqual(brainstorm["recipe"], "brainstorm")
+        self.assertEqual(brainstorm["mode"], "discuss")
+        self.assertEqual(brainstorm["profile"], "fast")
+        self.assertEqual(brainstorm["language"], setup["settings"]["defaults.language"]["value"])
+        self.assertEqual(brainstorm["phase"], "discuss")
+
+        sid = brainstorm["session_id"]
+        status_json = json.loads(self._run_meeting(repo, "status", sid, "--json").stdout)
+        self.assertEqual(status_json["recipe"], "brainstorm")
+        self.assertIn("레시피 brainstorm", status_json["formatted"])
+
+        view_json = json.loads(self._run_meeting(repo, "view", sid, "--transcript", "--json").stdout)
+        self.assertEqual(view_json["recipe"], "brainstorm")
+
+        listed = json.loads(self._run_meeting(repo, "list").stdout)["sessions"]
+        row = next(item for item in listed if item["id"] == sid)
+        self.assertEqual(row["recipe"], "brainstorm")
+
+        # Tier 1 review starts in review phase and defaults to HEAD in Git repos
+        review = self._start_meeting(repo, "--recipe", "review", "--reviewer", "claude")
+        self.assertEqual(review["recipe"], "review")
+        self.assertEqual(review["mode"], "review")
+        self.assertEqual(review["phase"], "review")
+        self.assertEqual(review["review_base"], "HEAD")
+        self.assertTrue(review["review_base_commit"])
+        self.assertEqual(review["reviewer"], "claude")
+
+        # Tier 1 plan resolves mode=plan and explicit --mode flag overrides recipe
+        plan = self._start_meeting(repo, "--recipe", "plan")
+        self.assertEqual(plan["recipe"], "plan")
+        self.assertEqual(plan["mode"], "plan")
+        self.assertEqual(plan["phase"], "discuss")
+
+        overridden = self._start_meeting(repo, "--recipe", "plan", "--mode", "discuss")
+        self.assertEqual(overridden["recipe"], "plan")
+        self.assertEqual(overridden["mode"], "discuss")
+
+        # Invalid recipe is rejected by both config show and meeting init
+        bad_cfg = self._run_config(repo, "show", "--setup", "--recipe", "second-opinion")
+        self.assertNotEqual(bad_cfg.returncode, 0)
+        bad_init = self._run_meeting(
+            repo, "init", "--repo", str(repo), "--title", "Bad", "--agenda", "Bad",
+            "--recipe", "second-opinion", check=False,
+        )
+        self.assertNotEqual(bad_init.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

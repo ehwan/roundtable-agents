@@ -219,6 +219,7 @@ def build_participant_prompt(
             "moderator": state.get("moderator", host),
             "repo_root": work_repo,
             "isolation": state.get("isolation", "inplace"),
+            **({"recipe": state["recipe"]} if state.get("recipe") else {}),
             **({"recovery_notice": f"Native session replaced (gen={generation}); continue {sid} from summary+delta."} if is_recovery else {}),
         }
     )
@@ -246,6 +247,8 @@ def build_participant_prompt(
     guidance_lines: list[str] = []
     if state.get("exploration_guidance"):
         guidance_lines.append(str(state["exploration_guidance"]))
+    if state.get("recipe_guidance"):
+        guidance_lines.append(str(state["recipe_guidance"]))
     lang = state.get("language", "auto")
     if lang == "ko":
         guidance_lines.append("LANGUAGE: Write summary and content in Korean (technical identifiers/paths in original form).")
@@ -266,8 +269,9 @@ def build_participant_prompt(
         "requested_action, knowledge_updates, review, decision). No markdown fences."
     )
 
+    recipe_suffix = f" | RECIPE: {state['recipe']}" if state.get("recipe") else ""
     core_headers: list[str] = [
-        f"ROUNDTABLE: {sid} | PARTICIPANT: {participant} | ROLE: {role} | PHASE: {state['phase']} | MODE: {state['mode']} | PROFILE: {state.get('profile', 'balanced')}",
+        f"ROUNDTABLE: {sid} | PARTICIPANT: {participant} | ROLE: {role} | PHASE: {state['phase']} | MODE: {state['mode']} | PROFILE: {state.get('profile', 'balanced')}{recipe_suffix}",
         meeting_roles,
         security_banner,
         f"ROLE INSTRUCTIONS:\n{role_instructions}",

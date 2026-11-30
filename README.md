@@ -2,7 +2,7 @@
 
 **Roundtable Agents is a skill for Codex, Claude Code, and Antigravity to discuss code changes in local roundtables on Linux or WSL, with one agent implementing each change and another reviewing it.**
 
-[Quick start](#quick-start) · [Hosts and roles](#hosts-and-roles) · [Example](#example-in-action) · [Skill guide](roundtable/SKILL.md) · [Command reference](docs/commands.md)
+[Quick start](#quick-start) · [Example](#example-in-action) · [Commands](#commands) · [Hosts and roles](#hosts-and-roles) · [Skill guide](roundtable/SKILL.md) · [Command reference](docs/commands.md)
 
 <img src="docs/assets/roundtable-overview.svg" alt="Choose Antigravity, Codex, or Claude as the interactive host. Participants discuss, moderate, implement, and review through a shared roundtable workflow.">
 
@@ -44,28 +44,28 @@ Codex   DECISION   Run a local roundtable where AI coding agents discuss a
                    change before one implements it and another reviews it.
 ```
 
-### Try the Full Workflow
+## Commands
 
-Open Codex in a project where you want to make a code change.
+Use `$roundtable` in Codex and `/roundtable` in Claude Code and Antigravity.
 
-```text
-$roundtable Discuss and implement CSV export for the report. Then run the tests
-and have Claude review the change. Run the meeting in English.
-```
+| Command | What it does |
+| --- | --- |
+| `$roundtable <task>` | Run the default full workflow. After a read-only discussion and decision, you approve implementation. One participant implements, the host runs tests, and another participant reviews. Applying changes from the default isolated Git worktree requires separate approval. |
+| `$roundtable review [focus]` | Get an independent review against `HEAD` by default, including uncommitted changes and untracked files. Use `--base <ref>` for a committed branch diff. |
+| `$roundtable plan <task>` | Discuss the design in read-only mode and record a `DECISION` with proposed paths and acceptance criteria. |
+| `$roundtable brainstorm <topic>` | Explore options and trade-offs in a fast, read-only discussion with an eight-call budget. |
 
-Watch the discussion in the host session and approve implementation when the group has a decision. The skill guide covers where the skill is installed, how to invoke it in each host, and how to check your environment. [Skill guide](roundtable/SKILL.md#install-and-invoke)
-
-On a project's first meeting, the skill previews the profile, mode, language, and isolation defaults. Continue with inherited settings, adjust the meeting, or save selected project defaults. To revisit that preview from the checkout, run `./roundtable/scripts/config.sh show --setup --repo /path/to/your/project`. [First-meeting setup](roundtable/SKILL.md#0-first-meeting-setup)
+At a project's first meeting, the skill previews the profile, mode, language, and isolation defaults. [First-meeting setup](roundtable/SKILL.md#0-first-meeting-setup) · [Workflow recipes](roundtable/SKILL.md#workflow-recipes) · [Install and invoke](roundtable/SKILL.md#install-and-invoke)
 
 ## Hosts and Roles
 
 Choose which CLI to open as the interactive host. The host participates in discussion and launches the other configured CLIs.
 
-| Interactive host | Available meeting rosters |
-| --- | --- |
-| Antigravity (`agy`) | Antigravity, Codex, and Claude, or Antigravity with either one |
-| Codex (`codex`) | Codex and Claude |
-| Claude Code (`claude`) | Claude and Codex |
+| Interactive host | Available meeting rosters | Invoke |
+| --- | --- | --- |
+| Antigravity (`agy`) | Antigravity, Codex, and Claude, or Antigravity with either one | `/roundtable`. Run `/skills reload` or start a new conversation if the skill is missing. |
+| Codex (`codex`) | Codex and Claude | `$roundtable`. Restart Codex if the skill is missing. |
+| Claude Code (`claude`) | Claude and Codex | `/roundtable`. Open a new session and check project trust if the skill is missing. |
 
 Every seated agent can moderate, implement, or review. The moderator defaults to the host and can be assigned to another participant. Each change gets one writer and a different reviewer.
 

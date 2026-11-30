@@ -27,7 +27,7 @@ from .config import (
     validate_effort_level,
     validate_model_name,
 )
-from .constants import DEFAULT_HOST, PARTICIPANTS, redact_secrets, redact_secrets_deep
+from .constants import DEFAULT_HOST, PARTICIPANTS, RECIPES, redact_secrets, redact_secrets_deep
 from .engine import (
     add_knowledge,
     apply_worktree,
@@ -143,6 +143,7 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--mode", default=None, choices=["full", "discuss", "plan", "review"])
     p_init.add_argument("--isolation", default=None, choices=["worktree", "inplace"])
     p_init.add_argument("--profile", default=None, choices=["fast", "balanced", "deep"])
+    p_init.add_argument("--recipe", default=None, choices=RECIPES)
     p_init.add_argument("--language", default=None, choices=["auto", "ko", "en"])
     p_init.add_argument("--model", dest="participant_models", action="append", default=[])
     p_init.add_argument("--effort", dest="participant_efforts", action="append", default=[])
@@ -397,6 +398,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cfg_show.add_argument("--effective", action="store_true")
     p_cfg_show.add_argument("--sources", action="store_true")
     p_cfg_show.add_argument("--setup", action="store_true", help="Preview first-meeting settings for the target project")
+    p_cfg_show.add_argument("--recipe", default=None, choices=RECIPES, help="Apply a built-in workflow recipe to the preview")
     p_cfg_show.add_argument("--no-repo-config", action="store_true", help="Ignore repository configuration")
     p_cfg_show.add_argument("--trust-repo-config", action="store_true")
     p_cfg_show.add_argument("--json", dest="as_json", action="store_true")
@@ -465,6 +467,7 @@ def main(argv: list[str] | None = None) -> int:
                 token_budgets=_parse_token_budgets(args.token_budget),
                 isolation=args.isolation,
                 profile=args.profile,
+                recipe=args.recipe,
                 language=args.language,
                 participant_models=_parse_participant_models(args.participant_models),
                 participant_efforts=_parse_participant_efforts(args.participant_efforts),
@@ -791,9 +794,10 @@ def main(argv: list[str] | None = None) -> int:
                 use_repo_config = bool(repo_root) and not args.no_repo_config
                 repo_path = get_repo_config_path(repo_root) if use_repo_config else None
                 has_config = get_user_config_path().exists() or (repo_path is not None and repo_path.exists())
-                if args.setup or args.effective or args.sources or not has_config:
+                if args.setup or args.effective or args.sources or args.recipe or not has_config:
                     resolved = resolve_effective_config(
                         repo_root=repo_root,
+                        recipe=args.recipe,
                         trust_repo_config=args.trust_repo_config,
                         use_repo_config=use_repo_config,
                     )
@@ -803,6 +807,7 @@ def main(argv: list[str] | None = None) -> int:
                         if args.as_json:
                             preview = {
                                 "first_run": first_run,
+                                "recipe": resolved["recipe"],
                                 "files": resolved["files"],
                                 "settings": {
                                     key: {

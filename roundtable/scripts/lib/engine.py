@@ -24,6 +24,7 @@ from .config import (
     validate_configured_state_root,
     validate_effort_level,
     validate_model_name,
+    validate_recipe_name,
 )
 from .constants import (
     AGY_SUBCLI_ERROR,
@@ -36,6 +37,7 @@ from .constants import (
     PHASES,
     PROFILE_PRESETS,
     PROFILES,
+    RECIPE_DEFINITIONS,
     REVIEW_VERDICTS,
     ROLES,
     SEVERITIES,
@@ -335,6 +337,7 @@ def init_session(
     token_budgets: dict[str, dict[str, Any]] | None = None,
     isolation: str | None = None,
     profile: str | None = None,
+    recipe: str | None = None,
     language: str | None = None,
     participant_models: dict[str, str] | None = None,
     participant_efforts: dict[str, str] | None = None,
@@ -381,9 +384,11 @@ def init_session(
             raise ValueError(f"Limit {lim_k} must be >= 1")
         cli_overrides[f"limits.{lim_k}"] = int(lim_v)
 
+    validated_recipe = validate_recipe_name(recipe)
     resolved_cfg = resolve_effective_config(
         repo_root=repo_root,
         cli_overrides=cli_overrides,
+        recipe=validated_recipe,
         trust_repo_config=trust_repo_config,
         use_repo_config=use_repo_config,
     )
@@ -490,6 +495,8 @@ def init_session(
         "mode": eff_mode,
         "isolation": eff_isolation,
         "profile": eff_profile,
+        "recipe": validated_recipe,
+        "recipe_guidance": RECIPE_DEFINITIONS[validated_recipe]["guidance"] if validated_recipe else None,
         "exploration_guidance": preset["exploration_guidance"],
         "language": eff_language,
         "participant_models": eff_models,
@@ -595,8 +602,10 @@ def init_session(
         "host": eff_host,
         "configured_participants": list(configured),
         "moderator": eff_moderator,
+        "mode": eff_mode,
         "isolation": eff_isolation,
         "profile": eff_profile,
+        "recipe": validated_recipe,
         "language": eff_language,
         "participant_models": eff_models,
         "participant_efforts": eff_efforts,
@@ -636,6 +645,7 @@ def list_sessions(repo: str | None = None) -> list[dict[str, Any]]:
                     "updated_at": st.get("updated_at"),
                     "repo_root": st.get("repo_root"),
                     "mode": st.get("mode"),
+                    "recipe": st.get("recipe"),
                     "phase": st.get("phase"),
                     "status": st.get("status"),
                     "halt_reason": st.get("halt_reason"),
@@ -676,7 +686,11 @@ def display_text(text: str) -> str:
 
 def view_session(session_id: str, section: str, tail: int | None = None) -> dict[str, Any]:
     state = _load_state(session_id)
-    result: dict[str, Any] = {"session_id": session_id, "title": display_text(state["title"])}
+    result: dict[str, Any] = {
+        "session_id": session_id,
+        "title": display_text(state["title"]),
+        "recipe": state.get("recipe"),
+    }
     sections = ("transcript", "summary", "decision", "review") if section == "all" else (section,)
     formatted = []
     for name in sections:

@@ -53,6 +53,16 @@ The installer uses Bash, Git, and Python 3.10+ to copy the skill locally. With n
 
 Open your chosen host inside the project and invoke the skill. For example, launch Codex in the project and enter `$roundtable Discuss and implement CSV export, then ask Claude to review.`
 
+### Workflow Recipes
+
+Invoke a built-in Tier 1 recipe directly after the skill name (`/roundtable <recipe> ...` in AGY or Claude Code; `$roundtable <recipe> ...` in Codex) and pass `--recipe <recipe>` to both `config.sh show --setup` and `meeting.sh init`. Pass only the flags the recipe or user explicitly selects so layered configuration and recipe defaults apply (`CLI flags > --recipe > env > repo .roundtable.toml > user config.toml > profile/defaults`).
+
+| Recipe | Applied settings | Intended workflow |
+| --- | --- | --- |
+| `review` | `mode=review` | Standalone independent review. Git repositories compare against `HEAD` by default (which already includes uncommitted edits and untracked files); pass `--base <ref>` for a committed branch diff. Assign a participant who did not author the changes with `--reviewer <PARTICIPANT>`. For red-team audits (security, concurrency, failure modes, rollback risk), include that checklist in the review task. |
+| `plan` | `mode=plan` | Read-only design and architecture alignment ending in a `DECISION` with rationale, proposed `allowed_paths`, and acceptance criteria. When material ambiguities would change the decision, the host relays clarifying questions to the user before recording `DECISION`. |
+| `brainstorm` | `mode=discuss`, `profile=fast` | Fast read-only discussion reusing the `fast` 8-call discussion budget to compare options, trade-offs, and validation questions concisely. |
+
 Before a first live run, check your chosen CLIs, login status, and state storage with `./roundtable/scripts/verify_env.sh --host codex --participants codex,claude --repo /path/to/project` from the checkout. The installer stages and verifies the package before replacement. It refuses to replace an installation while the configured state directory contains an active meeting or live call unless you explicitly use `--force`.
 
 ## Core Invariants
@@ -66,10 +76,10 @@ Before a first live run, check your chosen CLIs, login status, and state storage
 
 ### 0. First-Meeting Setup
 
-Before starting a new meeting, run the read-only setup preview with the same repository configuration flags you will use for `init`:
+Before starting a new meeting, run the read-only setup preview with the same repository configuration and recipe flags you will use for `init`:
 
 ```bash
-./scripts/config.sh show --setup --repo "<REPO_ROOT>" --json
+./scripts/config.sh show --setup --repo "<REPO_ROOT>" [--recipe review|plan|brainstorm] --json
 ```
 
 If `first_run` is true, show the user the profile, mode, language, and isolation defaults with their sources and available choices. Explain that unset isolation uses a worktree for full Git sessions. Mention any skipped repository settings and whether an existing user config is loaded. First use is based on saved meeting metadata for the repository under the configured state root. If a previous meeting exists, continue directly unless the user asks to review settings.
@@ -93,8 +103,18 @@ Use `config.sh show --effective --sources --repo "<REPO_ROOT>"` to inspect all o
     --isolation worktree \
     --host "<HOST>"
   ```
+  - Start with a built-in recipe by passing `--recipe review|plan|brainstorm` and omitting `--mode`/`--profile`/`--isolation` unless explicitly overridden:
+    ```bash
+    ./scripts/meeting.sh init \
+      --repo "<REPO_ROOT>" \
+      --title "<SHORT_TITLE>" \
+      --agenda "<AGENDA>" \
+      --recipe review \
+      --reviewer "<PARTICIPANT>" \
+      --host "<HOST>"
+    ```
   - Replace `<HOST>` with `agy`, `codex`, or `claude`. Always pass `--host codex` from Codex and `--host claude` from Claude Code. AGY defaults to all three participants. Codex and Claude default to `codex,claude`. Choose `--participants agy,codex` or `--participants agy,claude` when the other sub-CLI is unavailable. Each configured CLI needs working access.
-  - The moderator defaults to the host. Override with `--moderator <PARTICIPANT>`. Optional settings include `--profile fast|balanced|deep`, `--mode discuss|plan|review`, `--language auto|ko|en`, `--model <CLI>:<MODEL>`, `--effort <CLI>:<LEVEL>`, `--reviewer <PARTICIPANT>` and `--base HEAD|<REF>|dirty` for review mode, `--excerpt-file <path>`, `--token-budget <SUB_CLI>:50000:strict`, `--trust-repo-config`, and `--no-repo-config`. Defaults can be stored in `~/.config/roundtable/config.toml` (and allowlisted project overrides in `<repo>/.roundtable.toml`) via `./scripts/config.sh init|show|get|set|unset|validate`. Use `--host-conversation <CONVERSATION_ID>` at init or resume to bind the host conversation.
+  - The moderator defaults to the host. Override with `--moderator <PARTICIPANT>`. Optional settings include `--recipe review|plan|brainstorm`, `--profile fast|balanced|deep`, `--mode discuss|plan|review`, `--language auto|ko|en`, `--model <CLI>:<MODEL>`, `--effort <CLI>:<LEVEL>`, `--reviewer <PARTICIPANT>` and `--base HEAD|<REF>|dirty` for review mode, `--excerpt-file <path>`, `--token-budget <SUB_CLI>:50000:strict`, `--trust-repo-config`, and `--no-repo-config`. Defaults can be stored in `~/.config/roundtable/config.toml` (and allowlisted project overrides in `<repo>/.roundtable.toml`) via `./scripts/config.sh init|show|get|set|unset|validate`. Use `--host-conversation <CONVERSATION_ID>` at init or resume to bind the host conversation.
 - **List saved meetings** (metadata only; does not read meeting bodies):
   ```bash
   ./scripts/meeting.sh list

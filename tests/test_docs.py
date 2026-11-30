@@ -124,6 +124,14 @@ class RoundtableDocumentationTests(unittest.TestCase):
                 f"Config subcommand {subcmd!r} missing from docs/commands.md",
             )
 
+    def test_tier1_recipes_documented_in_skill_and_command_reference(self) -> None:
+        skill_md = (WORKSPACE_ROOT / "roundtable" / "SKILL.md").read_text(encoding="utf-8")
+        commands_md = (WORKSPACE_ROOT / "docs" / "commands.md").read_text(encoding="utf-8")
+        for doc in (skill_md, commands_md):
+            self.assertIn("--recipe", doc)
+            for recipe in ("review", "plan", "brainstorm"):
+                self.assertIn(f"`{recipe}`", doc)
+
 
 if __name__ == "__main__":
     unittest.main()

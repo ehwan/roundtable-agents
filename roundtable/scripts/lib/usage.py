@@ -450,15 +450,17 @@ def build_readonly_status(session_id: str, next_turn_info: dict[str, Any] | None
 
     lines: list[str] = []
     prof = state.get("profile", "balanced")
+    recipe = state.get("recipe")
     iso = state.get("isolation", "inplace")
     host = session_host(state)
     configured = session_participants(state)
     active = active_participants(state)
     degraded = [p for p in configured if p not in active]
+    recipe_suffix = f" · 레시피 {recipe}" if recipe else ""
     deg_suffix = f" · 축소제외: {','.join(degraded)}" if degraded else ""
     lines.append(
         f"회의 {state['id']} · {phase_ko} ({state['status']}) · 호스트 {PARTICIPANT_LABELS[host]} · "
-        f"프로파일 {prof} · 격리 {iso}{deg_suffix} · 안건: {state['title']}"
+        f"프로파일 {prof}{recipe_suffix} · 격리 {iso}{deg_suffix} · 안건: {state['title']}"
     )
 
     if active_call:
@@ -534,6 +536,7 @@ def build_readonly_status(session_id: str, next_turn_info: dict[str, Any] | None
         "phase": state["phase"],
         "status": state["status"],
         "profile": prof,
+        "recipe": recipe,
         "isolation": iso,
         "degraded_participants": degraded,
         "participant_models": state.get("participant_models") or {},
