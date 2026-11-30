@@ -10,7 +10,9 @@ description: >-
 
 # Roundtable Multi-Agent Skill
 
-The user starts the **interactive host** in AGY, Codex CLI, or Claude Code. The host is an equal participant eligible to implement or independently review. In a two-participant meeting, either the host or the sub-CLI can implement, and the other reviews. The host runs the scripts for other configured participants. Each meeting is stored under `~/.local/state/roundtable/sessions/<roundtable-id>/` by default. Set `ROUNDTABLE_STATE_DIR` to use a different writable state root outside the target repository, and keep that value consistent across commands for the meeting.
+The user starts the **interactive host** in AGY, Codex CLI, or Claude Code. The host is an equal participant eligible to implement or independently review. In a two-participant meeting, either the host or the sub-CLI can implement, and the other reviews. The host runs the scripts for other configured participants. Each meeting is stored under `~/.local/state/roundtable/sessions/<roundtable-id>/` by default.
+
+Set `ROUNDTABLE_STATE_DIR` to a writable external directory or to the absolute path of `<REPO_ROOT>/.roundtable-tmp` for project-local state in a Git repository. Roundtable creates and ignores the local directory at meeting initialization. Use worktree isolation for full meetings with project-local state. Keep the same state root for every command in a meeting.
 
 ## References (Load on Demand)
 
@@ -70,7 +72,7 @@ Before starting a new meeting, run the read-only setup preview with the same rep
 ./scripts/config.sh show --setup --repo "<REPO_ROOT>" --json
 ```
 
-If `first_run` is true, show the user the profile, mode, language, and isolation defaults with their sources and available choices. Explain that unset isolation uses a worktree for full Git sessions. Mention any skipped repository settings and whether an existing user config is loaded. First use is based on saved meeting metadata for the repository under the current external state root. If a previous meeting exists, continue directly unless the user asks to review settings.
+If `first_run` is true, show the user the profile, mode, language, and isolation defaults with their sources and available choices. Explain that unset isolation uses a worktree for full Git sessions. Mention any skipped repository settings and whether an existing user config is loaded. First use is based on saved meeting metadata for the repository under the configured state root. If a previous meeting exists, continue directly unless the user asks to review settings.
 
 Offer to continue with inherited settings, change settings for this meeting through `init` flags, or save selected repository defaults. Respect choices the user already made. User config is inherited automatically. If the user elects to save defaults, create a missing project template with `config.sh init --repo "<REPO_ROOT>"` and persist only the requested settings with `config.sh set <key> <value> --repo "<REPO_ROOT>"`. Use profile, mode, and language as durable setup choices. Apply the existing repository trust rules for other settings.
 
@@ -189,7 +191,7 @@ Use `config.sh show --effective --sources --repo "<REPO_ROOT>"` to inspect all o
   ```bash
   ./scripts/meeting.sh export <ID> --to-repo
   ```
-  The command writes redacted documents to `<REPO_ROOT>/.roundtable/sessions/<ID>/`. Use `--out .roundtable/<DIR>` to choose another destination under `.roundtable/`. A self-ignoring `.roundtable/.gitignore` protects against accidental staging. The original session stays in its external state directory.
+  The command writes redacted documents to `<REPO_ROOT>/.roundtable/sessions/<ID>/`. Use `--out .roundtable/<DIR>` to choose another destination under `.roundtable/`. A self-ignoring `.roundtable/.gitignore` protects against accidental staging. The original session stays in its configured state directory.
 - **Pause / resume**: `./scripts/meeting.sh pause <ID> --reason "<REASON>"` (stops active runtime clock).
 - **Adjust limits** (only after explicit user confirmation):
   ```bash

@@ -14,7 +14,7 @@ Whenever you add, rename, or change any user-customizable setting or policy opti
 
 1. **Schema definition**: Register the option in `CONFIG_SCHEMA` inside `roundtable/scripts/lib/config.py` with its key, value type, default value, allowed choices/bounds, clear description, environment variable mapping (if any), and `repo_policy` (`safe`, `lower_only`, `safe_worktree_only`, `trusted_only`, or `forbidden`).
 2. **Commented template**: Regenerate `roundtable/templates/config.toml` from `render_config_template("user")` so the checked-in template stays byte-identical to the schema and documents every option with comments.
-3. **CLI & precedence wiring**: Ensure any CLI flag backed by config uses `default=None` in `argparse` so layered precedence (`CLI flags > env vars > repo .roundtable.toml > user config.toml > profile/defaults`) works cleanly, and enforce security boundaries (no secrets, live `state_dir` strictly outside the target repo, no untrusted repo overrides of `storage.state_dir` or `cli.*`).
+3. **CLI & precedence wiring**: Use `default=None` in `argparse` for config-backed flags so layered precedence works (CLI flags, environment, repository config, user config, then profile and defaults). Reject secrets and repository overrides of `storage.state_dir` and `cli.*`. Within a repository, allow live state only in the guarded, explicitly selected `.roundtable-tmp/` directory.
 4. **Tests & docs**: Add or update config schema/template drift and behavior tests in `tests/test_config.py`, and document the new option in `roundtable/SKILL.md`, `roundtable/rules/`, and `README.md`.
 
 ## Documentation & README Maintenance Rule

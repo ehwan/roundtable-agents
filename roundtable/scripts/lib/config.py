@@ -5,9 +5,11 @@ Python 3.10 standard-library only (zero external dependencies).
 
 from __future__ import annotations
 
+import fcntl
 import math
 import os
 import re
+import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +36,7 @@ from .constants import (
 )
 
 REPO_CONFIG_FILENAME = ".roundtable.toml"
+REPO_STATE_DIRNAME = ".roundtable-tmp"
 SUPPORTED_SYNTAX_NOTE = (
     "Supported TOML subset: [section] / [a.b] tables, # comments, quoted strings, "
     "integers, floats, booleans (true/false), and single-line string arrays."
@@ -65,9 +68,9 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         value_type="str",
         default=None,
         description=(
-            "External directory for live session state, locks, and managed worktrees. "
-            "Must stay outside the target repository. Unset uses $XDG_STATE_HOME/roundtable "
-            "or ~/.local/state/roundtable."
+            "Directory for live session state, locks, and managed worktrees. "
+            "For project-local state, set $ROUNDTABLE_STATE_DIR to the absolute path of <repo>/.roundtable-tmp. "
+            "Unset uses $XDG_STATE_HOME/roundtable or ~/.local/state/roundtable."
         ),
         repo_policy="forbidden",
         example="~/.local/state/roundtable",
@@ -484,7 +487,7 @@ SECTION_ORDER: tuple[str, ...] = (
 )
 
 SECTION_HEADERS: dict[str, str] = {
-    "storage": "Live session storage (trusted user config only; always enforced outside the target repo)",
+    "storage": "Live session storage (trusted user config only)",
     "export": "Redacted Markdown export to <repo>/.roundtable/",
     "defaults": "Default session options (overridden by CLI flags on `meeting.sh init`)",
     "models": "Default sub-CLI models (AGY model is controlled in Antigravity UI, never set here)",
@@ -566,16 +569,101 @@ def validate_export_dir(export_dir: str) -> str:
     return "/".join(parts)
 
 
-def validate_state_root_outside_repo(state_root: str | Path, repo_root: str | Path) -> None:
-    """Enforce that the resolved live state root is strictly outside the target repository."""
-    state_resolved = Path(state_root).expanduser().resolve()
-    repo_resolved = Path(repo_root).expanduser().resolve()
-    if state_resolved == repo_resolved or repo_resolved in state_resolved.parents:
+def validate_state_root(
+    state_root: str | Path,
+    repo_root: str | Path | None = None,
+    *,
+    initialize: bool = False,
+    require_initialized: bool = False,
+    allow_project_override: bool = False,
+) -> bool:
+    """Validate storage and return whether it is the repository's dedicated state directory."""
+    from .git_ops import git_path_is_tracked, is_git_repo, resolve_repo_root
+
+    configured = Path(state_root).expanduser()
+    resolved = configured.resolve()
+    target = Path(repo_root).expanduser().resolve() if repo_root is not None else None
+
+    # Check both parents so links through the reserved name cannot turn it into external storage.
+    candidates = dict.fromkeys(
+        path.parent.resolve() for path in (configured, resolved) if path.name == REPO_STATE_DIRNAME
+    )
+    owner = next(
+        (parent for parent in candidates if is_git_repo(str(parent)) and resolve_repo_root(str(parent)) == str(parent)),
+        None,
+    )
+    if owner is None:
+        if target is None or not resolved.is_relative_to(target):
+            return False
         raise ValueError(
-            f"STATE_DIR_INSIDE_REPO: live session state root ({state_resolved}) must remain outside "
-            f"target repository ({repo_resolved}). Use export.auto_to_repo or `meeting.sh export --to-repo` "
-            "for redacted repo copies."
+            f"STATE_DIR_INSIDE_REPO: use an external state directory or set ROUNDTABLE_STATE_DIR "
+            f"to the absolute path of {target / REPO_STATE_DIRNAME} in a Git repository."
         )
+
+    local = owner / REPO_STATE_DIRNAME
+    if not allow_project_override or not configured.is_absolute():
+        raise ValueError(f"STATE_DIR_INSIDE_REPO: set ROUNDTABLE_STATE_DIR to the absolute path {local}")
+    if target is not None and target != owner:
+        raise ValueError(f"STATE_DIR_INSIDE_REPO: {local} is reserved for its own repository ({owner})")
+    if configured.name != REPO_STATE_DIRNAME or resolved != local or configured.is_symlink():
+        raise ValueError(f"UNSAFE_REPO_STATE_DIR: use the real directory {local} without a state-directory symlink")
+    if git_path_is_tracked(str(owner), REPO_STATE_DIRNAME):
+        raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local} has tracked or staged contents")
+
+    if initialize:
+        try:
+            local.mkdir(mode=0o700, exist_ok=True)
+        except FileExistsError as exc:
+            raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local} must be a real directory") from exc
+    try:
+        directory = os.open(local, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError as exc:
+        if require_initialized:
+            raise ValueError(f"UNSAFE_REPO_STATE_DIR: missing Roundtable state directory {local}") from exc
+        return True
+    except OSError as exc:
+        raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local} must be a real directory: {exc.strerror}") from exc
+
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX if initialize else fcntl.LOCK_SH)
+        info = os.fstat(directory)
+        entries = set(os.listdir(directory))
+        if info.st_uid != os.geteuid() or ".git" in entries:
+            raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local} must be owned by the user and dedicated to Roundtable")
+        for name in ("sessions", "locks"):
+            if name in entries and not stat.S_ISDIR(os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode):
+                raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local / name} must be a real directory")
+        if ".gitignore" in entries:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            try:
+                with os.fdopen(os.open(".gitignore", flags, dir_fd=directory), "rb") as handle:
+                    valid = stat.S_ISREG(os.fstat(handle.fileno()).st_mode) and handle.read(4) in (b"*", b"*\n", b"*\r\n")
+            except OSError:
+                valid = False
+            if not valid or info.st_mode & 0o077:
+                raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local} needs private permissions and a .gitignore containing only '*'")
+        elif entries or require_initialized:
+            raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local} is missing its Roundtable .gitignore")
+        elif initialize:
+            os.fchmod(directory, 0o700)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            with os.fdopen(os.open(".gitignore", flags, 0o600, dir_fd=directory), "wb") as handle:
+                handle.write(b"*\n")
+    finally:
+        os.close(directory)
+    return True
+
+
+def validate_configured_state_root(
+    repo_root: str | Path | None = None, *, initialize: bool = False, require_initialized: bool = False
+) -> bool:
+    return validate_state_root(
+        get_configured_state_root(resolve=False),
+        repo_root,
+        initialize=initialize,
+        require_initialized=require_initialized,
+        allow_project_override=bool(os.environ.get("ROUNDTABLE_STATE_DIR")),
+    )
 
 
 def _contains_secret(text: str) -> bool:
@@ -994,19 +1082,16 @@ def _load_trusted_user_config_silent() -> dict[str, Any]:
     return load_config_file(path, is_repo_config=False)
 
 
-def get_configured_state_root() -> Path:
+def get_configured_state_root(*, resolve: bool = True) -> Path:
     """Resolve state root: ROUNDTABLE_STATE_DIR > user config storage.state_dir > XDG_STATE_HOME > default."""
-    env_override = os.environ.get("ROUNDTABLE_STATE_DIR")
-    if env_override:
-        return Path(env_override).expanduser().resolve()
-    cfg = _load_trusted_user_config_silent()
-    cfg_dir = cfg.get("storage.state_dir")
-    if cfg_dir:
-        return Path(str(cfg_dir)).expanduser().resolve()
-    xdg = os.environ.get("XDG_STATE_HOME")
-    if xdg:
-        return (Path(xdg).expanduser() / "roundtable").resolve()
-    return (Path.home() / ".local" / "state" / "roundtable").resolve()
+    configured = os.environ.get("ROUNDTABLE_STATE_DIR") or _load_trusted_user_config_silent().get("storage.state_dir")
+    if configured:
+        path = Path(configured).expanduser()
+    elif xdg := os.environ.get("XDG_STATE_HOME"):
+        path = Path(xdg).expanduser() / "roundtable"
+    else:
+        path = Path.home() / ".local" / "state" / "roundtable"
+    return path.resolve() if resolve else path
 
 
 def get_configured_cli_setting(key: str) -> str | None:
@@ -1487,7 +1572,7 @@ def validate_config_files(
                 errs.extend(val_errs)
                 if not is_repo and repo_root and parsed.get("storage.state_dir"):
                     try:
-                        validate_state_root_outside_repo(parsed["storage.state_dir"], repo_root)
+                        validate_state_root(parsed["storage.state_dir"], repo_root)
                     except ValueError as exc:
                         errs.append(f"storage.state_dir: {exc}")
             except Exception as exc:

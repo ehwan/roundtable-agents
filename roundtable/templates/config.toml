@@ -8,9 +8,9 @@
 # Uncomment and edit any setting you want to configure explicitly, or use `meeting.sh config set <key> <value>`.
 # Never store API keys, tokens, or credentials in this file.
 
-# Live session storage (trusted user config only; always enforced outside the target repo)
+# Live session storage (trusted user config only)
 [storage]
-# External directory for live session state, locks, and managed worktrees. Must stay outside the target repository. Unset uses $XDG_STATE_HOME/roundtable or ~/.local/state/roundtable.
+# Directory for live session state, locks, and managed worktrees. For project-local state, set $ROUNDTABLE_STATE_DIR to the absolute path of <repo>/.roundtable-tmp. Unset uses $XDG_STATE_HOME/roundtable or ~/.local/state/roundtable.
 # (type: str; default: unset; env: $ROUNDTABLE_STATE_DIR)
 # state_dir = "~/.local/state/roundtable"
 

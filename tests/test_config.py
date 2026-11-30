@@ -30,8 +30,9 @@ from lib.config import (  # noqa: E402
     resolve_effective_config,
     set_config_value,
     unset_config_value,
-    validate_state_root_outside_repo,
+    validate_state_root,
 )
+from lib.git_ops import capture_git_snapshot  # noqa: E402
 
 
 def _init_git_repo(repo_dir: Path) -> Path:
@@ -251,11 +252,11 @@ class RoundtableConfigTests(unittest.TestCase):
 
         # State root inside repo (direct or via symlink) rejected
         with self.assertRaises(ValueError):
-            validate_state_root_outside_repo(repo / ".roundtable" / "state", repo)
+            validate_state_root(repo / ".roundtable" / "state", repo)
         sym = self.tmp / "state-symlink"
         sym.symlink_to(repo / ".roundtable")
         with self.assertRaises(ValueError):
-            validate_state_root_outside_repo(sym, repo)
+            validate_state_root(sym, repo)
 
         bad_env = dict(self.env, ROUNDTABLE_STATE_DIR=str(repo / "nested-state"))
         rc, _, err = self._run(
@@ -555,17 +556,19 @@ class RoundtableSetupTests(HermeticUnitTestCase):
             capture_output=True,
         )
 
-    def _start_meeting(self, repo: Path, *flags: str) -> dict:
-        result = subprocess.run(
-            [
-                str(SCRIPTS_DIR / "meeting.sh"), "init", "--repo", str(repo),
-                "--title", "Setup check", "--agenda", "Check resolution",
-                "--host", "codex", *flags,
-            ],
+    def _run_meeting(self, repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(SCRIPTS_DIR / "meeting.sh"), *args],
             cwd=repo,
             text=True,
             capture_output=True,
-            check=True,
+            check=check,
+        )
+
+    def _start_meeting(self, repo: Path, *flags: str) -> dict:
+        result = self._run_meeting(
+            repo, "init", "--repo", str(repo), "--title", "Setup check",
+            "--agenda", "Check resolution", "--host", "codex", *flags,
         )
         return json.loads(result.stdout)
 
@@ -640,6 +643,131 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self.assertNotEqual(preview.returncode, 0)
         self.assertIn("STATE_DIR_INSIDE_REPO", preview.stderr)
         self.assertFalse((repo / "roundtable-state").exists())
+
+    def test_project_state_stays_out_of_git_and_snapshots(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "project")
+        state_root = repo / ".roundtable-tmp"
+        os.environ["ROUNDTABLE_STATE_DIR"] = str(state_root)
+
+        preview = self._run_config(repo / "src", "show", "--setup", "--json")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertTrue(json.loads(preview.stdout)["first_run"])
+        self.assertFalse(state_root.exists())
+
+        before = capture_git_snapshot(str(repo))
+        meeting = self._start_meeting(repo)
+        session_id = meeting["session_id"]
+        session = state_root / "sessions" / session_id
+        self.assertEqual(Path(meeting["state_dir"]), session)
+        self.assertEqual(meeting["baseline_snapshot_id"], before["snapshot_id"])
+        self.assertTrue((session / "state.json").is_file())
+        self.assertEqual(stat.S_IMODE(state_root.stat().st_mode), 0o700)
+        self.assertEqual((state_root / ".gitignore").read_text(), "*\n")
+
+        self._run_meeting(
+            repo, "decide", session_id, "--by", "codex", "--decision-id", "D-1",
+            "--chosen", "Example", "--rationale", "Exercise worktree", "--scope", "src",
+            "--implementer", "codex", "--reviewer", "claude", "--allowed-path", "src/",
+        )
+        entered = self._run_meeting(repo, "phase", session_id, "implement", "--user-approved")
+        worktree = Path(json.loads(entered.stdout)["work_root"])
+        self.assertEqual(worktree, session / "worktree")
+        (worktree / "src" / "app.py").write_text("value = 2\n")
+        self.assertEqual(capture_git_snapshot(str(worktree))["unstaged_files"], ["src/app.py"])
+        self.assertEqual(capture_git_snapshot(str(repo))["snapshot_id"], before["snapshot_id"])
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+        self.assertEqual(capture_git_snapshot(str(repo))["staged_files"], [])
+
+        (repo / "src" / "app.py").write_text("value = 3\n")
+        snapshot = capture_git_snapshot(str(repo))
+        self.assertEqual(list(snapshot["files"]), ["src/app.py"])
+        self.assertEqual(snapshot["untracked_files"], [])
+        later = self._run_config(repo, "show", "--setup", "--json")
+        self.assertEqual(later.returncode, 0, later.stderr)
+        self.assertFalse(json.loads(later.stdout)["first_run"])
+
+    def test_project_state_rejects_unsafe_directories(self) -> None:
+        external = self.tmp / "external"
+        external.mkdir()
+        ignore_source = external / "ignore"
+        ignore_source.write_text("*\n")
+        for case in ("symlink", "ignore-symlink", "sessions-symlink", "wrong-ignore", "foreign-content"):
+            with self.subTest(case=case):
+                repo = init_hermetic_git_repo(self.tmp / case)
+                state_root = repo / ".roundtable-tmp"
+                if case == "symlink":
+                    state_root.symlink_to(external, target_is_directory=True)
+                else:
+                    state_root.mkdir(mode=0o700)
+                    if case == "ignore-symlink":
+                        (state_root / ".gitignore").symlink_to(ignore_source)
+                    elif case == "sessions-symlink":
+                        (state_root / ".gitignore").write_text("*\n")
+                        (state_root / "sessions").symlink_to(external, target_is_directory=True)
+                    elif case == "wrong-ignore":
+                        (state_root / ".gitignore").write_text("*.log\n")
+                    else:
+                        (state_root / "user-file").touch()
+                os.environ["ROUNDTABLE_STATE_DIR"] = str(state_root)
+                result = self._run_config(repo, "show", "--setup", "--json")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("UNSAFE_REPO_STATE_DIR", result.stderr)
+        self.assertEqual(list(external.iterdir()), [ignore_source])
+
+    def test_project_state_requires_explicit_environment_and_own_repository(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "project")
+        other = init_hermetic_git_repo(self.tmp / "other")
+        state_root = repo / ".roundtable-tmp"
+        for configured, target in ((".roundtable-tmp", repo), (str(state_root / "nested"), repo), (str(state_root), other)):
+            with self.subTest(configured=configured, target=target):
+                os.environ["ROUNDTABLE_STATE_DIR"] = configured
+                preview = self._run_config(target, "show", "--setup")
+                self.assertNotEqual(preview.returncode, 0)
+                self.assertIn("STATE_DIR_INSIDE_REPO", preview.stderr)
+        os.environ.pop("ROUNDTABLE_STATE_DIR")
+        self.config_file.parent.mkdir(parents=True)
+        self.config_file.write_text(f'[storage]\nstate_dir = "{state_root}"\n')
+        preview = self._run_config(repo, "show", "--setup")
+        self.assertNotEqual(preview.returncode, 0)
+        self.assertIn("STATE_DIR_INSIDE_REPO", preview.stderr)
+        self.assertFalse(state_root.exists())
+
+    def test_project_state_refuses_inplace_implementation_but_allows_discussion(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "project")
+        state_root = repo / ".roundtable-tmp"
+        os.environ["ROUNDTABLE_STATE_DIR"] = str(state_root)
+        result = self._run_meeting(
+            repo, "init", "--repo", str(repo), "--title", "Inplace", "--agenda", "Test",
+            "--isolation", "inplace", check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("PROJECT_STATE_REQUIRES_WORKTREE", result.stderr)
+        self.assertFalse(state_root.exists())
+        self.assertEqual(self._start_meeting(repo, "--mode", "discuss")["isolation"], "inplace")
+
+    def test_project_state_rechecks_ignore_and_git_tracking_on_next_command(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "project")
+        state_root = repo / ".roundtable-tmp"
+        os.environ["ROUNDTABLE_STATE_DIR"] = str(state_root)
+        session_id = self._start_meeting(repo)["session_id"]
+        ignore = state_root / ".gitignore"
+        ignore.unlink()
+        result = self._run_meeting(repo, "snapshot", session_id, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing its Roundtable .gitignore", result.stderr)
+        self.assertFalse(ignore.exists())
+
+        ignore.write_text("*\n")
+        subprocess.run(["git", "add", "-f", ".roundtable-tmp/.gitignore"], cwd=repo, check=True)
+        result = self._run_meeting(repo, "snapshot", session_id, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("tracked or staged contents", result.stderr)
+
+        subprocess.run(["git", "commit", "-qm", "Track the reserved path"], cwd=repo, check=True)
+        subprocess.run(["git", "rm", "--cached", "-q", ".roundtable-tmp/.gitignore"], cwd=repo, check=True)
+        preview = self._run_config(repo, "show", "--setup")
+        self.assertNotEqual(preview.returncode, 0)
+        self.assertIn("tracked or staged contents", preview.stderr)
 
 
 if __name__ == "__main__":

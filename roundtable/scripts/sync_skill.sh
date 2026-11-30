@@ -16,7 +16,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from lib.config import validate_state_root_outside_repo
+from lib.config import validate_configured_state_root
 from lib.constants import SKILL_VERSION, get_state_root
 from lib.git_ops import is_git_repo, resolve_repo_root
 from lib.storage import is_pid_alive, read_json
@@ -179,12 +179,11 @@ def main():
         if target not in targets:
             targets.append(target)
 
-    state_root = get_state_root()
     if args.target == "local":
         target_repo = resolve_repo_root(str(project))
-        validate_state_root_outside_repo(state_root, target_repo)
-    elif is_git_repo(str(source.parent)):
-        validate_state_root_outside_repo(state_root, resolve_repo_root(str(source.parent)))
+        validate_configured_state_root(target_repo)
+    elif not validate_configured_state_root() and is_git_repo(str(source.parent)):
+        validate_configured_state_root(resolve_repo_root(str(source.parent)))
 
     if args.check:
         source_hash = content_hash(source)

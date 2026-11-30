@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from .config import validate_configured_state_root
 from .constants import get_state_root, redact_secrets
 
 
@@ -140,6 +141,8 @@ def session_lock(session_id: str, timeout_sec: float = 15.0) -> Iterator[None]:
     """Exclusive per-session lock stored outside the session dir so deletion stays serialized."""
     if not session_id or "/" in session_id or "\\" in session_id or ".." in session_id:
         raise ValueError(f"Invalid session_id: {session_id!r}")
+    if validate_configured_state_root(require_initialized=True) and session_dir(session_id).is_symlink():
+        raise ValueError(f"UNSAFE_REPO_STATE_DIR: session {session_id} must be a real directory")
     ldir = ensure_private_dir(get_state_root() / "locks")
     digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:24]
     lpath = ldir / f"session-{digest}.flock"

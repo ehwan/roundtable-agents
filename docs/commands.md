@@ -20,7 +20,7 @@ Warnings emit once at 80% of each numeric budget. Optional per-sub-CLI token cap
 
 ### `verify_env.sh`
 
-Check WSL tools, CLI capability flags, write access, external `state_dir` enforcement, auth status, and optional live `--smoke` checks for sub-CLIs.
+Check WSL tools, CLI capability flags, state directory validity, write access, auth status, and optional live `--smoke` checks for sub-CLIs.
 
 Including AGY under a Codex or Claude host returns `AGY_SUBCLI_NOT_SUPPORTED` before probing any CLI. Start an interactive AGY host to include AGY, or select `codex,claude`. [Provider policy rules](../roundtable/rules/authentication.md#provider-policy-sources)
 
@@ -94,6 +94,18 @@ Open a new session in your host, or run /skills reload in AGY.
 ## 2. Configuration Commands (`config.sh` / `meeting.sh config`)
 
 `./scripts/config.sh <subcommand>` and `./scripts/meeting.sh config <subcommand>` invoke the exact same parser. Both are refused when `ROUNDTABLE_SUBCLI=1`.
+
+### Project-local state
+
+From the Git repository root, set the following before launching your host or running Roundtable commands. Keep the same value throughout the meeting.
+
+```bash
+export ROUNDTABLE_STATE_DIR="$PWD/.roundtable-tmp"
+```
+
+Roundtable creates the private directory and its own `.gitignore` on meeting initialization. Git and Roundtable snapshots then ignore the state and any nested worktrees. Setup previews leave the filesystem untouched. Git worktree creation and removal still need access to Git metadata.
+
+Project-local state supports discussion, planning, review, and full meetings with worktree isolation. Full meetings with `inplace` isolation use external state. Git cleanup with `git clean -x` can remove ignored state.
 
 ### `config init`
 

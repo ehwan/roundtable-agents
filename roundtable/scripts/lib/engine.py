@@ -21,9 +21,9 @@ from typing import Any
 from .cli_runner import _kill_process_group, run_sub_cli
 from .config import (
     resolve_effective_config,
+    validate_configured_state_root,
     validate_effort_level,
     validate_model_name,
-    validate_state_root_outside_repo,
 )
 from .constants import (
     AGY_SUBCLI_ERROR,
@@ -50,7 +50,6 @@ from .constants import (
     session_participants,
 )
 from .git_ops import (
-    _run_git,
     apply_worktree_patch,
     capture_git_snapshot,
     check_allowed_paths,
@@ -60,6 +59,7 @@ from .git_ops import (
     create_isolated_worktree,
     detect_drift,
     export_worktree_patch,
+    git_path_is_tracked,
     is_allowed_paths_subset,
     is_git_repo,
     remove_isolated_worktree,
@@ -348,7 +348,7 @@ def init_session(
     use_repo_config: bool = True,
 ) -> dict[str, Any]:
     repo_root = resolve_repo_root(repo)
-    validate_state_root_outside_repo(get_state_root(), repo_root)
+    project_storage = validate_configured_state_root(repo_root)
 
     # Validate explicit CLI overrides up front for clear errors
     cli_overrides: dict[str, Any] = {}
@@ -435,6 +435,9 @@ def init_session(
             raise ValueError("WORKTREE_REQUIRES_GIT: --isolation worktree requires a Git repository")
         eff_isolation = str(eff_isolation_cfg)
 
+    if project_storage and eff_mode == "full" and eff_isolation == "inplace":
+        raise ValueError("PROJECT_STATE_REQUIRES_WORKTREE: use worktree isolation or an external state directory")
+
     # Standalone review base pinning
     eff_review_base: str | None = eff_review_base_cfg
     review_base_commit: str | None = None
@@ -450,6 +453,8 @@ def init_session(
     if sdir.exists():
         raise FileExistsError(f"Session already exists: {sid}")
 
+    if project_storage:
+        validate_configured_state_root(repo_root, initialize=True)
     ensure_private_dir(sdir)
     baseline = capture_git_snapshot(repo_root)
     atomic_write_json(baseline_path(sid), baseline)
@@ -608,12 +613,13 @@ def init_session(
 
 def list_sessions(repo: str | None = None) -> list[dict[str, Any]]:
     """List saved sessions using metadata ONLY (never reads transcript/knowledge/summary)."""
+    project_storage = validate_configured_state_root()
     sroot = get_state_root() / "sessions"
     if not sroot.exists():
         return []
     out: list[dict[str, Any]] = []
     for child in sorted(sroot.iterdir()):
-        if not child.is_dir():
+        if not child.is_dir() or (project_storage and child.is_symlink()):
             continue
         sp = child / "state.json"
         if not sp.exists():
@@ -740,16 +746,8 @@ def export_session_to_repo(session_id: str, out: str | None = None) -> dict[str,
 
     if resolve_repo_root(str(root)) != str(root):
         raise ValueError("Stored repository root no longer matches the current repository")
-    if is_git_repo(str(root)):
-        index = _run_git(str(root), ["ls-files", "-z", "--", ".roundtable"], check=True)
-        head = _run_git(str(root), ["rev-parse", "--verify", "--quiet", "HEAD"])
-        if head.returncode not in (0, 1):
-            head.check_returncode()
-        tracked_at_head = head.returncode == 0 and _run_git(
-            str(root), ["ls-tree", "-z", "HEAD", "--", ".roundtable"], check=True,
-        ).stdout
-        if index.stdout or tracked_at_head:
-            raise ValueError("Export refused: .roundtable is tracked or staged in Git")
+    if is_git_repo(str(root)) and git_path_is_tracked(str(root), ".roundtable"):
+        raise ValueError("Export refused: .roundtable is tracked or staged in Git")
 
     transcript = view_session(session_id, "transcript")["formatted"]
     documents = {"transcript.md": transcript}
@@ -1660,6 +1658,8 @@ def transition_phase(
         if new_phase == "implement":
             if state["mode"] in ("discuss", "plan", "review"):
                 raise RuntimeError(f"MODE_FORBIDS_IMPLEMENTATION: session mode is {state['mode']}")
+            if state.get("isolation", "inplace") == "inplace" and get_state_root().is_relative_to(orig_repo_root):
+                raise RuntimeError("PROJECT_STATE_REQUIRES_WORKTREE: use an external state directory for inplace implementation")
             dec = state.get("decision")
             if not dec:
                 raise RuntimeError("DECISION_REQUIRED: record a moderator DECISION before entering implement phase")
@@ -2515,7 +2515,7 @@ def invoke_participant(
         with session_lock(session_id):
             state = _load_state(session_id)
             _validate_sub_cli(state, participant, "invoke")
-            validate_state_root_outside_repo(get_state_root(), state["repo_root"])
+            validate_configured_state_root(state["repo_root"], require_initialized=True)
             transcript = read_transcript(session_id)
             active_root = work_root(state)
 

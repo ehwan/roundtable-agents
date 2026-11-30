@@ -39,7 +39,7 @@ export PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 CONFIG="$(python3 -B - "$HOST" "$REPO_ARG" "${SELECTION[@]}" <<'PY'
 import os
 import sys
-from lib.config import get_user_config_path, validate_state_root_outside_repo
+from lib.config import get_user_config_path, validate_configured_state_root
 from lib.constants import get_state_root, resolve_participants
 from lib.git_ops import is_git_repo, resolve_repo_root
 
@@ -48,15 +48,13 @@ try:
     repo_arg = sys.argv[2] or None
     selection = sys.argv[3:]
     participants = resolve_participants(host, *selection)
-    state_root = get_state_root()
     if repo_arg:
-        validate_state_root_outside_repo(state_root, resolve_repo_root(repo_arg))
+        validate_configured_state_root(resolve_repo_root(repo_arg))
     else:
         cwd_root = resolve_repo_root(os.getcwd())
-        if is_git_repo(cwd_root):
-            validate_state_root_outside_repo(state_root, cwd_root)
+        validate_configured_state_root(cwd_root if is_git_repo(cwd_root) else None)
     print(" ".join(participants))
-    print(state_root)
+    print(get_state_root())
     print(get_user_config_path())
 except ValueError as exc:
     sys.exit(str(exc))

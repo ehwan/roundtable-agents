@@ -129,6 +129,18 @@ def is_git_repo(repo_root: str) -> bool:
     return proc.returncode == 0 and proc.stdout.decode("utf-8", errors="replace").strip() == "true"
 
 
+def git_path_is_tracked(repo_root: str, path: str) -> bool:
+    """Check both the index and HEAD so staged removals cannot hide tracked paths."""
+    index = _run_git(repo_root, ["ls-files", "-z", "--", path], check=True)
+    if index.stdout:
+        return True
+    head = _run_git(repo_root, ["rev-parse", "--verify", "--quiet", "HEAD"])
+    if head.returncode == 1:
+        return False
+    head.check_returncode()
+    return bool(_run_git(repo_root, ["ls-tree", "-z", "HEAD", "--", path], check=True).stdout)
+
+
 def _file_sha256_safe(root: Path, rel: str) -> str:
     """Hash a worktree path using descriptor-relative O_NOFOLLOW traversal (never follows symlinks)."""
     fd, note = _open_safe_worktree_fd(root, rel)

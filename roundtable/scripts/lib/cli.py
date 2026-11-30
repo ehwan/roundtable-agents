@@ -23,9 +23,9 @@ from .config import (
     set_config_value,
     unset_config_value,
     validate_config_files,
+    validate_configured_state_root,
     validate_effort_level,
     validate_model_name,
-    validate_state_root_outside_repo,
 )
 from .constants import DEFAULT_HOST, PARTICIPANTS, redact_secrets, redact_secrets_deep
 from .engine import (
@@ -798,7 +798,7 @@ def main(argv: list[str] | None = None) -> int:
                         use_repo_config=use_repo_config,
                     )
                     if args.setup:
-                        validate_state_root_outside_repo(resolved["resolved_state_dir"], repo_root)
+                        validate_configured_state_root(repo_root)
                         first_run = not list_sessions(repo_root)
                         if args.as_json:
                             preview = {
