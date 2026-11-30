@@ -1,12 +1,14 @@
 # Roundtable Agents
 
-**Run a code roundtable in Linux or WSL. Agents discuss the change, one implements it, and another reviews the result.**
+**Roundtable Agents is a skill for Codex, Claude Code, and Antigravity to discuss code changes in local roundtables on Linux or WSL, with one agent implementing each change and another reviewing it.**
 
 [Quick start](#quick-start) · [Hosts and roles](#hosts-and-roles) · [Example](#example-in-action) · [Skill guide](roundtable/SKILL.md) · [Command reference](docs/commands.md)
 
 <img src="docs/assets/roundtable-overview.svg" alt="Choose Antigravity, Codex, or Claude as the interactive host. Participants discuss, moderate, implement, and review through a shared roundtable workflow.">
 
 ## Quick Start
+
+To run a roundtable, install and sign in to **at least two** of Codex (`codex`), Claude Code (`claude`), and Antigravity (`agy`). If you use Antigravity, start the meeting there as the interactive host. [Hosts and roles](#hosts-and-roles)
 
 Run the installer from the checkout to set up the Roundtable skill for Antigravity, Codex, and Claude Code in one step.
 
@@ -18,7 +20,7 @@ Run the installer from the checkout to set up the Roundtable skill for Antigravi
 ./roundtable/scripts/sync_skill.sh local /path/to/your/project
 ```
 
-Installation copies local files using Bash, Git, and Python 3.10+. To run a meeting, install and sign in to the CLIs in your roster. The example below uses `codex` and `claude`.
+Installation copies local files using Bash, Git, and Python 3.10+. The example below uses `codex` and `claude`.
 
 ### Example in Action
 
