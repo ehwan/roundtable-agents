@@ -14,7 +14,7 @@ case "${1:-}" in
     ;;
   --force|"")
     ./roundtable/scripts/sync_skill.sh local . "$@"
-    printf '%s\n' 'Run /skills reload in AGY or open a new conversation.'
+    printf '%s\n' 'Open a new session in your host, or run /skills reload in AGY.'
     ;;
   -h|--help)
     printf '%s\n' 'Usage: dev_sync.sh [--check | --force]'

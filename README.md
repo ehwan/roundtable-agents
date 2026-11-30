@@ -8,17 +8,17 @@
 
 ## Quick Start
 
-Install Bash, Git, Python 3.10+, and the official CLIs you want to include. Sign in to each CLI with its usual account. For the Codex-hosted example below, you need `codex` and `claude`.
-
-From the Roundtable Agents checkout, pick an installation scope for Codex:
+Run the installer from the checkout to set up the Roundtable skill for Antigravity, Codex, and Claude Code in one step.
 
 ```bash
 # Available across your projects
-./roundtable/scripts/sync_skill.sh codex-global
+./roundtable/scripts/sync_skill.sh global
 
 # Or install for one project
 ./roundtable/scripts/sync_skill.sh local /path/to/your/project
 ```
+
+Installation copies local files using Bash, Git, and Python 3.10+. To run a meeting, install and sign in to the CLIs in your roster. The example below uses `codex` and `claude`.
 
 ### Example in Action
 
@@ -51,7 +51,7 @@ $roundtable Discuss and implement CSV export for the report. Then run the tests
 and have Claude review the change. Run the meeting in English.
 ```
 
-Watch the discussion in the host session and approve implementation when the group has a decision. The [skill guide](roundtable/SKILL.md#install-and-invoke) covers install targets for all three hosts, environment checks, and the meeting workflow.
+Watch the discussion in the host session and approve implementation when the group has a decision. The skill guide covers where the skill is installed, how to invoke it in each host, and how to check your environment. [Skill guide](roundtable/SKILL.md#install-and-invoke)
 
 On a project's first meeting, the skill previews the profile, mode, language, and isolation defaults. Continue with inherited settings, adjust the meeting, or save selected project defaults. To revisit that preview from the checkout, run `./roundtable/scripts/config.sh show --setup --repo /path/to/your/project`. [First-meeting setup](roundtable/SKILL.md#0-first-meeting-setup)
 

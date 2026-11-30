@@ -132,7 +132,7 @@ def main():
     script_dir = Path(sys.argv[1])
     parser = argparse.ArgumentParser(
         prog="sync_skill.sh",
-        usage="%(prog)s [--force | --check] [global | agy-global | codex-global | claude-global | local [REPO_ROOT] | claude-local [REPO_ROOT] | TARGET_DIR]",
+        usage="%(prog)s [--force | --check] [global | local [REPO_ROOT] | TARGET_DIR]",
     )
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--force", action="store_true", help="allow replacing an installation with active sessions")
@@ -140,39 +140,66 @@ def main():
     parser.add_argument("target", nargs="?", default="local")
     parser.add_argument("repo", nargs="?")
     args = parser.parse_intermixed_args(sys.argv[2:])
-    if args.repo is not None and args.target not in ("local", "claude-local"):
-        parser.error("REPO_ROOT is only supported with local or claude-local")
+    # Reject former installer options before they can become relative paths.
+    if args.target in ("agy-global", "codex-global", "claude-global", "claude-local"):
+        parser.error(f"Unknown install target {args.target!r}. Use global or local.")
+    if args.repo is not None and args.target != "local":
+        parser.error("REPO_ROOT is only supported with local")
 
     source = script_dir.parent.resolve()
-    if args.target in ("global", "agy-global"):
-        destination = Path.home() / ".gemini" / "config" / "skills" / "roundtable"
-    elif args.target == "codex-global":
-        destination = Path.home() / ".agents" / "skills" / "roundtable"
-    elif args.target == "claude-global":
-        destination = Path.home() / ".claude" / "skills" / "roundtable"
+    if args.target == "global":
+        home = Path.home()
+        destinations = [
+            home / ".gemini/config/skills/roundtable",
+            home / ".agents/skills/roundtable",
+            home / ".claude/skills/roundtable",
+        ]
     elif args.target == "local":
-        destination = Path(args.repo or os.getcwd()).expanduser() / ".agents" / "skills" / "roundtable"
-    elif args.target == "claude-local":
-        destination = Path(args.repo or os.getcwd()).expanduser() / ".claude" / "skills" / "roundtable"
+        project = Path(args.repo or os.getcwd()).expanduser()
+        destinations = [
+            project / ".agents/skills/roundtable",
+            project / ".claude/skills/roundtable",
+        ]
     else:
-        destination = Path(args.target).expanduser()
-    if destination.is_symlink():
-        raise ValueError(f"Install target is a symlink: {destination}")
-    target = destination.resolve()
-    if target == source or target in source.parents or source in target.parents:
-        raise ValueError(f"Target overlaps the source or is a symlink: {target}")
+        destinations = [Path(args.target).expanduser()]
+
+    targets = []
+    for destination in destinations:
+        if destination.is_symlink():
+            raise ValueError(f"Install target is a symlink: {destination}")
+        target = destination.resolve()
+        if target == source or target in source.parents or source in target.parents:
+            raise ValueError(f"Target overlaps the source: {target}")
+        if any(target in other.parents or other in target.parents for other in targets):
+            raise ValueError(f"Install targets overlap: {target}")
+        if not args.check:
+            for path in (target, *target.parents):
+                if path.exists() and not path.is_dir():
+                    raise ValueError(f"Install path must be a directory: {path}")
+        if target not in targets:
+            targets.append(target)
+
     state_root = get_state_root()
-    if args.target in ("local", "claude-local"):
-        target_repo = resolve_repo_root(args.repo or os.getcwd())
+    if args.target == "local":
+        target_repo = resolve_repo_root(str(project))
         validate_state_root_outside_repo(state_root, target_repo)
     elif is_git_repo(str(source.parent)):
         validate_state_root_outside_repo(state_root, resolve_repo_root(str(source.parent)))
+
     if args.check:
-        if not target.is_dir() or content_hash(source) != content_hash(target):
-            print(f"Skill drift: {source} differs from {target}", file=sys.stderr)
-            return 1
-        print(f"Skill in sync: {target}")
-    else:
+        source_hash = content_hash(source)
+        result = 0
+        for target in targets:
+            if not target.is_dir() or source_hash != content_hash(target):
+                print(f"Skill drift: {source} differs from {target}", file=sys.stderr)
+                result = 1
+            else:
+                print(f"Skill in sync: {target}")
+        return result
+
+    if not args.force and any(target.exists() for target in targets):
+        require_inactive_sessions()
+    for target in targets:
         install(source, target, args.force)
         print(f"Synced {source} -> {target}")
     return 0

@@ -31,25 +31,25 @@ The user starts the **interactive host** in AGY, Codex CLI, or Claude Code. The 
 
 ## Install and Invoke
 
-Install Bash, Git, Python 3.10+, and the official CLIs for the roster you want. Sign in to each configured CLI through its normal login. From the Roundtable Agents checkout, install for your user or for one project. This example uses Codex as the host:
+From the Roundtable Agents checkout, install the skill for all three hosts at once. Choose an installation for your user account or for one project.
 
 ```bash
 # Install for your user across projects
-./roundtable/scripts/sync_skill.sh codex-global
+./roundtable/scripts/sync_skill.sh global
 
 # Or install just for the target project
 ./roundtable/scripts/sync_skill.sh local /path/to/project
 ```
 
-Choose the matching installer target and invocation for your host:
+The installer uses Bash, Git, and Python 3.10+ to copy the skill locally. With no arguments, it installs into the current directory. Install and sign in to the official CLIs in your roster before running a meeting.
 
-| Host | Home install target | Project install target | Invoke |
+| Host | Home skill directory | Project skill directory | Invoke |
 | --- | --- | --- | --- |
-| AGY | `global` or `agy-global` → `~/.gemini/config/skills/roundtable` | `local <REPO_ROOT>` → `.agents/skills/roundtable` | `/roundtable` after `/skills reload` or in a new conversation |
-| Codex CLI | `codex-global` → `~/.agents/skills/roundtable` | `local <REPO_ROOT>` → `.agents/skills/roundtable` | `$roundtable`. Restart Codex if the skill does not appear |
-| Claude Code | `claude-global` → `~/.claude/skills/roundtable` | `claude-local <REPO_ROOT>` → `.claude/skills/roundtable` | `/roundtable`. Open a new session and check project trust if the skill does not appear |
+| AGY | `~/.gemini/config/skills/roundtable` | `.agents/skills/roundtable` | `/roundtable` after `/skills reload` or in a new conversation |
+| Codex CLI | `~/.agents/skills/roundtable` | `.agents/skills/roundtable` | `$roundtable`. Restart Codex if the skill does not appear |
+| Claude Code | `~/.claude/skills/roundtable` | `.claude/skills/roundtable` | `/roundtable`. Open a new session and check project trust if the skill does not appear |
 
-From the checkout, run `./roundtable/scripts/sync_skill.sh <target>` and then use the command for your host from inside the target project. For example, launch Codex in the project and enter `$roundtable Discuss and implement CSV export, then ask Claude to review.`
+Open your chosen host inside the project and invoke the skill. For example, launch Codex in the project and enter `$roundtable Discuss and implement CSV export, then ask Claude to review.`
 
 Before a first live run, check your chosen CLIs, login status, and state storage with `./roundtable/scripts/verify_env.sh --host codex --participants codex,claude --repo /path/to/project` from the checkout. The installer stages and verifies the package before replacement. It refuses to replace an installation while the configured state directory contains an active meeting or live call unless you explicitly use `--force`.
 

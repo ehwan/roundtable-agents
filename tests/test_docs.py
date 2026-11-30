@@ -69,7 +69,8 @@ class RoundtableDocumentationTests(unittest.TestCase):
 
     def test_readme_starts_meetings_with_the_skill_and_labels_the_three_way_example(self) -> None:
         readme = (WORKSPACE_ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("sync_skill.sh codex-global", readme)
+        self.assertIn("sync_skill.sh global\n", readme)
+        self.assertNotIn("sync_skill.sh codex-global", readme)
         self.assertIn("sync_skill.sh local /path/to/your/project", readme)
         self.assertIn("$roundtable Discuss", readme)
         self.assertIn("roundtable/SKILL.md#install-and-invoke", readme)

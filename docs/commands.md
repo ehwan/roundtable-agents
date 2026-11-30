@@ -52,28 +52,29 @@ Kernel          : Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
 
 ### `sync_skill.sh`
 
-Install, update, or hash-check the portable `roundtable/` package. Refuses to overwrite while any session is active unless `--force` is passed.
+Install or update the local `roundtable/` package for AGY, Codex, and Claude Code. Use `global` for the three home directories or `local [REPO_ROOT]` for the two project directories. With no arguments, the installer uses the current directory as the project.
+
+`--check` reports whether each copy matches the source and exits with status 1 if any copy is missing or differs. Replacing a copy requires inactive sessions or `--force`.
 
 ```bash
 ./roundtable/scripts/sync_skill.sh global
-./roundtable/scripts/sync_skill.sh agy-global
-./roundtable/scripts/sync_skill.sh codex-global
-./roundtable/scripts/sync_skill.sh claude-global
 ./roundtable/scripts/sync_skill.sh local /path/to/repo
-./roundtable/scripts/sync_skill.sh claude-local /path/to/repo
 ./roundtable/scripts/sync_skill.sh --check local /path/to/repo
 ./roundtable/scripts/sync_skill.sh --force local /path/to/repo
 ```
+
+Pass a directory path as `TARGET_DIR` to copy the package to a custom location.
 
 Sample output:
 
 ```text
 Synced /path/to/roundtable-agents/roundtable -> /path/to/repo/.agents/skills/roundtable
+Synced /path/to/roundtable-agents/roundtable -> /path/to/repo/.claude/skills/roundtable
 ```
 
 ### `scripts/dev_sync.sh` (Repository Development Only)
 
-Check or refresh the local `.agents/skills/roundtable` mirror inside this repository.
+Check or refresh the local `.agents/skills/roundtable` and `.claude/skills/roundtable` mirrors inside this repository.
 
 ```bash
 ./scripts/dev_sync.sh --check
@@ -84,7 +85,8 @@ Sample output:
 
 ```text
 Synced /path/to/roundtable-agents/roundtable -> /path/to/roundtable-agents/.agents/skills/roundtable
-Run /skills reload in AGY or open a new conversation.
+Synced /path/to/roundtable-agents/roundtable -> /path/to/roundtable-agents/.claude/skills/roundtable
+Open a new session in your host, or run /skills reload in AGY.
 ```
 
 ---
