@@ -1,0 +1,159 @@
+# Roundtable Agents Configuration File
+#
+# Scope: User global config (~/.config/roundtable/config.toml)
+# Precedence: CLI flags > environment variables > repo .roundtable.toml > user config.toml > profile/defaults
+# Supported TOML subset: [section] / [a.b] tables, # comments, quoted strings, integers, floats, booleans (true/false), and single-line string arrays.
+#
+# Every option below is commented out by default so built-in defaults and profile presets apply.
+# Uncomment and edit any setting you want to configure explicitly, or use `meeting.sh config set <key> <value>`.
+# Never store API keys, tokens, or credentials in this file.
+
+# Live session storage (trusted user config only; always enforced outside the target repo)
+[storage]
+# External directory for live session state, locks, and managed worktrees. Must stay outside the target repository. Unset uses $XDG_STATE_HOME/roundtable or ~/.local/state/roundtable.
+# (type: str; default: unset; env: $ROUNDTABLE_STATE_DIR)
+# state_dir = "~/.local/state/roundtable"
+
+# Redacted Markdown export to <repo>/.roundtable/
+[export]
+# Automatically export redacted Markdown copies (transcript, summary, decision, review) to <repo>/.roundtable/ when a session reaches phase complete.
+# (type: bool; default: false)
+# auto_to_repo = false
+
+# Optional subdirectory under <repo>/.roundtable/ used by auto-export or default export (for example: .roundtable/archive). Must remain strictly inside .roundtable/.
+# (type: str; default: unset)
+# dir = ".roundtable/sessions"
+
+# Default session options (overridden by CLI flags on `meeting.sh init`)
+[defaults]
+# Default interactive host CLI (agy, codex, or claude). AGY participates only as the interactive host.
+# (type: str; allowed: agy | codex | claude; default: "agy")
+# host = "agy"
+
+# Default meeting participant roster (at least 2 of agy, codex, claude). Unset defaults to [agy, codex, claude] for AGY host or [codex, claude] for Codex/Claude host.
+# (type: str_list; allowed: agy | codex | claude; default: unset)
+# participants = ["agy", "codex", "claude"]
+
+# Default moderator participant. Unset defaults to the session host.
+# (type: str; allowed: agy | codex | claude; default: unset)
+# moderator = "agy"
+
+# Default meeting workflow mode (full, discuss, plan, or review).
+# (type: str; allowed: full | discuss | plan | review; default: "full")
+# mode = "full"
+
+# Implementation workspace isolation (worktree or inplace). Unset uses worktree for Git full-mode sessions and inplace otherwise. Repo config requires --trust-repo-config to select inplace.
+# (type: str; allowed: worktree | inplace; default: unset)
+# isolation = "worktree"
+
+# Default operational budget and exploration profile (fast, balanced, or deep).
+# (type: str; allowed: fast | balanced | deep; default: "balanced")
+# profile = "balanced"
+
+# Default discussion output language (auto, ko, or en).
+# (type: str; allowed: auto | ko | en; default: "auto")
+# language = "auto"
+
+# Default base ref for standalone review mode (for example: HEAD, main, or dirty).
+# (type: str; default: unset)
+# review_base = "HEAD"
+
+# Default timeout in seconds for host-executed `meeting.sh run-test` commands.
+# (type: int; min: 1; default: 300)
+# test_timeout = 300
+
+# Default polling interval in seconds for `status.sh --watch`.
+# (type: float; min: 0.1; default: 1.0)
+# status_interval = 1.0
+
+# Default sub-CLI models (AGY model is controlled in Antigravity UI, never set here)
+[models]
+# Explicit Codex sub-CLI model passed via `codex exec -m <model>`. Unset uses Codex CLI's own default. (AGY model is managed by Antigravity UI.)
+# (type: str; default: unset)
+# codex = "gpt-5.4"
+
+# Explicit Claude Code sub-CLI model passed via `claude --model <model>`. Unset uses Claude Code's own default.
+# (type: str; default: unset)
+# claude = "claude-sonnet-4-6"
+
+# Default sub-CLI thinking / reasoning effort levels
+[effort]
+# Codex reasoning effort passed via `-c model_reasoning_effort=<level>` (none, minimal, low, medium, high, or xhigh). Unset uses Codex CLI default.
+# (type: str; allowed: none | minimal | low | medium | high | xhigh; default: unset)
+# codex = "medium"
+
+# Claude Code thinking effort passed via `--effort <level>` (low, medium, high, xhigh, or max). Unset uses Claude Code default.
+# (type: str; allowed: low | medium | high | xhigh | max; default: unset)
+# claude = "high"
+
+# Operational budget overrides (unset keys inherit from the resolved profile preset)
+[limits]
+# Maximum total participant calls across the meeting (unset inherits from profile; balanced=36).
+# (type: int; min: 1; default: unset)
+# max_total_calls = 36
+
+# Maximum calls during the discuss phase (unset inherits from profile; balanced=18).
+# (type: int; min: 1; default: unset)
+# max_discussion_calls = 18
+
+# Maximum moderator stall checks per meeting (unset inherits from profile; balanced=10).
+# (type: int; min: 1; default: unset)
+# max_moderator_checks = 10
+
+# Maximum REQUEST_CHANGES rework cycles (unset inherits from profile; balanced=3).
+# (type: int; min: 1; default: unset)
+# max_revisions = 3
+
+# Consecutive no-progress moderator checks before stall pause (unset inherits from profile; balanced=3).
+# (type: int; min: 1; default: unset)
+# max_no_progress = 3
+
+# Maximum active meeting runtime in seconds (unset inherits from profile; balanced=2700).
+# (type: int; min: 1; default: unset)
+# max_total_seconds = 2700
+
+# Maximum timeout per sub-CLI invocation in seconds (unset inherits from profile; balanced=480).
+# (type: int; min: 1; default: unset)
+# max_call_seconds = 480
+
+# Maximum UTF-8 prompt bytes transmitted per sub-CLI call (unset inherits from profile; balanced=32768).
+# (type: int; min: 512; default: unset)
+# max_input_bytes = 32768
+
+# Transient retry count for read-only sub-CLI calls (unset inherits from profile; balanced=1).
+# (type: int; min: 1; default: unset)
+# max_readonly_retries = 1
+
+# Optional cumulative token budget for Codex sub-CLI
+[token_budgets.codex]
+# Optional cumulative reported token cap for Codex sub-CLI calls.
+# (type: int; min: 1; default: unset)
+# max_tokens = 100000
+
+# When true, block the next Codex call if a previous call returned unmeasured token usage.
+# (type: bool; default: false)
+# strict = false
+
+# Optional cumulative token budget for Claude Code sub-CLI
+[token_budgets.claude]
+# Optional cumulative reported token cap for Claude Code sub-CLI calls.
+# (type: int; min: 1; default: unset)
+# max_tokens = 100000
+
+# When true, block the next Claude call if a previous call returned unmeasured token usage.
+# (type: bool; default: false)
+# strict = false
+
+# Sub-CLI binary overrides and accounting (trusted user config or env only)
+[cli]
+# Optional path or binary name for the Codex CLI (trusted user config or env only).
+# (type: str; default: unset; env: $ROUNDTABLE_CODEX_BIN)
+# codex_bin = "codex"
+
+# Optional path or binary name for the Claude Code CLI (trusted user config or env only).
+# (type: str; default: unset; env: $ROUNDTABLE_CLAUDE_BIN)
+# claude_bin = "claude"
+
+# Override Codex token usage scope detection (per_call or session_cumulative). Unset auto-detects from the Codex CLI version.
+# (type: str; allowed: per_call | session_cumulative; default: unset; env: $ROUNDTABLE_CODEX_USAGE_SCOPE)
+# codex_usage_scope = "session_cumulative"

@@ -1,0 +1,384 @@
+"""Fast unit tests for git_ops.py and engine.py state machine, gates, and crash recovery."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import unittest
+from pathlib import Path
+
+from tests._support import HermeticUnitTestCase, init_hermetic_git_repo
+
+from lib.engine import (  # noqa: E402
+    _enqueue_item,
+    _validate_approval_ref,
+    add_knowledge,
+    compute_next_turn,
+    degrade_participant,
+    delete_session,
+    display_text,
+    init_session,
+    moderator_check,
+    override_limit,
+    record_decision,
+    record_entry,
+    record_review,
+    record_test_result,
+    recover_session,
+    replace_participant_session,
+    restore_participant,
+    run_test_command,
+    snapshot_action,
+    step_session,
+    transition_phase,
+    unblock_issue,
+)
+from lib.git_ops import (  # noqa: E402
+    apply_worktree_patch,
+    capture_git_snapshot,
+    check_allowed_paths,
+    compute_meeting_diff,
+    compute_ref_diff,
+    create_isolated_worktree,
+    detect_drift,
+    export_worktree_patch,
+    is_allowed_paths_subset,
+    is_git_repo,
+    remove_isolated_worktree,
+    resolve_git_ref,
+    resolve_repo_root,
+    validate_allowed_paths,
+)
+from lib.storage import (  # noqa: E402
+    append_transcript_entry,
+    atomic_write_json,
+    read_json,
+    read_transcript,
+    state_path,
+)
+
+
+class GitOpsUnitTests(HermeticUnitTestCase):
+    def test_allowed_paths_validation_matching_subset_and_rename_scope(self) -> None:
+        self.assertEqual(validate_allowed_paths(["src/", ".github/workflows/ci.yml", "docs/my file.md"]), ["src", ".github/workflows/ci.yml", "docs/my file.md"])
+        for bad in (["../outside"], ["/abs/path"], ["src\x00bad"], [""]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    validate_allowed_paths(bad)
+
+        self.assertEqual(check_allowed_paths(["src/a.py", ".env.example"], ["src/", ".env.example"]), [])
+        self.assertEqual(check_allowed_paths(["src/a.py", "other/b.py"], ["src/"]), ["other/b.py"])
+        self.assertEqual(is_allowed_paths_subset(["src/sub/"], ["src/"]), [])
+        self.assertEqual(is_allowed_paths_subset(["other/"], ["src/"]), ["other/"])
+
+        # Rename moves a tracked file across directory boundaries -> both source and destination appear in drift!
+        repo = init_hermetic_git_repo(self.tmp / "rename-repo", {"src/a.py": "x = 1\n", "other/keep.py": "y = 2\n"})
+        pre = capture_git_snapshot(str(repo))
+        subprocess.run(["git", "mv", "src/a.py", "other/a.py"], cwd=repo, check=True)
+        post = capture_git_snapshot(str(repo))
+        drift = detect_drift(pre, post)
+        self.assertTrue(drift["drifted"])
+        self.assertIn("src/a.py", drift["changed_files"])
+        self.assertIn("other/a.py", drift["changed_files"])
+        # Only allowing src/ must reject destination other/a.py; only allowing other/ must reject source src/a.py
+        self.assertEqual(check_allowed_paths(drift["changed_files"], ["src/"]), ["other/a.py"])
+        self.assertEqual(check_allowed_paths(drift["changed_files"], ["other/"]), ["src/a.py"])
+
+    def test_symlink_safe_snapshot_and_ref_diff(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "sym-repo")
+        self.assertTrue(is_git_repo(str(repo)))
+        self.assertEqual(resolve_repo_root(str(repo / "src")), str(repo.resolve()))
+        head_sha = resolve_git_ref(str(repo), "HEAD")
+        self.assertEqual(len(head_sha), 40)
+
+        outside_secret = self.tmp / "outside-secret.txt"
+        outside_secret.write_text("TOP_SECRET_DO_NOT_READ_INTO_DIFF\n", encoding="utf-8")
+        (repo / "link.txt").symlink_to(outside_secret)
+
+        snap = capture_git_snapshot(str(repo))
+        self.assertIn("link.txt", snap["files"])
+        self.assertTrue(snap["files"]["link.txt"]["worktree_sha256"].startswith("special:"))
+
+        ref_diff = compute_ref_diff(str(repo), "HEAD", snap)
+        self.assertNotIn("TOP_SECRET_DO_NOT_READ_INTO_DIFF", ref_diff["diff_text"])
+
+    def test_worktree_apply_rejects_moved_head_and_dirty_overlaps_preserving_index(self) -> None:
+        repo = init_hermetic_git_repo(
+            self.tmp / "wt-repo",
+            {"src/app.py": "val = 1\n", "src/other.py": "keep = 1\n", ".gitignore": "ignored.txt\n"},
+        )
+        base_head = resolve_git_ref(str(repo), "HEAD")
+        wt_path = self.tmp / "session-wt"
+        wt_info = create_isolated_worktree(str(repo), wt_path, base_ref="HEAD")
+        self.assertEqual(wt_info["base_commit"], base_head)
+
+        (wt_path / "src/app.py").write_text("val = 2\n", encoding="utf-8")
+        (wt_path / "src/new_file.py").write_text("new = True\n", encoding="utf-8")
+        exported = export_worktree_patch(str(wt_path), base_head)
+        self.assertEqual(sorted(exported["touched_paths"]), ["src/app.py", "src/new_file.py"])
+
+        # 1) Staged overlap on touched path is rejected and preserves staged content + index
+        (repo / "src/app.py").write_text("val = 99\n", encoding="utf-8")
+        subprocess.run(["git", "add", "src/app.py"], cwd=repo, check=True)
+        index_before = subprocess.run(["git", "ls-files", "-s"], cwd=repo, capture_output=True, text=True, check=True).stdout
+        with self.assertRaises(RuntimeError):
+            apply_worktree_patch(str(repo), exported["patch_bytes"], exported["touched_paths"], expected_base_head=base_head)
+        self.assertEqual((repo / "src/app.py").read_text(encoding="utf-8"), "val = 99\n")
+        self.assertEqual(
+            subprocess.run(["git", "ls-files", "-s"], cwd=repo, capture_output=True, text=True, check=True).stdout,
+            index_before,
+        )
+        subprocess.run(["git", "reset", "-q", "HEAD", "--", "src/app.py"], cwd=repo, check=True)
+        subprocess.run(["git", "checkout", "--", "src/app.py"], cwd=repo, check=True)
+
+        # 2) Untracked overlap on new_file.py is rejected and preserves user's untracked file
+        (repo / "src/new_file.py").write_text("user untracked\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            apply_worktree_patch(str(repo), exported["patch_bytes"], exported["touched_paths"], expected_base_head=base_head)
+        self.assertEqual((repo / "src/new_file.py").read_text(encoding="utf-8"), "user untracked\n")
+        (repo / "src/new_file.py").unlink()
+
+        # 3) Moved HEAD is rejected cleanly
+        (repo / "src/other.py").write_text("keep = 2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "src/other.py"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "advance head"], cwd=repo, check=True)
+        with self.assertRaises(RuntimeError):
+            apply_worktree_patch(str(repo), exported["patch_bytes"], exported["touched_paths"], expected_base_head=base_head)
+        self.assertEqual((repo / "src/app.py").read_text(encoding="utf-8"), "val = 1\n")
+
+        # 4) Clean removal of isolated worktree
+        removed = remove_isolated_worktree(str(repo), wt_path)
+        self.assertTrue(removed["removed"])
+        self.assertFalse(wt_path.exists())
+
+
+class EngineUnitTests(HermeticUnitTestCase):
+    def test_compute_next_turn_priority_queue_dedup_and_consecutive_skip(self) -> None:
+        base_state = {
+            "host": "agy",
+            "moderator": "agy",
+            "configured_participants": ["agy", "codex", "claude"],
+            "phase": "discuss",
+            "status": "active",
+            "limits": {"max_total_calls": 36, "max_discussion_calls": 18, "max_total_seconds": 2700, "max_no_progress": 3},
+            "usage": {"total_calls_attempted": 1, "discussion_calls_attempted": 1, "no_progress_streak": 0, "active_seconds_accumulated": 0.0, "clock_running_since": None},
+            "blocks": [],
+            "queue": [],
+            "participants": {
+                "agy": {"degraded": False, "consecutive_turns": 2},
+                "codex": {"degraded": False, "consecutive_turns": 0},
+                "claude": {"degraded": False, "consecutive_turns": 0},
+            },
+        }
+        # Enqueue out of order + duplicate; _enqueue_item sorts by (priority, ref_seq) and deduplicates
+        _enqueue_item(base_state, {"speaker": "codex", "kind": "QUESTION", "priority": 4, "ref_seq": 2, "reason": "Direct question"})
+        _enqueue_item(base_state, {"speaker": "codex", "kind": "QUESTION", "priority": 4, "ref_seq": 2, "reason": "Duplicate"})
+        _enqueue_item(base_state, {"speaker": "claude", "kind": "INTERRUPT", "priority": 3, "ref_seq": 3, "reason": "Urgent interrupt"})
+        _enqueue_item(base_state, {"speaker": "agy", "kind": "USER_INPUT", "priority": 1, "ref_seq": 4, "reason": "User directive"})
+        self.assertEqual(len(base_state["queue"]), 3)
+
+        # Priority 1 USER_INPUT wins even when agy has 2 consecutive turns
+        nxt = compute_next_turn(base_state, [])
+        self.assertEqual(nxt["next_speaker"], "agy")
+
+        # Unresolved BLOCK routes to moderator
+        blocked = dict(base_state, queue=[], blocks=[{"seq": 2, "speaker": "claude", "reason": "Critical", "resolved": False}])
+        self.assertEqual(compute_next_turn(blocked, [])["next_speaker"], "agy")
+
+        # Consecutive-turn skip skips codex (consecutive_turns=2) for low-priority follow-up
+        followup = dict(base_state, queue=[])
+        followup["participants"] = {
+            "agy": {"degraded": False, "consecutive_turns": 0},
+            "codex": {"degraded": False, "consecutive_turns": 2},
+            "claude": {"degraded": False, "consecutive_turns": 0},
+        }
+        tr = [
+            {"seq": 1, "speaker": "agy", "type": "PROPOSE"},
+            {"seq": 2, "speaker": "codex", "type": "PROPOSE"},
+            {"seq": 3, "speaker": "codex", "type": "PROPOSE"},
+        ]
+        nxt_fu = compute_next_turn(followup, tr)
+        self.assertEqual(nxt_fu["next_speaker"], "claude")
+
+        # Paused / completed / implement / review phases
+        self.assertIsNone(compute_next_turn(dict(base_state, status="completed"), [])["next_speaker"])
+        self.assertEqual(compute_next_turn(dict(base_state, status="paused", halt_reason="wait"), [])["next_speaker"], "user")
+        self.assertEqual(compute_next_turn(dict(base_state, phase="implement", implementer="codex"), [])["next_speaker"], "codex")
+        self.assertEqual(compute_next_turn(dict(base_state, phase="review", reviewer="claude"), [])["next_speaker"], "claude")
+
+    def test_display_text_approval_ref_and_step_helper(self) -> None:
+        cleaned = display_text("hi\x1b[31m sk-synth0123456789abcdef\nline2")
+        self.assertNotIn("\x1b", cleaned)
+        self.assertNotIn("sk-synth0123456789abcdef", cleaned)
+        self.assertIn("\nline2", cleaned)
+
+        repo = init_hermetic_git_repo(self.tmp / "step-repo")
+        sid = init_session(repo=str(repo), title="Step", agenda="Test step", isolation="inplace")["session_id"]
+
+        # Seed #1 is never a valid approval_ref
+        with self.assertRaises(RuntimeError) as ctx1:
+            _validate_approval_ref(sid, 1)
+        self.assertIn("STALE_APPROVAL_REF", str(ctx1.exception))
+
+        # Non-USER_INPUT entry is rejected
+        r2 = record_entry(sid, "agy", "participant", "PROPOSE", "Prop", "Body", count_call=True)
+        with self.assertRaises(RuntimeError) as ctx2:
+            _validate_approval_ref(sid, r2["entry"]["seq"])
+        self.assertIn("INVALID_APPROVAL_REF", str(ctx2.exception))
+
+        # Valid USER_INPUT >= min_seq passes
+        u3 = record_entry(sid, "user", "user", "USER_INPUT", "Approve", "Go ahead")
+        self.assertEqual(_validate_approval_ref(sid, u3["entry"]["seq"], min_seq=2)["seq"], u3["entry"]["seq"])
+
+        # Step helper suggests role-specific host commands in implement and review phases
+        record_decision(sid, "agy", "D-1", "Opt", "Why", "src/", implementer="agy", reviewer="claude", allowed_paths=["src/"])
+        transition_phase(sid, "implement", user_approved=True)
+        step_impl = step_session(sid, execute=False)
+        self.assertIn("snapshot", step_impl["suggested_command"])
+        self.assertIn("post_impl", step_impl["suggested_command"])
+
+    def test_completion_gates_reject_stale_review_manual_test_and_mutating_test(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "gate-repo")
+        sid = init_session(repo=str(repo), title="Gates", agenda="Verify gates", isolation="inplace")["session_id"]
+        record_decision(sid, "agy", "D-1", "Edit", "Why", "src/", implementer="codex", reviewer="agy", allowed_paths=["src/"])
+        transition_phase(sid, "implement", user_approved=True)
+        (repo / "src/app.py").write_text("def add(a, b):\n    return a + b + 0\n", encoding="utf-8")
+        snap1 = snapshot_action(sid, kind="post_impl")["snapshot"]["snapshot_id"]
+
+        # 1) Test that mutates the tree fails even when exit_code == 0!
+        mut_res = run_test_command(sid, "python3 -c \"open('src/app.py','a').write('# mutated\\n')\"")
+        self.assertEqual(mut_res["test"]["status"], "fail")
+        self.assertTrue(mut_res["test"]["mutated_tree"])
+        self.assertEqual(mut_res["test"]["exit_code"], 0)
+
+        # 2) Clean passing test, then manual record-test overwrites with observed=False -> complete rejects!
+        snap2 = snapshot_action(sid, kind="post_impl")["snapshot"]["snapshot_id"]
+        record_test_result(sid, "manual", "pass", "ok")
+        transition_phase(sid, "review")
+        record_review(sid, "agy", "APPROVE", snap2, "none", "ok", "looks good")
+        with self.assertRaises(RuntimeError) as ctx_obs:
+            transition_phase(sid, "complete")
+        self.assertIn("TESTS_NOT_OBSERVED", str(ctx_obs.exception))
+
+        # 3) Observed run-test passes on snap2, then file changes after review -> POST_REVIEW_DRIFT!
+        run_res = run_test_command(sid, "python3 -c \"print('ok')\"")
+        self.assertEqual(run_res["test"]["status"], "pass")
+        (repo / "src/app.py").write_text("def add(a, b):\n    return a + b + 1\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError) as ctx_drift:
+            transition_phase(sid, "complete")
+        self.assertIn("POST_REVIEW_DRIFT", str(ctx_drift.exception))
+
+    def test_crash_recovery_before_and_after_commit_is_idempotent(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "rec-repo")
+        sid = init_session(repo=str(repo), title="Recovery", agenda="Test crash recovery", isolation="inplace")["session_id"]
+        add_knowledge(sid, "Verified fact 1", "agy")
+
+        # Case A: crash BEFORE transcript commit -> cursors remain at 0, active_call cleared
+        st = read_json(state_path(sid))
+        st["active_call"] = {
+            "invocation_id": "inv-crash-before",
+            "participant": "codex",
+            "role": "participant",
+            "mode": "read-only",
+            "pid": 99999999,
+            "host_pid": 99999998,
+            "delivered_up_to_seq": 1,
+            "delivered_knowledge_seq": 1,
+            "truncated_remaining": 0,
+            "prompt_bytes": 100,
+        }
+        atomic_write_json(state_path(sid), st)
+
+        r1 = recover_session(sid)
+        self.assertFalse(r1["in_progress"])
+        st_after_a = read_json(state_path(sid))
+        self.assertIsNone(st_after_a["active_call"])
+        self.assertEqual(st_after_a["participants"]["codex"]["cursor"], 0)
+        self.assertEqual(st_after_a["participants"]["codex"]["knowledge_cursor"], 0)
+
+        # Case B: crash AFTER transcript commit -> recovery advances cursors and repeated recovery is idempotent
+        append_transcript_entry(
+            sid,
+            {
+                "invocation_id": "inv-crash-after",
+                "speaker": "codex",
+                "role": "participant",
+                "session_generation": 1,
+                "type": "PROPOSE",
+                "summary": "Committed before crash",
+                "content": "Body",
+                "effects": True,
+            },
+        )
+        st_b = read_json(state_path(sid))
+        st_b["active_call"] = {
+            "invocation_id": "inv-crash-after",
+            "participant": "codex",
+            "role": "participant",
+            "mode": "read-only",
+            "pid": 99999999,
+            "host_pid": 99999998,
+            "delivered_up_to_seq": 1,
+            "delivered_knowledge_seq": 1,
+            "truncated_remaining": 0,
+            "prompt_bytes": 250,
+        }
+        atomic_write_json(state_path(sid), st_b)
+
+        recover_session(sid)
+        st_after_b1 = read_json(state_path(sid))
+        tr_len_1 = len(read_transcript(sid))
+        # Advances cursor only as far as delivered_up_to_seq (1) and knowledge_cursor to 1
+        self.assertEqual(st_after_b1["participants"]["codex"]["cursor"], 1)
+        self.assertEqual(st_after_b1["participants"]["codex"]["knowledge_cursor"], 1)
+
+        # Running recover_session again produces zero duplicate transcript entries or usage counts
+        recover_session(sid)
+        st_after_b2 = read_json(state_path(sid))
+        self.assertEqual(len(read_transcript(sid)), tr_len_1)
+        self.assertEqual(
+            st_after_b2["usage"]["participants"]["codex"]["succeeded"],
+            st_after_b1["usage"]["participants"]["codex"]["succeeded"],
+        )
+
+    def test_degrade_restore_unblock_moderator_check_override_replace_and_delete(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "ops-repo")
+        sid = init_session(repo=str(repo), title="Ops", agenda="Lifecycle ops", isolation="inplace")["session_id"]
+
+        # BLOCK & unblock
+        blk = record_entry(sid, "agy", "participant", "BLOCK", "Hold", "Need fix", block_reason="Risk", unblock_condition="Mitigate")
+        unb = unblock_issue(sid, blk["entry"]["seq"], "agy", "Mitigated")
+        self.assertTrue(unb["unblocked"]["resolved"])
+
+        # Moderator check
+        mc = moderator_check(sid, "agy", made_progress=True, evidence="Resolved #2")
+        self.assertEqual(mc["no_progress_streak"], 0)
+
+        # Degrade requires approval and preserves >=2 participants; restore re-enables
+        with self.assertRaises(RuntimeError):
+            degrade_participant(sid, "claude", "quota", user_approved=False)
+        deg = degrade_participant(sid, "claude", "quota", user_approved=True)
+        self.assertEqual(deg["active_participants"], ["agy", "codex"])
+        rst = restore_participant(sid, "claude", "restored")
+        self.assertEqual(rst["active_participants"], ["agy", "codex", "claude"])
+
+        # Override limit requires approval
+        with self.assertRaises(RuntimeError):
+            override_limit(sid, "max_total_calls", 50, "need more", user_approved=False)
+        ov = override_limit(sid, "max_total_calls", 50, "need more", user_approved=True)
+        self.assertEqual(ov["override"]["new_value"], 50)
+
+        # Replace session bumps generation
+        rep = replace_participant_session(sid, "codex", "thread lost")
+        self.assertEqual(rep["new_generation"], 2)
+
+        # Delete requires approval
+        with self.assertRaises(RuntimeError):
+            delete_session(sid, user_approved=False)
+        deleted = delete_session(sid, user_approved=True)
+        self.assertEqual(deleted["deleted"], sid)
+        self.assertFalse(state_path(sid).exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

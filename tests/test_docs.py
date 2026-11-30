@@ -1,0 +1,128 @@
+"""Documentation consistency, English-only public docs, SVG hygiene, and CLI parity tests."""
+
+from __future__ import annotations
+
+import ast
+import re
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
+KOREAN_RE = re.compile(r"[\uac00-\ud7a3]")
+
+
+def _extract_cli_subcommands(cli_py: Path) -> tuple[set[str], set[str]]:
+    """Parse add_parser calls in roundtable/scripts/lib/cli.py via AST."""
+    tree = ast.parse(cli_py.read_text(encoding="utf-8"))
+    top_level: set[str] = set()
+    config_sub: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if not isinstance(func, ast.Attribute) or func.attr != "add_parser":
+            continue
+        if not node.args or not isinstance(node.args[0], ast.Constant) or not isinstance(node.args[0].value, str):
+            continue
+        name = node.args[0].value
+        if isinstance(func.value, ast.Name) and func.value.id == "sub":
+            top_level.add(name)
+        elif isinstance(func.value, ast.Name) and func.value.id == "cfg_sub":
+            config_sub.add(name)
+    return top_level, config_sub
+
+
+class RoundtableDocumentationTests(unittest.TestCase):
+    def test_public_docs_contain_no_korean_text(self) -> None:
+        targets: list[Path] = [
+            WORKSPACE_ROOT / "README.md",
+            WORKSPACE_ROOT / "AGENT.md",
+            WORKSPACE_ROOT / "scripts" / "dev_sync.sh",
+            WORKSPACE_ROOT / "roundtable" / "SKILL.md",
+        ]
+        for folder in (
+            WORKSPACE_ROOT / "docs",
+            WORKSPACE_ROOT / "roundtable" / "rules",
+            WORKSPACE_ROOT / "roundtable" / "prompts",
+            WORKSPACE_ROOT / "roundtable" / "templates",
+        ):
+            if folder.exists():
+                targets.extend(sorted(p for p in folder.rglob("*") if p.is_file()))
+
+        offenders: list[str] = []
+        for path in targets:
+            text = path.read_text(encoding="utf-8")
+            if KOREAN_RE.search(text):
+                offenders.append(str(path.relative_to(WORKSPACE_ROOT)))
+        self.assertEqual(offenders, [], f"Public doc/script files must be in English: {offenders}")
+
+    def test_readme_has_policy_link_visuals_and_command_reference_link(self) -> None:
+        readme = (WORKSPACE_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("https://antigravity.google/terms", readme)
+        self.assertIn("docs/assets/roundtable-overview.svg", readme)
+        self.assertIn("docs/commands.md", readme)
+        self.assertIn("```mermaid", readme)
+        self.assertIn("REQUEST_CHANGES", readme)
+        self.assertIn("REDESIGN", readme)
+        self.assertIn("apply-worktree", readme)
+
+    def test_readme_starts_meetings_with_the_skill_and_labels_the_three_way_example(self) -> None:
+        readme = (WORKSPACE_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("sync_skill.sh codex-global", readme)
+        self.assertIn("sync_skill.sh local /path/to/your/project", readme)
+        self.assertIn("$roundtable Discuss", readme)
+        self.assertIn("roundtable/SKILL.md#install-and-invoke", readme)
+        self.assertIn("three-way meeting where you opened Antigravity as the host", readme)
+        self.assertNotIn("./roundtable/scripts/meeting.sh init", readme)
+
+    def test_overview_svg_is_valid_and_github_safe(self) -> None:
+        svg_path = WORKSPACE_ROOT / "docs" / "assets" / "roundtable-overview.svg"
+        self.assertTrue(svg_path.is_file(), "docs/assets/roundtable-overview.svg must exist")
+        raw = svg_path.read_text(encoding="utf-8")
+        root = ET.fromstring(raw)
+        self.assertTrue(root.tag.endswith("svg"))
+        self.assertIn("viewBox", root.attrib)
+        tags = {el.tag.split("}")[-1].lower() for el in root.iter()}
+        self.assertIn("title", tags)
+        self.assertNotIn("script", tags)
+        self.assertNotIn("foreignobject", tags)
+
+    def test_command_reference_covers_all_wrappers_and_cli_subcommands(self) -> None:
+        commands_md = (WORKSPACE_ROOT / "docs" / "commands.md").read_text(encoding="utf-8")
+        top_cmds, cfg_cmds = _extract_cli_subcommands(WORKSPACE_ROOT / "roundtable" / "scripts" / "lib" / "cli.py")
+        self.assertTrue(top_cmds, "Expected top-level subcommands from cli.py")
+        self.assertTrue(cfg_cmds, "Expected config subcommands from cli.py")
+
+        # Every wrapper script must appear in docs/commands.md
+        for wrapper in (
+            "verify_env.sh",
+            "sync_skill.sh",
+            "config.sh",
+            "meeting.sh",
+            "invoke.sh",
+            "status.sh",
+            "view.sh",
+            "dev_sync.sh",
+        ):
+            self.assertIn(wrapper, commands_md, f"Wrapper script {wrapper} missing from docs/commands.md")
+
+        # Every meeting.sh top-level subcommand must appear in docs/commands.md
+        for cmd in sorted(top_cmds):
+            self.assertRegex(
+                commands_md,
+                rf"(meeting\.sh|config\.sh|status\.sh|view\.sh|invoke\.sh)[^\n]*\b{re.escape(cmd)}\b|`{re.escape(cmd)}`",
+                f"Subcommand {cmd!r} missing from docs/commands.md",
+            )
+
+        # Every config subcommand must appear in docs/commands.md
+        for subcmd in sorted(cfg_cmds):
+            self.assertRegex(
+                commands_md,
+                rf"config(\.sh)?\s+{re.escape(subcmd)}\b",
+                f"Config subcommand {subcmd!r} missing from docs/commands.md",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

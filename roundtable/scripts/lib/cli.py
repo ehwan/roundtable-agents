@@ -1,0 +1,932 @@
+"""Command-line interface dispatcher for roundtable scripts."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from .config import (
+    SCHEMA_BY_KEY,
+    format_effective_config_table,
+    format_toml_value,
+    get_repo_config_path,
+    get_user_config_path,
+    init_config_file,
+    load_config_file,
+    resolve_effective_config,
+    set_config_value,
+    unset_config_value,
+    validate_config_files,
+    validate_effort_level,
+    validate_model_name,
+    validate_state_root_outside_repo,
+)
+from .constants import DEFAULT_HOST, PARTICIPANTS, redact_secrets, redact_secrets_deep
+from .engine import (
+    add_knowledge,
+    apply_worktree,
+    cleanup_worktree,
+    compute_next_turn,
+    degrade_participant,
+    delete_session,
+    display_text,
+    export_session_to_repo,
+    get_status,
+    init_session,
+    invoke_participant,
+    list_sessions,
+    moderator_check,
+    override_limit,
+    pause_session,
+    record_decision,
+    record_entry,
+    record_review,
+    record_test_result,
+    recover_session,
+    replace_participant_session,
+    resolve_session_id,
+    restore_participant,
+    resume_session,
+    run_test_command,
+    sessions_for_repo,
+    snapshot_action,
+    step_session,
+    transition_phase,
+    unblock_issue,
+    update_summary,
+    view_session,
+)
+from .git_ops import resolve_repo_root
+from .storage import read_json, read_transcript, state_path
+
+
+SETUP_CONFIG_KEYS = (
+    "defaults.profile",
+    "defaults.mode",
+    "defaults.language",
+    "defaults.isolation",
+)
+
+
+def _parse_participant_models(specs: list[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for spec in specs or []:
+        if ":" not in spec:
+            raise ValueError(f"Invalid --model format: {spec!r}. Expected cli:model_name (e.g. codex:gpt-5)")
+        cli, model_name = spec.split(":", 1)
+        cli = cli.strip()
+        model_name = model_name.strip()
+        if cli == DEFAULT_HOST:
+            raise ValueError("AGY_SUBCLI_NOT_SUPPORTED: AGY is host-only; manage AGY model in Antigravity UI")
+        if cli not in ("codex", "claude"):
+            raise ValueError(f"Unknown CLI in --model: {cli!r}")
+        if not model_name:
+            raise ValueError(f"Empty model name in --model: {spec!r}")
+        out[cli] = validate_model_name(cli, model_name)
+    return out
+
+
+def _parse_participant_efforts(specs: list[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for spec in specs or []:
+        if ":" not in spec:
+            raise ValueError(f"Invalid --effort format: {spec!r}. Expected cli:level (e.g. codex:medium, claude:high)")
+        cli, level = spec.split(":", 1)
+        cli = cli.strip()
+        level = level.strip()
+        if cli == DEFAULT_HOST:
+            raise ValueError("AGY_SUBCLI_NOT_SUPPORTED: AGY is host-only; manage AGY thinking level in Antigravity UI")
+        if cli not in ("codex", "claude"):
+            raise ValueError(f"Unknown CLI in --effort: {cli!r}")
+        if not level:
+            raise ValueError(f"Empty effort level in --effort: {spec!r}")
+        out[cli] = validate_effort_level(cli, level)
+    return out
+
+
+def _parse_token_budgets(specs: list[str] | None) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for spec in specs or []:
+        parts = spec.split(":")
+        if len(parts) not in (2, 3):
+            raise ValueError(f"Invalid --token-budget format: {spec!r}. Expected cli:max_tokens[:strict]")
+        cli = parts[0].strip()
+        if cli not in ("codex", "claude", "agy"):
+            raise ValueError(f"Unknown CLI in --token-budget: {cli!r}")
+        max_tok = int(parts[1])
+        strict = len(parts) == 3 and parts[2].strip().lower() in ("strict", "true", "1")
+        out[cli] = {"max_tokens": max_tok, "strict": strict}
+    return out
+
+
+def _print_json(data: Any) -> None:
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="roundtable", description="Roundtable Agent Skill engine")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    # init
+    p_init = sub.add_parser("init", help="Start a new isolated roundtable session")
+    p_init.add_argument("--repo", required=True)
+    p_init.add_argument("--title", required=True)
+    p_init.add_argument("--agenda", required=True)
+    p_init.add_argument("--scope", default="")
+    p_init.add_argument("--acceptance", action="append", default=[])
+    p_init.add_argument("--mode", default=None, choices=["full", "discuss", "plan", "review"])
+    p_init.add_argument("--isolation", default=None, choices=["worktree", "inplace"])
+    p_init.add_argument("--profile", default=None, choices=["fast", "balanced", "deep"])
+    p_init.add_argument("--language", default=None, choices=["auto", "ko", "en"])
+    p_init.add_argument("--model", dest="participant_models", action="append", default=[])
+    p_init.add_argument("--effort", dest="participant_efforts", action="append", default=[])
+    p_init.add_argument("--host", default=None, choices=PARTICIPANTS)
+    p_init.add_argument("--participants", default=None, help="Comma-separated meeting participants")
+    p_init.add_argument("--moderator", default=None, choices=PARTICIPANTS)
+    p_init.add_argument("--reviewer", default=None, choices=PARTICIPANTS)
+    p_init.add_argument("--base", dest="review_base", default=None)
+    p_init.add_argument("--host-conversation", "--agy-conversation")
+    p_init.add_argument("--excerpt", default=None)
+    p_init.add_argument("--excerpt-file", default=None)
+    p_init.add_argument("--id", dest="custom_id", default=None)
+    p_init.add_argument("--max-total-calls", type=int, default=None)
+    p_init.add_argument("--max-discussion-calls", type=int, default=None)
+    p_init.add_argument("--max-moderator-checks", type=int, default=None)
+    p_init.add_argument("--max-revisions", type=int, default=None)
+    p_init.add_argument("--max-no-progress", type=int, default=None)
+    p_init.add_argument("--max-total-seconds", type=int, default=None)
+    p_init.add_argument("--max-call-seconds", type=int, default=None)
+    p_init.add_argument("--max-input-bytes", type=int, default=None)
+    p_init.add_argument("--token-budget", action="append", default=[])
+    p_init.add_argument("--trust-repo-config", action="store_true")
+    p_init.add_argument("--no-repo-config", action="store_true")
+
+    # list
+    sub.add_parser("list", help="List saved sessions (metadata only)")
+
+    # resume
+    p_res = sub.add_parser("resume", help="Resume a saved roundtable session")
+    p_res.add_argument("session_id")
+    p_res.add_argument("--host-conversation", "--agy-conversation")
+    p_res.add_argument("--host", choices=PARTICIPANTS, help="Confirm the saved host")
+    p_res.add_argument("--force-rebind", action="store_true")
+
+    # pause
+    p_pause = sub.add_parser("pause", help="Pause session and stop runtime clock")
+    p_pause.add_argument("session_id")
+    p_pause.add_argument("--reason", default="사용자 일시 중지")
+
+    # status
+    p_stat = sub.add_parser("status", help="Pure read-only status and usage summary")
+    p_stat.add_argument("session_id", nargs="?")
+    p_stat.add_argument("--json", dest="as_json", action="store_true")
+    p_stat.add_argument("--repo")
+    p_stat.add_argument("--watch", action="store_true")
+    p_stat.add_argument("--interval", type=float, default=None)
+    p_stat.add_argument("--iterations", type=int)
+
+    p_view = sub.add_parser("view", help="Read saved roundtable transcripts and reports")
+    p_view.add_argument("session_id", nargs="?")
+    p_view.add_argument("--repo")
+    p_view.add_argument("--json", dest="as_json", action="store_true")
+    p_view.add_argument("--tail", type=int)
+    p_view.set_defaults(section="transcript")
+    sections = p_view.add_mutually_exclusive_group()
+    for section in ("list", "transcript", "summary", "decision", "review", "all"):
+        sections.add_argument(f"--{section}", dest="section", action="store_const", const=section)
+
+    p_export = sub.add_parser("export", help="Export redacted Markdown to the repository's .roundtable directory")
+    p_export.add_argument("session_id", nargs="?")
+    p_export.add_argument("--repo")
+    p_export.add_argument("--to-repo", action="store_true", required=True)
+    p_export.add_argument("--out")
+
+    # next-turn
+    p_nxt = sub.add_parser("next-turn", help="Compute next dynamic speaker and reason")
+    p_nxt.add_argument("session_id")
+
+    # record
+    p_rec = sub.add_parser("record", help="Record a validated transcript entry (host/user/system)")
+    p_rec.add_argument("session_id")
+    p_rec.add_argument("--speaker", required=True)
+    p_rec.add_argument("--role", required=True)
+    p_rec.add_argument("--type", dest="entry_type", required=True)
+    p_rec.add_argument("--summary", required=True)
+    p_rec.add_argument("--content", required=True)
+    p_rec.add_argument("--target", default=None)
+    p_rec.add_argument("--reply-to", type=int, default=None)
+    p_rec.add_argument("--evidence", action="append", default=[])
+    p_rec.add_argument("--block-reason", default=None)
+    p_rec.add_argument("--unblock-condition", default=None)
+    p_rec.add_argument("--requested-action", default=None)
+    p_rec.add_argument("--knowledge", action="append", default=[])
+    p_rec.add_argument("--invocation-id", default=None)
+    p_rec.add_argument("--count-call", action="store_true")
+    p_rec.add_argument("--elapsed-seconds", type=float, default=0.0)
+
+    # unblock
+    p_unb = sub.add_parser("unblock", help="Resolve an active BLOCK")
+    p_unb.add_argument("session_id")
+    p_unb.add_argument("--block-seq", type=int, required=True)
+    p_unb.add_argument("--by", required=True)
+    p_unb.add_argument("--reason", required=True)
+
+    # moderator-check
+    p_mc = sub.add_parser("moderator-check", help="Record moderator progress/stall check")
+    p_mc.add_argument("session_id")
+    p_mc.add_argument("--by", required=True)
+    p_mc.add_argument("--made-progress", required=True, choices=["true", "false"])
+    p_mc.add_argument("--evidence", default="")
+    p_mc.add_argument("--summary", default="")
+
+    # decide
+    p_dec = sub.add_parser("decide", help="Record moderator DECISION and assign implementer/reviewer")
+    p_dec.add_argument("session_id")
+    p_dec.add_argument("--by", required=True)
+    p_dec.add_argument("--decision-id", required=True)
+    p_dec.add_argument("--chosen", required=True)
+    p_dec.add_argument("--rationale", required=True)
+    p_dec.add_argument("--scope", required=True)
+    p_dec.add_argument("--implementer", default=None)
+    p_dec.add_argument("--reviewer", default=None)
+    p_dec.add_argument("--allowed-path", action="append", default=[])
+    p_dec.add_argument("--risk", action="append", default=[])
+    p_dec.add_argument("--dissent", action="append", default=[])
+    p_dec.add_argument("--criteria", action="append", default=[])
+    p_dec.add_argument("--summary", default="")
+
+    # phase
+    p_ph = sub.add_parser("phase", help="Transition session phase with safety guards")
+    p_ph.add_argument("session_id")
+    p_ph.add_argument("new_phase", choices=["discuss", "decide", "implement", "review", "complete", "paused", "aborted"])
+    p_ph.add_argument("--reason", default="")
+    p_ph.add_argument("--user-approved", action="store_true")
+    p_ph.add_argument("--allow-drift-override", action="store_true")
+    p_ph.add_argument("--approval-ref", type=int, default=None)
+
+    # snapshot
+    p_snap = sub.add_parser("snapshot", help="Capture/verify Git snapshot and meeting diff")
+    p_snap.add_argument("session_id")
+    p_snap.add_argument("--kind", default="check", choices=["baseline", "pre_impl", "post_impl", "review_target", "check"])
+
+    # run-test (host-executed observed test gate)
+    p_rtst = sub.add_parser("run-test", help="Execute test command directly in active work_root and bind exit_code to snapshot")
+    p_rtst.add_argument("session_id")
+    p_rtst.add_argument("--command", required=True)
+    p_rtst.add_argument("--timeout", type=int, default=None)
+    p_rtst.add_argument("--shell", dest="use_shell", action="store_true")
+
+    # record-test
+    p_tst = sub.add_parser("record-test", help="Record manual/unobserved test attestation bound to current snapshot")
+    p_tst.add_argument("session_id")
+    p_tst.add_argument("--command", required=True)
+    p_tst.add_argument("--status", required=True, choices=["pass", "fail", "not_run"])
+    p_tst.add_argument("--output", default="")
+
+    # degrade / restore
+    p_deg = sub.add_parser("degrade", help="Drop a failed sub-CLI into 2-way mode after user confirmation")
+    p_deg.add_argument("session_id")
+    p_deg.add_argument("--drop", dest="participant", required=True, choices=PARTICIPANTS)
+    p_deg.add_argument("--reason", required=True)
+    p_deg.add_argument("--user-approved", action="store_true")
+    p_deg.add_argument("--approval-ref", type=int, default=None)
+
+    p_rst = sub.add_parser("restore", help="Re-enable a degraded sub-CLI participant")
+    p_rst.add_argument("session_id")
+    p_rst.add_argument("--participant", required=True, choices=PARTICIPANTS)
+    p_rst.add_argument("--reason", default="CLI 복구")
+
+    # apply-worktree / cleanup-worktree
+    p_app = sub.add_parser("apply-worktree", help="Apply approved isolated worktree changes to original repository")
+    p_app.add_argument("session_id")
+    p_app.add_argument("--user-approved", action="store_true")
+    p_app.add_argument("--approval-ref", type=int, default=None)
+    p_app.add_argument("--cleanup", action="store_true")
+
+    p_cln = sub.add_parser("cleanup-worktree", help="Remove the session's isolated git worktree")
+    p_cln.add_argument("session_id")
+    p_cln.add_argument("--user-approved", action="store_true")
+    p_cln.add_argument("--force-discard", action="store_true")
+
+    # step
+    p_stp = sub.add_parser("step", help="Inspect next turn + status, optionally executing the next sub-CLI turn")
+    p_stp.add_argument("session_id")
+    p_stp.add_argument("--execute", action="store_true")
+    p_stp.add_argument("--task", default="")
+
+    # record-review
+    p_rev = sub.add_parser("record-review", help="Record independent review verdict bound to snapshot")
+    p_rev.add_argument("session_id")
+    p_rev.add_argument("--reviewer", required=True)
+    p_rev.add_argument("--verdict", required=True, choices=["APPROVE", "REQUEST_CHANGES", "REDESIGN"])
+    p_rev.add_argument("--snapshot-id", required=True)
+    p_rev.add_argument("--severity", default="none", choices=["none", "low", "medium", "high", "critical"])
+    p_rev.add_argument("--summary", required=True)
+    p_rev.add_argument("--content", required=True)
+    p_rev.add_argument("--unverified", action="append", default=[])
+    p_rev.add_argument("--finding", action="append", default=[])
+
+    # knowledge
+    p_kn = sub.add_parser("knowledge", help="Append verified repository fact to session knowledge.md")
+    p_kn.add_argument("session_id")
+    p_kn.add_argument("--add", required=True)
+    p_kn.add_argument("--source", default="host")
+
+    # summary
+    p_sum = sub.add_parser("summary", help="Write/update session summary.md with #seq watermark")
+    p_sum.add_argument("session_id")
+    p_sum.add_argument("--content", required=True)
+    p_sum.add_argument("--watermark-seq", type=int, default=None)
+
+    # override-limit
+    p_ovr = sub.add_parser("override-limit", help="Explicitly adjust an operational limit")
+    p_ovr.add_argument("session_id")
+    p_ovr.add_argument("--limit", required=True)
+    p_ovr.add_argument("--value", type=int, required=True)
+    p_ovr.add_argument("--reason", required=True)
+    p_ovr.add_argument("--user-approved", action="store_true")
+
+    # recover
+    p_rcv = sub.add_parser("recover", help="Repair torn transcript, reconcile interrupted calls, check drift")
+    p_rcv.add_argument("session_id")
+
+    # replace-session
+    p_rpl = sub.add_parser("replace-session", help="Trigger clean native session replacement for Codex/Claude")
+    p_rpl.add_argument("session_id")
+    p_rpl.add_argument("--participant", required=True, choices=PARTICIPANTS)
+    p_rpl.add_argument("--reason", required=True)
+
+    # delete
+    p_del = sub.add_parser("delete", help="Delete one roundtable session directory (requires --user-approved)")
+    p_del.add_argument("session_id")
+    p_del.add_argument("--user-approved", action="store_true")
+
+    # invoke
+    p_inv = sub.add_parser("invoke", help="Invoke Codex or Claude sub-CLI with delta delivery and limits")
+    p_inv.add_argument("session_id")
+    p_inv.add_argument("--participant", required=True, choices=PARTICIPANTS)
+    p_inv.add_argument("--role", default="participant", choices=["participant", "moderator", "implementer", "reviewer"])
+    p_inv.add_argument("--mode", default="read-only", choices=["read-only", "write"])
+    p_inv.add_argument("--task", default="")
+    p_inv.add_argument("--allowed-path", action="append", default=[])
+    p_inv.add_argument("--snapshot-id", default=None)
+    p_inv.add_argument("--model", default=None)
+    p_inv.add_argument("--effort", default=None)
+    p_inv.add_argument("--dry-run", action="store_true")
+
+    # config
+    p_cfg = sub.add_parser("config", help="Manage Roundtable TOML configuration files")
+    cfg_sub = p_cfg.add_subparsers(dest="config_cmd", required=True)
+
+    p_cfg_init = cfg_sub.add_parser("init", help="Create a commented config template")
+    p_cfg_init.add_argument("--repo", nargs="?", const=".", default=None, help="Write <repo>/.roundtable.toml instead of user config")
+    p_cfg_init.add_argument("--force", action="store_true", help="Overwrite an existing config file")
+
+    p_cfg_path = cfg_sub.add_parser("path", help="Print resolved user and repository config paths")
+    p_cfg_path.add_argument("--repo", default=None)
+    p_cfg_path.add_argument("--json", dest="as_json", action="store_true")
+
+    p_cfg_show = cfg_sub.add_parser("show", help="Show configured or effective settings")
+    p_cfg_show.add_argument("--repo", default=None)
+    p_cfg_show.add_argument("--effective", action="store_true")
+    p_cfg_show.add_argument("--sources", action="store_true")
+    p_cfg_show.add_argument("--setup", action="store_true", help="Preview first-meeting settings for the target project")
+    p_cfg_show.add_argument("--no-repo-config", action="store_true", help="Ignore repository configuration")
+    p_cfg_show.add_argument("--trust-repo-config", action="store_true")
+    p_cfg_show.add_argument("--json", dest="as_json", action="store_true")
+
+    p_cfg_get = cfg_sub.add_parser("get", help="Read one configuration key")
+    p_cfg_get.add_argument("key")
+    p_cfg_get.add_argument("--repo", default=None)
+    p_cfg_get.add_argument("--effective", action="store_true")
+    p_cfg_get.add_argument("--no-repo-config", action="store_true", help="Ignore repository configuration")
+    p_cfg_get.add_argument("--trust-repo-config", action="store_true")
+    p_cfg_get.add_argument("--json", dest="as_json", action="store_true")
+
+    p_cfg_set = cfg_sub.add_parser("set", help="Set one configuration key while preserving comments")
+    p_cfg_set.add_argument("key")
+    p_cfg_set.add_argument("value")
+    p_cfg_set.add_argument("--repo", nargs="?", const=".", default=None, help="Edit <repo>/.roundtable.toml instead of user config")
+
+    p_cfg_unset = cfg_sub.add_parser("unset", help="Comment out one configuration key while preserving comments")
+    p_cfg_unset.add_argument("key")
+    p_cfg_unset.add_argument("--repo", nargs="?", const=".", default=None, help="Edit <repo>/.roundtable.toml instead of user config")
+
+    p_cfg_val = cfg_sub.add_parser("validate", help="Validate Roundtable configuration file(s)")
+    p_cfg_val.add_argument("--repo", default=None)
+    p_cfg_val.add_argument("--file", dest="file_path", default=None)
+    p_cfg_val.add_argument("--trust-repo-config", action="store_true")
+    p_cfg_val.add_argument("--json", dest="as_json", action="store_true")
+
+    args = parser.parse_args(argv)
+
+    try:
+        if args.cmd in ("status", "view", "export", "config") and os.environ.get("ROUNDTABLE_SUBCLI") == "1":
+            raise RuntimeError("HOST_ONLY: session viewers, exports, and config commands are for the host and user")
+
+        if args.cmd == "init":
+            excerpt = args.excerpt
+            if args.excerpt_file:
+                excerpt = Path(args.excerpt_file).read_text(encoding="utf-8")
+            overrides = {}
+            for k in (
+                "max_total_calls",
+                "max_discussion_calls",
+                "max_moderator_checks",
+                "max_revisions",
+                "max_no_progress",
+                "max_total_seconds",
+                "max_call_seconds",
+                "max_input_bytes",
+            ):
+                val = getattr(args, k)
+                if val is not None:
+                    overrides[k] = val
+            res = init_session(
+                repo=args.repo,
+                title=args.title,
+                agenda=args.agenda,
+                scope=args.scope,
+                acceptance_criteria=args.acceptance,
+                mode=args.mode,
+                moderator=args.moderator,
+                host=args.host,
+                participants=args.participants,
+                host_conversation_id=args.host_conversation,
+                excerpt=excerpt,
+                custom_id=args.custom_id,
+                limits_override=overrides or None,
+                token_budgets=_parse_token_budgets(args.token_budget),
+                isolation=args.isolation,
+                profile=args.profile,
+                language=args.language,
+                participant_models=_parse_participant_models(args.participant_models),
+                participant_efforts=_parse_participant_efforts(args.participant_efforts),
+                reviewer=args.reviewer,
+                review_base=args.review_base,
+                trust_repo_config=args.trust_repo_config,
+                use_repo_config=not args.no_repo_config,
+            )
+            _print_json(res)
+            return 0
+
+        if args.cmd == "list":
+            _print_json({"sessions": list_sessions()})
+            return 0
+
+        if args.cmd == "resume":
+            _print_json(
+                resume_session(
+                    args.session_id,
+                    host=args.host,
+                    host_conversation_id=args.host_conversation,
+                    force_rebind=args.force_rebind,
+                )
+            )
+            return 0
+
+        if args.cmd == "pause":
+            _print_json(pause_session(args.session_id, reason=args.reason))
+            return 0
+
+        if args.cmd == "status":
+            interval = args.interval
+            if interval is None:
+                resolved_cfg = resolve_effective_config(repo_root=args.repo, use_repo_config=bool(args.repo))
+                interval = float(resolved_cfg["values"]["defaults.status_interval"])
+            if not math.isfinite(interval) or interval <= 0:
+                raise ValueError("--interval must be a positive finite number")
+            if args.iterations is not None and (not args.watch or args.iterations < 1):
+                raise ValueError("--iterations requires --watch and a positive count")
+            session_id = resolve_session_id(args.session_id, args.repo)
+            iteration = 0
+            try:
+                while True:
+                    st = get_status(session_id)
+                    if args.as_json and args.watch:
+                        print(json.dumps(st, ensure_ascii=False), flush=True)
+                    elif args.as_json:
+                        _print_json(st)
+                    else:
+                        if iteration and sys.stdout.isatty():
+                            print("\x1b[2J\x1b[H", end="")
+                        print(display_text(st["formatted"]), flush=True)
+                    iteration += 1
+                    if not args.watch or iteration == args.iterations:
+                        break
+                    time.sleep(interval)
+            except KeyboardInterrupt:
+                return 0
+            return 0
+
+        if args.cmd == "view":
+            if args.tail is not None and args.tail < 0:
+                raise ValueError("--tail must be nonnegative")
+            if args.section == "list":
+                if args.session_id is not None:
+                    raise ValueError("--list accepts --repo but no session ID")
+                rows = sessions_for_repo(args.repo)
+                rows = rows[:args.tail]
+                if args.as_json:
+                    _print_json({"sessions": rows})
+                elif not rows:
+                    print("이 레포의 회의 기록이 없습니다.")
+                else:
+                    for row in rows:
+                        print(display_text(f"{row['id']}  {row['status']}/{row['phase']}  {row['title']}"))
+                return 0
+            result = view_session(resolve_session_id(args.session_id, args.repo), args.section, args.tail)
+            if args.as_json:
+                _print_json(result)
+            else:
+                print(result["formatted"])
+            return 0
+
+        if args.cmd == "export":
+            _print_json(export_session_to_repo(resolve_session_id(args.session_id, args.repo), args.out))
+            return 0
+
+        if args.cmd == "next-turn":
+            st = read_json(state_path(args.session_id))
+            tr = read_transcript(args.session_id, ignore_corrupt_tail=True)
+            _print_json(compute_next_turn(st, tr))
+            return 0
+
+        if args.cmd == "record":
+            res = record_entry(
+                session_id=args.session_id,
+                speaker=args.speaker,
+                role=args.role,
+                entry_type=args.entry_type,
+                summary=args.summary,
+                content=args.content,
+                target=args.target,
+                reply_to=args.reply_to,
+                evidence=args.evidence,
+                block_reason=args.block_reason,
+                unblock_condition=args.unblock_condition,
+                requested_action=args.requested_action,
+                knowledge_updates=args.knowledge,
+                invocation_id=args.invocation_id,
+                count_call=args.count_call,
+                elapsed_seconds=args.elapsed_seconds,
+            )
+            _print_json(res)
+            return 0
+
+        if args.cmd == "unblock":
+            _print_json(unblock_issue(args.session_id, args.block_seq, args.by, args.reason))
+            return 0
+
+        if args.cmd == "moderator-check":
+            _print_json(
+                moderator_check(
+                    args.session_id,
+                    by=args.by,
+                    made_progress=(args.made_progress == "true"),
+                    evidence=args.evidence,
+                    summary=args.summary,
+                )
+            )
+            return 0
+
+        if args.cmd == "decide":
+            _print_json(
+                record_decision(
+                    session_id=args.session_id,
+                    by=args.by,
+                    decision_id=args.decision_id,
+                    chosen_option=args.chosen,
+                    rationale=args.rationale,
+                    scope=args.scope,
+                    implementer=args.implementer,
+                    reviewer=args.reviewer,
+                    allowed_paths=args.allowed_path,
+                    residual_risks=args.risk,
+                    dissents=args.dissent,
+                    acceptance_criteria=args.criteria,
+                    summary=args.summary,
+                )
+            )
+            return 0
+
+        if args.cmd == "phase":
+            _print_json(
+                transition_phase(
+                    args.session_id,
+                    args.new_phase,
+                    reason=args.reason,
+                    user_approved=args.user_approved,
+                    allow_drift_override=args.allow_drift_override,
+                    approval_ref=args.approval_ref,
+                )
+            )
+            return 0
+
+        if args.cmd == "snapshot":
+            _print_json(snapshot_action(args.session_id, kind=args.kind))
+            return 0
+
+        if args.cmd == "run-test":
+            res = run_test_command(
+                args.session_id,
+                args.command,
+                timeout_seconds=args.timeout,
+                use_shell=args.use_shell,
+            )
+            _print_json(res)
+            return 0 if res["test"]["status"] == "pass" else 2
+
+        if args.cmd == "record-test":
+            _print_json(record_test_result(args.session_id, args.command, args.status, args.output))
+            return 0
+
+        if args.cmd == "degrade":
+            _print_json(
+                degrade_participant(
+                    args.session_id,
+                    args.participant,
+                    reason=args.reason,
+                    user_approved=args.user_approved,
+                    approval_ref=args.approval_ref,
+                )
+            )
+            return 0
+
+        if args.cmd == "restore":
+            _print_json(restore_participant(args.session_id, args.participant, reason=args.reason))
+            return 0
+
+        if args.cmd == "apply-worktree":
+            _print_json(
+                apply_worktree(
+                    args.session_id,
+                    user_approved=args.user_approved,
+                    approval_ref=args.approval_ref,
+                    cleanup=args.cleanup,
+                )
+            )
+            return 0
+
+        if args.cmd == "cleanup-worktree":
+            _print_json(
+                cleanup_worktree(
+                    args.session_id,
+                    user_approved=args.user_approved,
+                    force_discard=args.force_discard,
+                )
+            )
+            return 0
+
+        if args.cmd == "step":
+            res = step_session(args.session_id, execute=args.execute, task=args.task)
+            _print_json(res)
+            if res.get("executed") and not (res.get("invocation") or {}).get("ok"):
+                return 2
+            return 0
+
+        if args.cmd == "record-review":
+            findings = [json.loads(f) for f in (args.finding or [])]
+            _print_json(
+                record_review(
+                    session_id=args.session_id,
+                    reviewer=args.reviewer,
+                    verdict=args.verdict,
+                    snapshot_id=args.snapshot_id,
+                    severity=args.severity,
+                    summary=args.summary,
+                    content=args.content,
+                    unverified_scope=args.unverified,
+                    findings=findings,
+                )
+            )
+            return 0
+
+        if args.cmd == "knowledge":
+            _print_json(add_knowledge(args.session_id, args.add, args.source))
+            return 0
+
+        if args.cmd == "summary":
+            _print_json(update_summary(args.session_id, args.content, args.watermark_seq))
+            return 0
+
+        if args.cmd == "override-limit":
+            _print_json(
+                override_limit(
+                    args.session_id,
+                    args.limit,
+                    args.value,
+                    args.reason,
+                    args.user_approved,
+                )
+            )
+            return 0
+
+        if args.cmd == "recover":
+            _print_json(recover_session(args.session_id))
+            return 0
+
+        if args.cmd == "replace-session":
+            _print_json(replace_participant_session(args.session_id, args.participant, args.reason))
+            return 0
+
+        if args.cmd == "delete":
+            _print_json(delete_session(args.session_id, args.user_approved))
+            return 0
+
+        if args.cmd == "invoke":
+            res = invoke_participant(
+                session_id=args.session_id,
+                participant=args.participant,
+                role=args.role,
+                mode=args.mode,
+                task=args.task,
+                allowed_paths=args.allowed_path,
+                snapshot_id=args.snapshot_id,
+                model=args.model,
+                effort=args.effort,
+                dry_run=args.dry_run,
+            )
+            _print_json(res)
+            return 0 if res.get("ok") else 2
+
+        if args.cmd == "config":
+            if args.config_cmd == "init":
+                repo_root = str(Path(args.repo).expanduser().resolve()) if args.repo is not None else None
+                _print_json(
+                    init_config_file(
+                        repo_root=repo_root,
+                        is_repo_config=(args.repo is not None),
+                        force=args.force,
+                    )
+                )
+                return 0
+
+            if args.config_cmd == "path":
+                user_p = get_user_config_path()
+                repo_p = get_repo_config_path(Path(args.repo).expanduser().resolve()) if args.repo else None
+                payload = {
+                    "user": {"path": str(user_p), "exists": user_p.exists()},
+                    "repo": {"path": str(repo_p), "exists": repo_p.exists()} if repo_p else None,
+                }
+                if args.as_json:
+                    _print_json(payload)
+                else:
+                    print(f"user: {user_p} ({'exists' if user_p.exists() else 'missing'})")
+                    if repo_p:
+                        print(f"repo: {repo_p} ({'exists' if repo_p.exists() else 'missing'})")
+                return 0
+
+            if args.config_cmd == "show":
+                if args.setup:
+                    repo_root = resolve_repo_root(os.path.expanduser(args.repo or os.getcwd()))
+                else:
+                    repo_root = str(Path(args.repo).expanduser().resolve()) if args.repo else None
+                use_repo_config = bool(repo_root) and not args.no_repo_config
+                repo_path = get_repo_config_path(repo_root) if use_repo_config else None
+                has_config = get_user_config_path().exists() or (repo_path is not None and repo_path.exists())
+                if args.setup or args.effective or args.sources or not has_config:
+                    resolved = resolve_effective_config(
+                        repo_root=repo_root,
+                        trust_repo_config=args.trust_repo_config,
+                        use_repo_config=use_repo_config,
+                    )
+                    if args.setup:
+                        validate_state_root_outside_repo(resolved["resolved_state_dir"], repo_root)
+                        first_run = not list_sessions(repo_root)
+                        if args.as_json:
+                            preview = {
+                                "first_run": first_run,
+                                "files": resolved["files"],
+                                "settings": {
+                                    key: {
+                                        "value": resolved["values"][key],
+                                        "source": resolved["sources"][key],
+                                        "choices": list(SCHEMA_BY_KEY[key].choices),
+                                    }
+                                    for key in SETUP_CONFIG_KEYS
+                                },
+                                "repo_skipped": resolved["repo_skipped"],
+                            }
+                            _print_json(redact_secrets_deep(preview))
+                        else:
+                            print("First meeting for this project." if first_run else "This project has saved meetings.")
+                            print(format_effective_config_table(resolved, show_sources=True, keys=SETUP_CONFIG_KEYS))
+                            print("Unset isolation uses a worktree for full Git sessions.")
+                            print("See all settings with config show --effective --sources.")
+                    elif args.as_json:
+                        _print_json(redact_secrets_deep(resolved))
+                    else:
+                        print(format_effective_config_table(resolved, show_sources=args.sources))
+                    return 0
+                user_vals = load_config_file(get_user_config_path(), is_repo_config=False)
+                repo_vals = (
+                    load_config_file(
+                        repo_path,
+                        is_repo_config=True,
+                        trust_repo_config=args.trust_repo_config,
+                    )
+                    if repo_path is not None
+                    else {}
+                )
+                raw_payload = {
+                    "user": redact_secrets_deep(user_vals),
+                    "repo": redact_secrets_deep(repo_vals),
+                }
+                if args.as_json:
+                    _print_json(raw_payload)
+                else:
+                    lines: list[str] = []
+                    for label, vals in (("user", user_vals), ("repo", repo_vals)):
+                        if label == "repo" and repo_path is None:
+                            continue
+                        lines.append(f"# {label} explicit overrides")
+                        if not vals:
+                            lines.append("(none)")
+                        else:
+                            for k, v in sorted(vals.items()):
+                                lines.append(f"{k} = {redact_secrets(format_toml_value(v))}")
+                    print("\n".join(lines))
+                return 0
+
+            if args.config_cmd == "get":
+                if args.key not in SCHEMA_BY_KEY:
+                    raise ValueError(f"Unknown configuration key: {args.key!r}")
+                repo_root = str(Path(args.repo).expanduser().resolve()) if args.repo else None
+                resolved = resolve_effective_config(
+                    repo_root=repo_root,
+                    trust_repo_config=args.trust_repo_config,
+                    use_repo_config=bool(repo_root) and not args.no_repo_config,
+                )
+                if args.key == "storage.state_dir":
+                    val = resolved["resolved_state_dir"] if args.effective else resolved["values"][args.key]
+                    src = resolved["sources"][args.key]
+                elif args.key.startswith("limits."):
+                    lim_name = args.key.split(".", 1)[1]
+                    val = resolved["effective_limits"][lim_name] if args.effective else resolved["values"][args.key]
+                    src = resolved["limit_sources"][lim_name] if args.effective else resolved["sources"][args.key]
+                else:
+                    val = resolved["values"][args.key]
+                    src = resolved["sources"][args.key]
+                safe_val = redact_secrets_deep(val)
+                if args.as_json:
+                    _print_json({"key": args.key, "value": safe_val, "source": src})
+                else:
+                    print("" if safe_val is None else (safe_val if isinstance(safe_val, str) else format_toml_value(safe_val)))
+                return 0
+
+            if args.config_cmd == "set":
+                repo_root = str(Path(args.repo).expanduser().resolve()) if args.repo is not None else None
+                _print_json(
+                    set_config_value(
+                        key=args.key,
+                        raw_value=args.value,
+                        repo_root=repo_root,
+                        is_repo_config=(args.repo is not None),
+                    )
+                )
+                return 0
+
+            if args.config_cmd == "unset":
+                repo_root = str(Path(args.repo).expanduser().resolve()) if args.repo is not None else None
+                _print_json(
+                    unset_config_value(
+                        key=args.key,
+                        repo_root=repo_root,
+                        is_repo_config=(args.repo is not None),
+                    )
+                )
+                return 0
+
+            if args.config_cmd == "validate":
+                repo_root = str(Path(args.repo).expanduser().resolve()) if args.repo else None
+                res = validate_config_files(
+                    repo_root=repo_root,
+                    file_path=args.file_path,
+                    trust_repo_config=args.trust_repo_config,
+                )
+                if args.as_json:
+                    _print_json(res)
+                else:
+                    if res["ok"]:
+                        print("Configuration valid.")
+                    else:
+                        for err in res["errors"]:
+                            print(err, file=sys.stderr)
+                return 0 if res["ok"] else 1
+
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

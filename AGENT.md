@@ -1,0 +1,58 @@
+# Agent Development Guidelines
+
+This repository hosts the `roundtable` Agent Skill source (`roundtable/`) and its automated test suite (`tests/`). Follow these repository maintenance rules on every change.
+
+## Provider Policy Review
+
+For every change, check whether it affects provider access, authentication, data sharing, quota handling, or permissions. For affected providers, verify the current official terms and product documentation for the exact CLI mode, access method, and account plan. Record the sources in the [provider policy rules](roundtable/rules/authentication.md#provider-policy-sources). If coverage is unclear, ask the user through the interactive host before enabling the path.
+
+Preserve the AGY host-only boundary. Google identifies wrapping `agy` inside another coding agent as unsupported across consumer plans. Any proposed enterprise integration needs evidence that the applicable administrator terms explicitly cover that access method. Keep provider logins separate and preserve provider quota and permission controls. [Google Antigravity FAQ](https://antigravity.google/docs/faq)
+
+## Configuration Schema Rule
+
+Whenever you add, rename, or change any user-customizable setting or policy option in Roundtable, you MUST update all of the following in the same change:
+
+1. **Schema definition**: Register the option in `CONFIG_SCHEMA` inside `roundtable/scripts/lib/config.py` with its key, value type, default value, allowed choices/bounds, clear description, environment variable mapping (if any), and `repo_policy` (`safe`, `lower_only`, `safe_worktree_only`, `trusted_only`, or `forbidden`).
+2. **Commented template**: Regenerate `roundtable/templates/config.toml` from `render_config_template("user")` so the checked-in template stays byte-identical to the schema and documents every option with comments.
+3. **CLI & precedence wiring**: Ensure any CLI flag backed by config uses `default=None` in `argparse` so layered precedence (`CLI flags > env vars > repo .roundtable.toml > user config.toml > profile/defaults`) works cleanly, and enforce security boundaries (no secrets, live `state_dir` strictly outside the target repo, no untrusted repo overrides of `storage.state_dir` or `cli.*`).
+4. **Tests & docs**: Add or update config schema/template drift and behavior tests in `tests/test_config.py`, and document the new option in `roundtable/SKILL.md`, `roundtable/rules/`, and `README.md`.
+
+## Documentation & README Maintenance Rule
+
+All public repository files (`README.md`, `AGENT.md`, `docs/`, `roundtable/SKILL.md`, `roundtable/rules/`, `roundtable/prompts/`, `roundtable/templates/`, and helper scripts) MUST be written in concise, clear English. Runtime meeting artifacts and outputs continue to follow the user's configured language.
+
+Whenever you add, modify, or remove features, commands, flags, workflows, configuration keys, or security policies, you MUST update the documentation in the same change.
+
+### What Makes a Good `README.md` (Required Standards)
+
+Treat `README.md` as a **concise abstract and landing page** modeled after top high-star open-source repositories — never turn it into an exhaustive reference manual:
+
+1. **5-second above-the-fold clarity**: Open with the project name, a single-sentence value proposition, quick navigation links, and a visual diagram (`docs/assets/roundtable-overview.svg`) that shows what the tool does at a glance.
+2. **Short sentences & scannable structure**: Keep paragraphs to 1–2 short lines. Use bold-lead bullet points for key features and compact tables instead of long prose walls.
+3. **Show, don't just tell**: Keep one crisp workflow diagram (Mermaid) and one minimal real usage example with concrete sample output so readers see what happens and what result they get.
+4. **Progressive disclosure**: Keep `README.md` tight (target ~100–140 lines). Put exhaustive subcommand lists, full flag breakdowns, sample outputs, and profile tables in `docs/commands.md`, detailed policy specs in `roundtable/rules/`, and option comments in `roundtable/templates/config.toml`.
+5. **Accurate policy framing**: Keep the Google Antigravity launch boundary clear and linked to [Google Antigravity Additional Terms, Section 6](https://antigravity.google/terms).
+
+### Required Doc Sync Checklist
+
+1. **README.md**: Update the highlights, visual/workflow diagram, quick start, or at-a-glance command table when user-facing capabilities change — without bloating the abstract.
+2. **Command reference (`docs/commands.md`)**: Ensure every wrapper script and CLI subcommand in `roundtable/scripts/lib/cli.py` is documented with concrete examples and realistic sample outputs.
+3. **Skill mirrors & parity tests**: When `roundtable/` changes, refresh local development skill copies via `./scripts/dev_sync.sh` when no active session blocks sync, and ensure `tests/test_docs.py` passes.
+
+## Unit Testing & Regression Rule
+
+All features, security boundaries, and core library modules MUST remain covered by automated, hermetic tests. Follow these rules on every change:
+
+1. **New features require unit tests**: Whenever you add a new feature, command, option, or module behavior, add focused unit tests in the same change at the lowest practical layer (`tests/test_unit_<module>.py`, `tests/test_config.py`, `tests/test_docs.py`; reserve `tests/test_acceptance.py` for end-to-end cross-module workflows).
+2. **Spec changes update tests**: When a feature's specification intentionally changes, update the affected tests in the same change to assert the new contract cleanly.
+3. **Bug fixes require regression tests**: Every bug fix MUST include a regression test that would fail before the fix and passes after.
+4. **Security boundaries test both sides**: Changes to access controls, path scopes, redaction, or trust boundaries MUST verify both allowed and rejected cases.
+5. **Never weaken tests to get green**: Do not delete, skip, or loosen assertions just to make a test run pass unless an intentional specification change is documented in the same change.
+6. **Hermetic test hygiene**: Inherit from `tests/_support.py` (`HermeticUnitTestCase`), isolate `HOME`/`XDG_*`/`ROUNDTABLE_STATE_DIR`/`ROUNDTABLE_CONFIG`/`GIT_CONFIG_GLOBAL=/dev/null`/fake `PATH` binaries, use synthetic secrets only, make zero external API calls, and leave zero bytecode (`__pycache__`) or checkout mutations behind.
+7. **Mandatory verification gate**: Before completing any task, run the full test suite from the repository root and confirm `exit_code=0`:
+   ```bash
+   PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
+   ```
+
+
+

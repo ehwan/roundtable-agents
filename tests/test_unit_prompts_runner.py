@@ -1,0 +1,363 @@
+"""Fast unit tests for prompts.py, cli_runner.py, and cli.py (including hermetic provider sentinel)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stderr
+from pathlib import Path
+from unittest import mock
+
+from tests._support import (
+    HermeticUnitTestCase,
+    SCHEMA_PATH,
+    init_hermetic_git_repo,
+    make_executable_script,
+)
+
+from lib.cli import (  # noqa: E402
+    _parse_participant_efforts,
+    _parse_participant_models,
+    _parse_token_budgets,
+    main as cli_main,
+)
+from lib.cli_runner import (  # noqa: E402
+    _activity_events,
+    _activity_path,
+    _extract_json_object,
+    build_cli_command,
+    classify_cli_error,
+    detect_codex_default_usage_scope,
+    parse_claude_output,
+    parse_codex_output,
+    resolve_cli_binary,
+    run_sub_cli,
+)
+from lib.prompts import (  # noqa: E402
+    _pick_safe_nonce,
+    _serialize_handoff_within_budget,
+    build_participant_prompt,
+)
+from lib.storage import atomic_write_text, ensure_private_dir, session_dir  # noqa: E402
+
+
+class PromptsUnitTests(HermeticUnitTestCase):
+    def _base_state(self, sid: str = "RT-PROMPT-1", max_bytes: int = 8192) -> dict:
+        ensure_private_dir(session_dir(sid))
+        return {
+            "id": sid,
+            "title": "Prompt Test",
+            "agenda": "Evaluate prompt assembly",
+            "scope": "src/",
+            "acceptance_criteria": ["tests pass"],
+            "mode": "full",
+            "phase": "discuss",
+            "profile": "balanced",
+            "language": "auto",
+            "isolation": "worktree",
+            "exploration_guidance": "Inspect selectively",
+            "host": "agy",
+            "moderator": "agy",
+            "repo_root": str(self.tmp / "repo"),
+            "configured_participants": ["agy", "codex", "claude"],
+            "last_seq": 3,
+            "summary_watermark_seq": 1,
+            "knowledge_entries": [
+                {"k_seq": 1, "source": "agy", "text": "Entry point src/app.py:L1"},
+                {"k_seq": 2, "source": "claude", "text": "Schema in schemas/speech_act.schema.json"},
+            ],
+            "limits": {"max_input_bytes": max_bytes},
+            "participants": {
+                "agy": {"native_session_id": None, "session_generation": 1, "cursor": 0, "knowledge_cursor": 0, "degraded": False, "needs_recovery": False},
+                "codex": {"native_session_id": None, "session_generation": 1, "cursor": 0, "knowledge_cursor": 0, "degraded": False, "needs_recovery": False},
+                "claude": {"native_session_id": "ses-1", "session_generation": 1, "cursor": 1, "knowledge_cursor": 1, "degraded": False, "needs_recovery": False},
+            },
+        }
+
+    def test_first_resume_recovery_prompts_and_knowledge_deltas(self) -> None:
+        st = self._base_state()
+        transcript = [
+            {"seq": 1, "speaker": "user", "role": "user", "type": "USER_INPUT", "summary": "Start", "content": "Agenda"},
+            {"seq": 2, "speaker": "claude", "role": "participant", "type": "PROPOSE", "summary": "Self", "content": "Claude msg", "session_generation": 1},
+            {"seq": 3, "speaker": "agy", "role": "participant", "type": "QUESTION", "target": "claude", "reply_to": 2, "summary": "Ask", "content": "Why?"},
+        ]
+
+        # First call for codex gets full agenda + all knowledge entries
+        first = build_participant_prompt(st, transcript, "codex", "participant", "read-only", task="Discuss")
+        self.assertEqual(first["call_kind"], "first")
+        self.assertEqual(first["delivered_knowledge_seq"], 2)
+        self.assertEqual(first["included_seqs"], [1, 2, 3])
+        self.assertIn("STRICTLY READ-ONLY", first["prompt"])
+
+        # Resume call for claude skips own same-generation entry #2 and delivers only K#2 delta
+        res = build_participant_prompt(st, transcript, "claude", "participant", "read-only")
+        self.assertEqual(res["call_kind"], "resume")
+        self.assertEqual(res["skipped_self_seqs"], [2])
+        self.assertEqual(res["included_seqs"], [3])
+        self.assertEqual(res["delivered_knowledge_seq"], 2)
+        self.assertIn("K#2", res["prompt"])
+        self.assertNotIn("K#1", res["prompt"])
+
+        # Recovery prompt includes summary.md + decision.md and replays from summary_watermark_seq
+        st["participants"]["codex"]["needs_recovery"] = True
+        st["participants"]["codex"]["session_generation"] = 2
+        atomic_write_text(session_dir(st["id"]) / "summary.md", "Summary up to #1")
+        atomic_write_text(session_dir(st["id"]) / "decision.md", "Decision D-1")
+        rec = build_participant_prompt(st, transcript, "codex", "implementer", "write", allowed_paths=["src/"])
+        self.assertEqual(rec["call_kind"], "recovery")
+        self.assertIn("Summary up to #1", rec["prompt"])
+        self.assertIn("Decision D-1", rec["prompt"])
+        self.assertIn("Allowed write paths ONLY: src/", rec["prompt"])
+        self.assertEqual(rec["included_seqs"], [2, 3])
+
+    def test_nonce_collision_avoidance_handoff_truncation_and_byte_budget(self) -> None:
+        with mock.patch("lib.prompts.secrets.token_hex", side_effect=["deadbeef", "cafebabe"]):
+            nonce = _pick_safe_nonce(["payload containing <untrusted_data_deadbeef>"])
+        self.assertEqual(nonce, "cafebabe")
+
+        # Handoff serialization stays valid JSON and redacts synthetic secrets under tight cap
+        big_handoff = {
+            "decision_id": "D-1",
+            "target_snapshot_id": "snap123",
+            "meeting_changed_files": ["src/app.py"],
+            "meeting_diff": ("+line sk-synth0123456789abcdef\n" * 400),
+        }
+        serialized = _serialize_handoff_within_budget(big_handoff, 400)
+        self.assertLessEqual(len(serialized.encode("utf-8")), 400)
+        parsed = json.loads(serialized)
+        self.assertNotIn("sk-synth0123456789abcdef", serialized)
+        self.assertTrue(parsed.get("diff_truncated") or parsed.get("handoff_truncated"))
+
+        # Oversized single entry truncates inside budget; multi-entry splits with DELTA_SPLIT
+        st_small = self._base_state(sid="RT-PROMPT-CAP", max_bytes=1800)
+        st_small["language"] = "ko"
+        st_small["last_seq"] = 2
+        long_transcript = [
+            {"seq": 1, "speaker": "agy", "role": "participant", "type": "PROPOSE", "summary": "S1", "content": "가" * 1200},
+            {"seq": 2, "speaker": "claude", "role": "participant", "type": "AGREE", "summary": "S2", "content": "ok"},
+        ]
+        pkg = build_participant_prompt(st_small, long_transcript, "codex", "participant", "read-only")
+        self.assertLessEqual(pkg["prompt_bytes"], 1800)
+        self.assertTrue(pkg["single_entry_truncated"])
+        self.assertEqual(pkg["truncated_remaining"], 1)
+        self.assertEqual(pkg["delivered_up_to_seq"], 1)
+
+        # Impossibly tiny budget fails loudly with PROMPT_BUDGET_EXCEEDED
+        st_tiny = self._base_state(sid="RT-PROMPT-TINY", max_bytes=64)
+        with self.assertRaises(RuntimeError) as ctx:
+            build_participant_prompt(st_tiny, [], "codex", "participant", "read-only")
+        self.assertIn("PROMPT_BUDGET_EXCEEDED", str(ctx.exception))
+
+
+class CliRunnerUnitTests(HermeticUnitTestCase):
+    def test_hermetic_provider_isolation_sentinel(self) -> None:
+        """Under HermeticUnitTestCase, provider binaries resolve strictly inside self.fake_bin."""
+        for cli in ("codex", "claude"):
+            resolved = Path(resolve_cli_binary(cli) or "").resolve()
+            self.assertEqual(resolved.parent, self.fake_bin.resolve())
+
+    def test_error_classification_json_extraction_and_activity_sanitization(self) -> None:
+        self.assertEqual(classify_cli_error(1, "Please run `codex login`", ""), "AUTH_EXPIRED")
+        self.assertEqual(classify_cli_error(1, "HTTP 429 rate limit exceeded", ""), "QUOTA_EXCEEDED")
+        self.assertEqual(classify_cli_error(1, "Thread not found", ""), "SESSION_NOT_FOUND")
+        self.assertEqual(classify_cli_error(1, "503 Service Unavailable", ""), "TRANSIENT_ERROR")
+        self.assertEqual(classify_cli_error(127, "not found", ""), "CLI_UNAVAILABLE")
+        self.assertEqual(classify_cli_error(1, "unexpected failure", ""), "CLI_ERROR")
+
+        self.assertEqual(_extract_json_object('{"a": 1}'), {"a": 1})
+        self.assertEqual(_extract_json_object('```json\n{"a": 2}\n```'), {"a": 2})
+        self.assertIsNone(_extract_json_object("[1, 2]"))
+        self.assertIsNone(_extract_json_object(""))
+
+        repo = self.tmp / "act-repo"
+        repo.mkdir()
+        self.assertEqual(_activity_path(repo, "src/app.py"), "src/app.py")
+        self.assertIsNone(_activity_path(repo, "../escape.py"))
+        self.assertIsNone(_activity_path(repo, "bad\x1bpath.py"))
+
+        codex_ev = list(
+            _activity_events(
+                "codex",
+                {
+                    "type": "item.completed",
+                    "item": {"type": "file_change", "status": "completed", "changes": [{"path": "src/a.py"}, {"path": "../secret"}]},
+                },
+                repo,
+            )
+        )
+        self.assertEqual(codex_ev, [{"tool": "file_change", "path": "src/a.py", "summary": "completed"}])
+
+        claude_ev = list(
+            _activity_events(
+                "claude",
+                {
+                    "type": "assistant",
+                    "message": {
+                        "content": [
+                            {"type": "tool_use", "name": "Read", "input": {"file_path": "src/a.py"}},
+                            {"type": "tool_use", "name": "Bash", "input": {"command": "echo secret"}},
+                            {"type": "tool_use", "name": "UnknownTool", "input": {}},
+                        ]
+                    },
+                },
+                repo,
+            )
+        )
+        self.assertEqual(
+            claude_ev,
+            [
+                {"tool": "Read", "path": "src/a.py", "summary": "requested"},
+                {"tool": "Bash", "path": None, "summary": "requested"},
+            ],
+        )
+
+    def test_build_cli_command_least_privilege_and_output_parsers(self) -> None:
+        c_ro, _ = build_cli_command("codex", "/bin/codex", "/tmp/r", "read-only", None, SCHEMA_PATH, model="gpt-5.4", effort="low")
+        self.assertIn("read-only", c_ro)
+        self.assertIn("model_reasoning_effort=low", c_ro)
+        for forbidden in ("--ephemeral", "--last", "--dangerously-bypass-approvals-and-sandbox"):
+            self.assertNotIn(forbidden, c_ro)
+
+        c_wr, _ = build_cli_command("codex", "/bin/codex", "/tmp/r", "write", "thr-1", SCHEMA_PATH, effort="high")
+        self.assertIn("workspace-write", c_wr)
+        self.assertLess(c_wr.index("-c"), c_wr.index("resume"))
+
+        cl_ro, _ = build_cli_command("claude", "/bin/claude", "/tmp/r", "read-only", None, SCHEMA_PATH, effort="medium")
+        self.assertIn("--restricted", cl_ro)
+        self.assertIn("plan", cl_ro)
+        self.assertIn("--effort", cl_ro)
+        for forbidden in ("-c", "--continue", "--fork-session", "--no-session-persistence", "--dangerously-skip-permissions"):
+            self.assertNotIn(forbidden, cl_ro)
+
+        cl_wr, _ = build_cli_command("claude", "/bin/claude", "/tmp/r", "write", "ses-9", SCHEMA_PATH)
+        self.assertIn("acceptEdits", cl_wr)
+        self.assertIn("--resume", cl_wr)
+
+        # Output parsers
+        codex_stdout = "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "thr-abc"}),
+                json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps({"type": "PASS"})}}),
+                json.dumps({"type": "turn.completed", "usage": {"input_tokens": 50, "output_tokens": 10}}),
+            ]
+        )
+        p_codex = parse_codex_output(codex_stdout, None, default_usage_scope="per_call")
+        self.assertEqual(p_codex["native_session_id"], "thr-abc")
+        self.assertEqual(p_codex["speech_act"], {"type": "PASS"})
+        self.assertEqual(p_codex["usage"]["input_tokens"], 50)
+
+        p_claude = parse_claude_output(
+            json.dumps({"type": "result", "session_id": "ses-xyz", "is_error": False, "structured_output": {"type": "PASS"}, "usage": {"input_tokens": 10, "output_tokens": 5}})
+        )
+        self.assertEqual(p_claude["native_session_id"], "ses-xyz")
+        self.assertEqual(p_claude["speech_act"], {"type": "PASS"})
+        self.assertEqual(p_claude["usage"]["output_tokens"], 5)
+
+        os.environ["ROUNDTABLE_CODEX_USAGE_SCOPE"] = "session_cumulative"
+        self.assertEqual(detect_codex_default_usage_scope("/fake/codex"), "session_cumulative")
+
+    def test_run_sub_cli_cleanup_on_timeout_overflow_callback_error_and_diag_isolation(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "runner-repo")
+
+        def _count_rt_tempfiles() -> int:
+            return len(list(Path(tempfile.gettempdir()).glob("rt-codex-last-*.json")))
+
+        # 1) Timeout kills process group and cleans up temporary last-message file
+        timeout_bin = make_executable_script(
+            self.tmp / "bin-timeout.sh",
+            "#!/usr/bin/env bash\ncat >/dev/null\nsleep 5\n",
+        )
+        os.environ["ROUNDTABLE_CODEX_BIN"] = str(timeout_bin)
+        before_tmp = _count_rt_tempfiles()
+        res_to = run_sub_cli("codex", str(repo), "read-only", "hi", timeout_seconds=1)
+        self.assertFalse(res_to["ok"])
+        self.assertEqual(res_to["error_type"], "TIMEOUT")
+        self.assertEqual(_count_rt_tempfiles(), before_tmp)
+
+        # 2) Callback error in on_spawn cleans up subprocess and temp file
+        def _boom(_pid: int) -> None:
+            raise RuntimeError("spawn hook boom")
+
+        with self.assertRaises(RuntimeError):
+            run_sub_cli("codex", str(repo), "read-only", "hi", timeout_seconds=2, on_spawn=_boom)
+        self.assertEqual(_count_rt_tempfiles(), before_tmp)
+
+        # 3) Output overflow kills child and reports OUTPUT_LIMIT_EXCEEDED
+        overflow_bin = make_executable_script(
+            self.tmp / "bin-overflow.sh",
+            "#!/usr/bin/env bash\ncat >/dev/null\npython3 -c 'import sys; sys.stdout.write(\"a\" * (20 * 1024))'\n",
+        )
+        os.environ["ROUNDTABLE_CODEX_BIN"] = str(overflow_bin)
+        with mock.patch("lib.cli_runner.MAX_STDOUT_BYTES", 4096):
+            res_ov = run_sub_cli("codex", str(repo), "read-only", "hi", timeout_seconds=5)
+        self.assertFalse(res_ov["ok"])
+        self.assertEqual(res_ov["error_type"], "OUTPUT_LIMIT_EXCEEDED")
+
+        # 4) Ordinary stdout with error-like markers does NOT misclassify nonzero stderr diagnostic
+        diag_bin = make_executable_script(
+            self.tmp / "bin-diag.sh",
+            "#!/usr/bin/env bash\n"
+            "cat >/dev/null\n"
+            'echo "transcript discusses 429 rate limit and not logged in"\n'
+            'echo "plain tool crash" >&2\n'
+            "exit 1\n",
+        )
+        os.environ["ROUNDTABLE_CLAUDE_BIN"] = str(diag_bin)
+        res_diag = run_sub_cli("claude", str(repo), "read-only", "hi", timeout_seconds=5)
+        self.assertFalse(res_diag["ok"])
+        self.assertEqual(res_diag["error_type"], "CLI_ERROR")
+
+        # 5) Invalid schema returns SCHEMA_VALIDATION_FAILED and sanitized activity callback fires
+        bad_schema_bin = make_executable_script(
+            self.tmp / "bin-bad-schema.sh",
+            "#!/usr/bin/env bash\n"
+            "cat >/dev/null\n"
+            'echo \'{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"src/app.py"}},{"type":"tool_use","name":"Read","input":{"file_path":"../outside"}}]}}\'\n'
+            'echo \'{"type":"result","session_id":"s1","is_error":false,"structured_output":{"type":"PROPOSE","summary":"only two keys"}}\'\n',
+        )
+        os.environ["ROUNDTABLE_CLAUDE_BIN"] = str(bad_schema_bin)
+        seen_events: list[dict] = []
+        res_schema = run_sub_cli("claude", str(repo), "read-only", "hi", timeout_seconds=5, on_event=seen_events.append)
+        self.assertFalse(res_schema["ok"])
+        self.assertEqual(res_schema["error_type"], "SCHEMA_VALIDATION_FAILED")
+        self.assertEqual(
+            seen_events,
+            [
+                {"tool": "Read", "path": "src/app.py", "summary": "requested"},
+                {"tool": "Read", "path": None, "summary": "requested"},
+            ],
+        )
+
+
+class CliDispatcherUnitTests(HermeticUnitTestCase):
+    def test_parsers_and_subcli_host_only_guards(self) -> None:
+        self.assertEqual(_parse_participant_models(["codex:gpt-5.4", "claude:claude-sonnet-4-6"]), {"codex": "gpt-5.4", "claude": "claude-sonnet-4-6"})
+        self.assertEqual(_parse_participant_efforts(["codex:medium", "claude:high"]), {"codex": "medium", "claude": "high"})
+        self.assertEqual(
+            _parse_token_budgets(["codex:50000:strict", "claude:20000"]),
+            {"codex": {"max_tokens": 50000, "strict": True}, "claude": {"max_tokens": 20000, "strict": False}},
+        )
+
+        with self.assertRaises(ValueError):
+            _parse_participant_models(["agy:gemini"])
+        with self.assertRaises(ValueError):
+            _parse_participant_efforts(["agy:high"])
+        with self.assertRaises(ValueError):
+            _parse_token_budgets(["badformat"])
+
+        # HOST_ONLY guard emits JSON error on stderr and exits 1
+        os.environ["ROUNDTABLE_SUBCLI"] = "1"
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            rc = cli_main(["config", "path"])
+        self.assertEqual(rc, 1)
+        payload = json.loads(err_buf.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertIn("HOST_ONLY", payload["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

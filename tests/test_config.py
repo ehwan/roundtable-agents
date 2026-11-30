@@ -1,0 +1,646 @@
+"""Unit and integration tests for Roundtable TOML configuration, effort flags, and security boundaries."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
+SKILL_SRC = WORKSPACE_ROOT / "roundtable"
+SCRIPTS_DIR = SKILL_SRC / "scripts"
+MOCK_CLI_PY = WORKSPACE_ROOT / "tests" / "mock_cli.py"
+
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from _support import HermeticUnitTestCase, init_hermetic_git_repo  # noqa: E402
+from lib.cli_runner import build_cli_command  # noqa: E402
+from lib.config import (  # noqa: E402
+    CONFIG_SCHEMA,
+    SCHEMA_BY_KEY,
+    parse_toml_subset,
+    render_config_template,
+    resolve_effective_config,
+    set_config_value,
+    unset_config_value,
+    validate_state_root_outside_repo,
+)
+
+
+def _init_git_repo(repo_dir: Path) -> Path:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo_dir, check=True)
+    (repo_dir / "app.py").write_text("def hello():\n    return 'hi'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=repo_dir, check=True)
+    return repo_dir
+
+
+def _make_wrapper(bin_dir: Path, name: str, kind: str, state_file: Path, log_dir: Path) -> Path:
+    wrapper = bin_dir / f"mock-{name}.sh"
+    wrapper.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'export MOCK_CLI_KIND="{kind}"\n'
+        f'export MOCK_CLI_STATE="{state_file}"\n'
+        f'export MOCK_CLI_LOG_DIR="{log_dir}"\n'
+        f'exec python3 "{MOCK_CLI_PY}" "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+class RoundtableConfigTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="rt-cfg-test-"))
+        self.state_dir = self.tmp / "state"
+        self.user_cfg = self.tmp / "home-config" / "roundtable" / "config.toml"
+        self.bin_dir = self.tmp / "bin"
+        self.log_dir = self.tmp / "mock-logs"
+        self.bin_dir.mkdir()
+        self.log_dir.mkdir()
+
+        self.codex_cfg = self.tmp / "codex_mock.json"
+        self.claude_cfg = self.tmp / "claude_mock.json"
+        self.codex_bin = _make_wrapper(self.bin_dir, "codex", "codex", self.codex_cfg, self.log_dir)
+        self.claude_bin = _make_wrapper(self.bin_dir, "claude", "claude", self.claude_cfg, self.log_dir)
+
+        self.env = os.environ.copy()
+        self.env.pop("ROUNDTABLE_SUBCLI", None)
+        self.env.pop("ROUNDTABLE_PARTICIPANT", None)
+        self.env.pop("ROUNDTABLE_CODEX_USAGE_SCOPE", None)
+        self.env["ROUNDTABLE_STATE_DIR"] = str(self.state_dir)
+        self.env["ROUNDTABLE_CONFIG"] = str(self.user_cfg)
+        self.env["ROUNDTABLE_CODEX_BIN"] = str(self.codex_bin)
+        self.env["ROUNDTABLE_CLAUDE_BIN"] = str(self.claude_bin)
+
+        self.meeting_sh = str(SCRIPTS_DIR / "meeting.sh")
+        self.config_sh = str(SCRIPTS_DIR / "config.sh")
+        self.invoke_sh = str(SCRIPTS_DIR / "invoke.sh")
+        self.status_sh = str(SCRIPTS_DIR / "status.sh")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run(self, script: str, args: list[str], expect_ok: bool = True, env: dict | None = None) -> tuple[int, str, str]:
+        proc = subprocess.run([script, *args], env=env or self.env, capture_output=True, text=True)
+        if expect_ok and proc.returncode != 0:
+            self.fail(f"Command failed ({proc.returncode}): {script} {args}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        return proc.returncode, proc.stdout, proc.stderr
+
+    def test_template_matches_schema_and_contributes_zero_overrides(self) -> None:
+        template_path = SKILL_SRC / "templates" / "config.toml"
+        self.assertTrue(template_path.exists(), "roundtable/templates/config.toml must exist")
+        on_disk = template_path.read_text(encoding="utf-8")
+        generated = render_config_template("user")
+        self.assertEqual(on_disk, generated, "Checked-in template drifted from CONFIG_SCHEMA")
+
+        # Untouched template parses cleanly and pins zero overrides
+        self.assertEqual(parse_toml_subset(on_disk), {})
+
+        # Every schema option must appear documented in the template
+        for opt in CONFIG_SCHEMA:
+            self.assertIn(f"[{opt.section}]", on_disk)
+            self.assertIn(f"# {opt.name} = ", on_disk)
+
+        # Repo template excludes forbidden keys
+        repo_tpl = render_config_template("repo")
+        self.assertEqual(parse_toml_subset(repo_tpl), {})
+        self.assertNotIn("[storage]", repo_tpl)
+        self.assertNotIn("[cli]", repo_tpl)
+        self.assertIn("[defaults]", repo_tpl)
+        self.assertIn("[models]", repo_tpl)
+        self.assertIn("[effort]", repo_tpl)
+
+        # Optional tomllib parity check on Python 3.11+
+        if sys.version_info >= (3, 11):
+            import tomllib  # type: ignore[import-not-found]
+
+            sample = (
+                '[defaults]\nprofile = "fast"\nlanguage = "en"\ntest_timeout = 120\n'
+                'status_interval = 0.5\nparticipants = ["agy", "codex"]\n'
+                '[export]\nauto_to_repo = true\n'
+            )
+            ours = parse_toml_subset(sample)
+            stdlib = tomllib.loads(sample)
+            self.assertEqual(ours["defaults.profile"], stdlib["defaults"]["profile"])
+            self.assertEqual(ours["defaults.test_timeout"], stdlib["defaults"]["test_timeout"])
+            self.assertEqual(ours["defaults.status_interval"], stdlib["defaults"]["status_interval"])
+            self.assertEqual(ours["defaults.participants"], stdlib["defaults"]["participants"])
+            self.assertEqual(ours["export.auto_to_repo"], stdlib["export"]["auto_to_repo"])
+
+    def test_strict_toml_parser_accepts_subset_and_rejects_unsupported_constructs(self) -> None:
+        valid = (
+            '# header comment\n'
+            '[models]\n'
+            'codex = "gpt-5.4" # inline comment\n'
+            "claude = 'claude-sonnet-4-6'\n"
+            '[defaults]\n'
+            'participants = ["agy", "codex"]\n'
+            'status_interval = 2.5\n'
+            '[export]\n'
+            'auto_to_repo = true\n'
+        )
+        parsed = parse_toml_subset(valid)
+        self.assertEqual(parsed["models.codex"], "gpt-5.4")
+        self.assertEqual(parsed["models.claude"], "claude-sonnet-4-6")
+        self.assertEqual(parsed["defaults.participants"], ["agy", "codex"])
+        self.assertEqual(parsed["defaults.status_interval"], 2.5)
+        self.assertTrue(parsed["export.auto_to_repo"])
+
+        # Strings containing `#` must not truncate
+        with_hash = '[defaults]\nreview_base = "feat#123"\n'
+        self.assertEqual(parse_toml_subset(with_hash)["defaults.review_base"], "feat#123")
+
+        # Unsupported or malformed constructs must raise ValueError
+        bad_cases = [
+            'profile = "fast"\n',  # top-level key without section
+            '[defaults]\nprofile = """fast"""\n',  # multiline string
+            '[defaults]\nopts = {a = 1}\n',  # inline table
+            '[defaults]\ndate = 2026-11-30\n',  # date
+            '[[items]]\nname = "x"\n',  # array of tables
+            '[defaults]\nprofile = "fast"\n[defaults]\nlanguage = "en"\n',  # duplicate section
+            '[defaults]\nprofile = "fast"\nprofile = "deep"\n',  # duplicate key
+        ]
+        for case in bad_cases:
+            with self.subTest(case=case):
+                with self.assertRaises(ValueError):
+                    parse_toml_subset(case)
+
+    def test_config_cli_preserves_comments_and_never_chmods_repo_root(self) -> None:
+        repo = _init_git_repo(self.tmp / "repo")
+        repo.chmod(0o755)
+        before_mode = stat.S_IMODE(repo.stat().st_mode)
+
+        # User config init + set + unset preserves comments and uses 0600/0700
+        self._run(self.config_sh, ["init"])
+        self.assertEqual(stat.S_IMODE(self.user_cfg.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.user_cfg.parent.stat().st_mode), 0o700)
+
+        self._run(self.config_sh, ["set", "models.codex", "gpt-5.4"])
+        self._run(self.config_sh, ["set", "effort.claude", "high"])
+        self._run(self.config_sh, ["set", "defaults.profile", "fast"])
+        content = self.user_cfg.read_text(encoding="utf-8")
+        self.assertIn("# Roundtable Agents Configuration File", content)
+        self.assertIn('codex = "gpt-5.4"', content)
+        self.assertIn('claude = "high"', content)
+        self.assertIn('profile = "fast"', content)
+
+        # Commented template description lines remain intact
+        self.assertIn("Explicit Codex sub-CLI model", content)
+
+        # get / show / validate
+        _, out, _ = self._run(self.config_sh, ["get", "models.codex"])
+        self.assertEqual(out.strip(), "gpt-5.4")
+        _, out_src, _ = self._run(self.config_sh, ["show", "--effective", "--sources"])
+        self.assertIn("[user]", out_src)
+        self._run(self.config_sh, ["validate"])
+
+        # unset comments key back out without stripping comments
+        self._run(self.config_sh, ["unset", "models.codex"])
+        self.assertNotIn("models.codex", parse_toml_subset(self.user_cfg.read_text(encoding="utf-8")))
+        self.assertIn("Explicit Codex sub-CLI model", self.user_cfg.read_text(encoding="utf-8"))
+
+        # Repo config init + set must NOT chmod the repo root
+        self._run(self.config_sh, ["init", "--repo", str(repo)])
+        self._run(self.config_sh, ["set", "defaults.language", "en", "--repo", str(repo)])
+        after_mode = stat.S_IMODE(repo.stat().st_mode)
+        self.assertEqual(before_mode, after_mode, "Writing .roundtable.toml must never chmod repo root")
+
+        # Sub-CLIs are refused from running config commands
+        sub_env = dict(self.env, ROUNDTABLE_SUBCLI="1")
+        rc, _, err = self._run(self.config_sh, ["set", "defaults.language", "ko"], expect_ok=False, env=sub_env)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("HOST_ONLY", err)
+
+    def test_security_rejects_secrets_agy_overrides_and_state_dir_inside_repo(self) -> None:
+        repo = _init_git_repo(self.tmp / "sec-repo")
+
+        # Secret pattern rejected in config set
+        rc, _, err = self._run(self.config_sh, ["set", "defaults.review_base", "sk-1234567890abcdef123456"], expect_ok=False)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("SECRET_VALUE_FORBIDDEN", err)
+
+        # AGY model/effort rejected
+        rc, _, err = self._run(self.config_sh, ["set", "models.agy", "gemini-4"], expect_ok=False)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("AGY is host-only", err)
+
+        rc, _, err = self._run(self.config_sh, ["set", "effort.agy", "high"], expect_ok=False)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("AGY is host-only", err)
+
+        # Forbidden keys in repo config rejected
+        rc, _, err = self._run(self.config_sh, ["set", "storage.state_dir", "/tmp/evil", "--repo", str(repo)], expect_ok=False)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("REPO_CONFIG_FORBIDDEN_KEY", err)
+
+        rc, _, err = self._run(self.config_sh, ["set", "cli.codex_bin", "/tmp/evil", "--repo", str(repo)], expect_ok=False)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("REPO_CONFIG_FORBIDDEN_KEY", err)
+
+        # State root inside repo (direct or via symlink) rejected
+        with self.assertRaises(ValueError):
+            validate_state_root_outside_repo(repo / ".roundtable" / "state", repo)
+        sym = self.tmp / "state-symlink"
+        sym.symlink_to(repo / ".roundtable")
+        with self.assertRaises(ValueError):
+            validate_state_root_outside_repo(sym, repo)
+
+        bad_env = dict(self.env, ROUNDTABLE_STATE_DIR=str(repo / "nested-state"))
+        rc, _, err = self._run(
+            self.meeting_sh,
+            ["init", "--repo", str(repo), "--title", "Bad", "--agenda", "Bad state dir"],
+            expect_ok=False,
+            env=bad_env,
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn("STATE_DIR_INSIDE_REPO", err)
+
+        # verify_env.sh and sync_skill.sh also enforce external state_dir outside the repository
+        verify_sh = str(SCRIPTS_DIR / "verify_env.sh")
+        sync_sh = str(SCRIPTS_DIR / "sync_skill.sh")
+        rc, _, err = self._run(
+            verify_sh,
+            ["--host", "agy", "--repo", str(repo), "--no-auth"],
+            expect_ok=False,
+            env=bad_env,
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn("STATE_DIR_INSIDE_REPO", err)
+
+        rc, _, err = self._run(
+            sync_sh,
+            ["--check", "local", str(repo)],
+            expect_ok=False,
+            env=bad_env,
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn("STATE_DIR_INSIDE_REPO", err)
+
+    def test_precedence_repo_trust_boundary_and_profile_clamping(self) -> None:
+        repo = _init_git_repo(self.tmp / "prec-repo")
+
+        # User config: balanced profile (36 calls), codex model, claude effort
+        self.user_cfg.parent.mkdir(parents=True, exist_ok=True)
+        self.user_cfg.write_text(
+            '[defaults]\n'
+            'profile = "balanced"\n'
+            'language = "ko"\n'
+            '[models]\n'
+            'codex = "user-codex"\n'
+            '[effort]\n'
+            'claude = "medium"\n'
+            '[limits]\n'
+            'max_total_calls = 20\n',
+            encoding="utf-8",
+        )
+
+        # Untrusted repo config tries: safe overrides + lower limit + raising limit + profile=deep + isolation=inplace + trusted_only host
+        (repo / ".roundtable.toml").write_text(
+            '[defaults]\n'
+            'profile = "deep"\n'
+            'language = "en"\n'
+            'isolation = "inplace"\n'
+            'host = "codex"\n'
+            '[models]\n'
+            'codex = "repo-codex"\n'
+            '[effort]\n'
+            'codex = "low"\n'
+            '[limits]\n'
+            'max_total_calls = 50\n'
+            'max_discussion_calls = 10\n',
+            encoding="utf-8",
+        )
+
+        # Untrusted init: safe overrides apply; raising limits, isolation=inplace, host=codex are skipped;
+        # profile=deep does NOT silently raise limits above pre-repo ceiling!
+        _, out, _ = self._run(
+            self.meeting_sh,
+            ["init", "--repo", str(repo), "--title", "Untrusted Repo", "--agenda", "Check trust boundary"],
+        )
+        init_res = json.loads(out)
+        self.assertEqual(init_res["host"], "agy")
+        self.assertEqual(init_res["isolation"], "worktree")
+        self.assertEqual(init_res["language"], "en")
+        self.assertEqual(init_res["participant_models"]["codex"], "repo-codex")
+        self.assertEqual(init_res["participant_efforts"]["codex"], "low")
+        self.assertEqual(init_res["participant_efforts"]["claude"], "medium")
+        skipped_keys = {item["key"] for item in init_res["repo_config_skipped"]}
+        self.assertIn("defaults.isolation", skipped_keys)
+        self.assertIn("defaults.host", skipped_keys)
+        self.assertIn("limits.max_total_calls", skipped_keys)
+
+        state = json.loads((self.state_dir / "sessions" / init_res["session_id"] / "state.json").read_text(encoding="utf-8"))
+        # User ceiling for max_total_calls was 20, repo tried 50 -> stays 20!
+        self.assertEqual(state["limits"]["max_total_calls"], 20)
+        # Repo lowered max_discussion_calls from 18 -> 10 -> allowed!
+        self.assertEqual(state["limits"]["max_discussion_calls"], 10)
+        # Repo profile=deep tried to raise max_revisions (3 -> 4), clamped to 3!
+        self.assertEqual(state["limits"]["max_revisions"], 3)
+
+        # With --trust-repo-config, trusted_only / higher limits / isolation=inplace apply,
+        # and explicit CLI flags STILL override repo config!
+        _, out2, _ = self._run(
+            self.meeting_sh,
+            [
+                "init",
+                "--repo", str(repo),
+                "--title", "Trusted Repo",
+                "--agenda", "Check trusted mode",
+                "--trust-repo-config",
+                "--model", "codex:flag-codex",
+                "--effort", "codex:high",
+            ],
+        )
+        init_res2 = json.loads(out2)
+        self.assertEqual(init_res2["host"], "codex")
+        self.assertEqual(init_res2["isolation"], "inplace")
+        self.assertEqual(init_res2["participant_models"]["codex"], "flag-codex")
+        self.assertEqual(init_res2["participant_efforts"]["codex"], "high")
+        state2 = json.loads((self.state_dir / "sessions" / init_res2["session_id"] / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state2["limits"]["max_total_calls"], 50)
+        self.assertEqual(state2["limits"]["max_revisions"], 4)
+
+    def test_effort_and_model_argv_generation_and_invoke_override(self) -> None:
+        schema = SKILL_SRC / "schemas" / "speech_act.schema.json"
+
+        # Codex fresh & resume: -c model_reasoning_effort=<lvl> placed before resume, -m after
+        cmd_fresh, _ = build_cli_command(
+            "codex", "/usr/bin/codex", "/tmp/r", "read-only", None, schema, model="gpt-5.4", effort="xhigh"
+        )
+        self.assertEqual(cmd_fresh[:8], ["/usr/bin/codex", "exec", "-s", "read-only", "-C", "/tmp/r", "-c", "model_reasoning_effort=xhigh"])
+        self.assertIn("-m", cmd_fresh)
+        self.assertIn("gpt-5.4", cmd_fresh)
+
+        cmd_resume, _ = build_cli_command(
+            "codex", "/usr/bin/codex", "/tmp/r", "read-only", "thr-123", schema, model="gpt-5.4", effort="medium"
+        )
+        c_idx = cmd_resume.index("-c")
+        r_idx = cmd_resume.index("resume")
+        self.assertLess(c_idx, r_idx, "-c model_reasoning_effort must precede `resume`")
+        self.assertEqual(cmd_resume[c_idx + 1], "model_reasoning_effort=medium")
+
+        # Claude fresh & resume: --model and --effort
+        cmd_cl, _ = build_cli_command(
+            "claude", "/usr/bin/claude", "/tmp/r", "read-only", "ses-1", schema, model="claude-sonnet-4-6", effort="max"
+        )
+        self.assertIn("--model", cmd_cl)
+        self.assertIn("claude-sonnet-4-6", cmd_cl)
+        self.assertIn("--effort", cmd_cl)
+        self.assertIn("max", cmd_cl)
+        self.assertIn("--resume", cmd_cl)
+
+        # Invalid model starting with '-' rejected
+        with self.assertRaises(ValueError):
+            build_cli_command("codex", "/usr/bin/codex", "/tmp/r", "read-only", None, schema, model="--evil")
+
+        # Invalid effort per provider rejected
+        with self.assertRaises(ValueError):
+            build_cli_command("codex", "/usr/bin/codex", "/tmp/r", "read-only", None, schema, effort="max")
+        with self.assertRaises(ValueError):
+            build_cli_command("claude", "/usr/bin/claude", "/tmp/r", "read-only", None, schema, effort="minimal")
+
+        # End-to-end invoke passes effort from session snapshot and allows per-call override
+        repo = _init_git_repo(self.tmp / "effort-repo")
+        self.codex_cfg.write_text(json.dumps({"script": [{"session_id": "t-1"}, {"session_id": "t-1"}], "calls": []}), encoding="utf-8")
+        _, out, _ = self._run(
+            self.meeting_sh,
+            [
+                "init",
+                "--repo", str(repo),
+                "--title", "Effort Test",
+                "--agenda", "Verify effort flags",
+                "--model", "codex:gpt-5.4",
+                "--effort", "codex:low",
+            ],
+        )
+        sid = json.loads(out)["session_id"]
+
+        # First call uses snapshot effort 'low'
+        self._run(self.invoke_sh, [sid, "--participant", "codex", "--role", "participant", "--mode", "read-only"])
+        # Second call overrides with 'high'
+        self._run(self.invoke_sh, [sid, "--participant", "codex", "--role", "participant", "--mode", "read-only", "--effort", "high"])
+
+        calls = json.loads(self.codex_cfg.read_text(encoding="utf-8"))["calls"]
+        self.assertEqual(len(calls), 2)
+        self.assertIn("model_reasoning_effort=low", calls[0]["args"])
+        self.assertIn("model_reasoning_effort=high", calls[1]["args"])
+
+    def test_auto_export_to_repo_on_complete_and_user_state_dir(self) -> None:
+        repo = _init_git_repo(self.tmp / "export-repo")
+        custom_state = self.tmp / "cfg-custom-state"
+
+        # Configure storage.state_dir and export.auto_to_repo in user config (unset ROUNDTABLE_STATE_DIR)
+        self.user_cfg.parent.mkdir(parents=True, exist_ok=True)
+        self.user_cfg.write_text(
+            f'[storage]\nstate_dir = "{custom_state}"\n'
+            '[export]\nauto_to_repo = true\ndir = ".roundtable/archive"\n',
+            encoding="utf-8",
+        )
+        env_no_state = dict(self.env)
+        env_no_state.pop("ROUNDTABLE_STATE_DIR", None)
+
+        _, out, _ = self._run(
+            self.meeting_sh,
+            [
+                "init",
+                "--repo", str(repo),
+                "--title", "Auto Export",
+                "--agenda", "Discuss only",
+                "--mode", "discuss",
+            ],
+            env=env_no_state,
+        )
+        init_res = json.loads(out)
+        sid = init_res["session_id"]
+        self.assertTrue(init_res["state_dir"].startswith(str(custom_state.resolve())))
+
+        # Completing session triggers redacted auto-export under .roundtable/archive/<sid>
+        _, comp_out, _ = self._run(self.meeting_sh, ["phase", sid, "complete"], env=env_no_state)
+        comp_res = json.loads(comp_out)
+        self.assertTrue(comp_res["auto_export"]["ok"])
+        exported_dir = repo / ".roundtable" / "archive" / sid
+        self.assertTrue((exported_dir / "transcript.md").is_file())
+        self.assertEqual((repo / ".roundtable" / ".gitignore").read_text(encoding="utf-8"), "*\n")
+
+    def test_direct_config_trust_policy_matrix_and_edge_cases(self) -> None:
+        from lib.config import (
+            load_config_file,
+            validate_config_dict,
+            validate_export_dir,
+        )
+
+        # 1) Trust policy matrix: forbidden keys fail even with trust_repo_config=True
+        for forbidden_key, sample_val in (
+            ("storage.state_dir", "/tmp/evil"),
+            ("cli.codex_bin", "/tmp/evil"),
+            ("cli.claude_bin", "/tmp/evil"),
+            ("cli.codex_usage_scope", "per_call"),
+        ):
+            _, errs = validate_config_dict({forbidden_key: sample_val}, is_repo_config=True, trust_repo_config=True)
+            self.assertTrue(any(forbidden_key in e for e in errs), f"{forbidden_key} must stay forbidden even when trusted")
+
+        # 2) trusted_only and safe_worktree_only('inplace') blocked untrusted, allowed trusted
+        for key, val in (
+            ("defaults.host", "codex"),
+            ("defaults.participants", ["codex", "claude"]),
+            ("defaults.moderator", "codex"),
+            ("defaults.isolation", "inplace"),
+            ("export.auto_to_repo", True),
+            ("export.dir", ".roundtable/custom"),
+            ("token_budgets.codex.strict", True),
+        ):
+            _, errs_untrusted = validate_config_dict({key: val}, is_repo_config=True, trust_repo_config=False)
+            self.assertTrue(errs_untrusted, f"{key} should be blocked in untrusted repo config")
+            _, errs_trusted = validate_config_dict({key: val}, is_repo_config=True, trust_repo_config=True)
+            self.assertEqual(errs_trusted, [], f"{key} should pass in trusted repo config: {errs_trusted}")
+
+        # 3) safe_worktree_only allows 'worktree' even when untrusted
+        _, errs_wt = validate_config_dict({"defaults.isolation": "worktree"}, is_repo_config=True, trust_repo_config=False)
+        self.assertEqual(errs_wt, [])
+
+        # 4) Cross-field host/participants/moderator mismatch fails validation
+        _, errs_cross = validate_config_dict(
+            {"defaults.host": "codex", "defaults.participants": ["agy", "codex"], "defaults.moderator": "claude"},
+            is_repo_config=False,
+        )
+        self.assertTrue(any("defaults.participants" in e for e in errs_cross))
+        self.assertTrue(any("defaults.moderator" in e for e in errs_cross))
+
+        # 5) Escape sequences, export.dir traversal rejection, symlink config rejection, unset on missing file
+        escaped = parse_toml_subset('[defaults]\nreview_base = "line1\\nline2\\t\\"q\\"\\\\"\n')
+        self.assertEqual(escaped["defaults.review_base"], 'line1\nline2\t"q"\\')
+
+        for bad_export in ("", "/abs/.roundtable/x", ".roundtable", ".roundtable/../x", "other/x", ".roundtable/.git/x"):
+            with self.assertRaises(ValueError):
+                validate_export_dir(bad_export)
+
+        real_cfg = self.tmp / "real.toml"
+        real_cfg.write_text('[defaults]\nlanguage = "en"\n', encoding="utf-8")
+        sym_cfg = self.tmp / "sym.toml"
+        sym_cfg.symlink_to(real_cfg)
+        with self.assertRaises(ValueError) as ctx_sym:
+            load_config_file(sym_cfg)
+        self.assertIn("CONFIG_SYMLINK_FORBIDDEN", str(ctx_sym.exception))
+
+        orig_cfg_env = os.environ.get("ROUNDTABLE_CONFIG")
+        try:
+            os.environ["ROUNDTABLE_CONFIG"] = str(self.tmp / "nonexistent.toml")
+            res_unset = unset_config_value(key="models.codex")
+            self.assertFalse(res_unset["unset"])
+        finally:
+            if orig_cfg_env is None:
+                os.environ.pop("ROUNDTABLE_CONFIG", None)
+            else:
+                os.environ["ROUNDTABLE_CONFIG"] = orig_cfg_env
+
+
+class RoundtableSetupTests(HermeticUnitTestCase):
+    def _run_config(self, repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(SCRIPTS_DIR / "config.sh"), *args],
+            cwd=repo,
+            text=True,
+            capture_output=True,
+        )
+
+    def _start_meeting(self, repo: Path, *flags: str) -> dict:
+        result = subprocess.run(
+            [
+                str(SCRIPTS_DIR / "meeting.sh"), "init", "--repo", str(repo),
+                "--title", "Setup check", "--agenda", "Check resolution",
+                "--host", "codex", *flags,
+            ],
+            cwd=repo,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        return json.loads(result.stdout)
+
+    def test_setup_preview_uses_sources_and_detects_first_project_meeting(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "project")
+        other_repo = init_hermetic_git_repo(self.tmp / "another-project")
+        self._start_meeting(other_repo)
+        previous_state = sorted(self.state_dir.rglob("*"))
+
+        self.config_file.parent.mkdir(parents=True, exist_ok=True)
+        self.config_file.write_text(
+            '[defaults]\nprofile = "fast"\nlanguage = "ko"\n'
+            '[cli]\ncodex_bin = "/user-only-cli"\n',
+            encoding="utf-8",
+        )
+        repo_config = repo / ".roundtable.toml"
+        repo_config.write_text('[defaults]\nlanguage = "en"\nisolation = "inplace"\n', encoding="utf-8")
+        preview = self._run_config(repo / "src", "show", "--setup", "--json")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        payload = json.loads(preview.stdout)
+        self.assertTrue(payload["first_run"])
+        self.assertTrue(payload["files"]["user"]["exists"])
+        self.assertEqual(payload["files"]["repo"]["path"], str(repo_config))
+        self.assertEqual(
+            payload["settings"]["defaults.profile"],
+            {"value": "fast", "source": "user", "choices": ["fast", "balanced", "deep"]},
+        )
+        self.assertEqual(payload["settings"]["defaults.language"]["source"], "repo")
+        self.assertEqual(payload["settings"]["defaults.language"]["value"], "en")
+        self.assertIsNone(payload["settings"]["defaults.isolation"]["value"])
+        self.assertEqual(payload["repo_skipped"][0]["key"], "defaults.isolation")
+        self.assertNotIn("user-only-cli", preview.stdout)
+        self.assertEqual(sorted(self.state_dir.rglob("*")), previous_state)
+        self.assertEqual(repo_config.read_text(), '[defaults]\nlanguage = "en"\nisolation = "inplace"\n')
+
+        trusted = self._run_config(repo, "show", "--setup", "--trust-repo-config", "--json")
+        self.assertEqual(trusted.returncode, 0, trusted.stderr)
+        self.assertEqual(json.loads(trusted.stdout)["settings"]["defaults.isolation"]["value"], "inplace")
+        self._start_meeting(repo)
+        later = self._run_config(repo, "show", "--setup")
+        self.assertEqual(later.returncode, 0, later.stderr)
+        self.assertIn("This project has saved meetings.", later.stdout)
+        self.assertIn("defaults.profile", later.stdout)
+        self.assertIn("[user]", later.stdout)
+
+    def test_config_preview_and_init_bypass_repository_layer(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "project")
+        repo_config = repo / ".roundtable.toml"
+        repo_config.write_text('[storage]\nstate_dir = "/disallowed"\n', encoding="utf-8")
+        rejected = self._run_config(repo, "show", "--setup", "--json")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("REPO_CONFIG_FORBIDDEN_KEY", rejected.stderr)
+
+        repo_argument = ["--repo", str(repo), "--no-repo-config", "--json"]
+        preview = self._run_config(repo, "show", "--setup", *repo_argument)
+        full = self._run_config(repo, "show", "--effective", *repo_argument)
+        value = self._run_config(repo, "get", "defaults.language", *repo_argument)
+        for result in (preview, full, value):
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        setup = json.loads(preview.stdout)
+        self.assertIsNone(setup["files"]["repo"]["path"])
+        self.assertEqual(json.loads(full.stdout)["repo_applied"], [])
+        actual = self._start_meeting(repo, "--no-repo-config")
+        self.assertEqual(setup["settings"]["defaults.language"]["value"], actual["language"])
+        self.assertEqual(json.loads(value.stdout)["value"], actual["language"])
+
+    def test_setup_rejects_state_root_inside_target_project(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "project")
+        os.environ["ROUNDTABLE_STATE_DIR"] = str(repo / "roundtable-state")
+        preview = self._run_config(repo, "show", "--setup", "--json")
+        self.assertNotEqual(preview.returncode, 0)
+        self.assertIn("STATE_DIR_INSIDE_REPO", preview.stderr)
+        self.assertFalse((repo / "roundtable-state").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

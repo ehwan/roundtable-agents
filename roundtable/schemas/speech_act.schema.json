@@ -1,0 +1,196 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RoundtableSpeechAct",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "type",
+    "summary",
+    "content",
+    "target",
+    "reply_to",
+    "evidence",
+    "block_reason",
+    "unblock_condition",
+    "requested_action",
+    "knowledge_updates",
+    "review",
+    "decision"
+  ],
+  "properties": {
+    "type": {
+      "type": "string",
+      "enum": [
+        "PROPOSE",
+        "AGREE",
+        "DISAGREE",
+        "CHALLENGE",
+        "CONCEDE",
+        "QUESTION",
+        "INTERRUPT",
+        "REQUEST_TOOL",
+        "CONSENSUS",
+        "PASS",
+        "BLOCK",
+        "DECISION"
+      ]
+    },
+    "summary": {
+      "type": "string",
+      "description": "One-line summary of this statement."
+    },
+    "content": {
+      "type": "string",
+      "description": "Detailed statement, analysis, implementation report, or review."
+    },
+    "target": {
+      "type": ["string", "null"],
+      "enum": ["agy", "codex", "claude", "moderator", "user", null]
+    },
+    "reply_to": {
+      "type": ["integer", "null"],
+      "description": "Transcript sequence number (#seq) being answered or challenged."
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "File paths with line numbers, test commands/results, or #seq references."
+    },
+    "block_reason": {
+      "type": ["string", "null"]
+    },
+    "unblock_condition": {
+      "type": ["string", "null"]
+    },
+    "requested_action": {
+      "type": ["string", "null"],
+      "description": "For REQUEST_TOOL or INTERRUPT, concise description of requested check/tool or urgency reason."
+    },
+    "knowledge_updates": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Verified repository facts (entry points, dependencies, constraints with paths) for session knowledge.md."
+    },
+    "review": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["verdict", "snapshot_id", "severity", "unverified_scope", "findings"],
+      "properties": {
+        "verdict": {
+          "type": "string",
+          "enum": ["APPROVE", "REQUEST_CHANGES", "REDESIGN"]
+        },
+        "snapshot_id": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["none", "low", "medium", "high", "critical"]
+        },
+        "unverified_scope": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["severity", "location", "issue", "suggestion"],
+            "properties": {
+              "severity": {
+                "type": "string",
+                "enum": ["low", "medium", "high", "critical"]
+              },
+              "location": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "suggestion": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "decision": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "decision_id",
+        "chosen_option",
+        "rationale",
+        "residual_risks",
+        "dissents",
+        "scope",
+        "allowed_paths",
+        "acceptance_criteria",
+        "implementer",
+        "reviewer",
+        "made_progress",
+        "progress_evidence"
+      ],
+      "properties": {
+        "decision_id": {
+          "type": "string"
+        },
+        "chosen_option": {
+          "type": "string"
+        },
+        "rationale": {
+          "type": "string"
+        },
+        "residual_risks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "dissents": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "scope": {
+          "type": "string"
+        },
+        "allowed_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "acceptance_criteria": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "implementer": {
+          "type": ["string", "null"],
+          "enum": ["agy", "codex", "claude", null]
+        },
+        "reviewer": {
+          "type": ["string", "null"],
+          "enum": ["agy", "codex", "claude", null]
+        },
+        "made_progress": {
+          "type": "boolean"
+        },
+        "progress_evidence": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
