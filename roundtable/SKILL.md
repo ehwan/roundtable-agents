@@ -10,9 +10,9 @@ description: >-
 
 # Roundtable Multi-Agent Skill
 
-The user starts the **interactive host** in AGY, Codex CLI, or Claude Code. The host is an equal participant eligible to implement or independently review. In a two-participant meeting, either the host or the sub-CLI can implement, and the other reviews. The host runs the scripts for other configured participants. Each meeting is stored under `~/.local/state/roundtable/sessions/<roundtable-id>/` by default.
+The user starts the **interactive host** in AGY, Codex CLI, or Claude Code. The host is an equal participant eligible to implement or independently review. In a two-participant meeting, either the host or the sub-CLI can implement, and the other reviews. The host runs the scripts for other configured participants.
 
-Set `ROUNDTABLE_STATE_DIR` to a writable external directory or to the absolute path of `<REPO_ROOT>/.roundtable-tmp` for project-local state in a Git repository. Roundtable creates and ignores the local directory at meeting initialization. Use worktree isolation for full meetings with project-local state. Keep the same state root for every command in a meeting.
+In a Git repository, each meeting defaults to project-local state under `<REPO_ROOT>/.roundtable-tmp/sessions/<roundtable-id>/` (created with private permissions and its own `.gitignore` at meeting initialization). Outside Git, state falls back to `$XDG_STATE_HOME/roundtable` (`~/.local/state/roundtable`). Set `storage.state_dir` in `~/.config/roundtable/config.toml` or export `ROUNDTABLE_STATE_DIR` to store state in an external directory instead (required for `full` mode with `--isolation inplace`). Use worktree isolation for full meetings with project-local state, and keep the same state root for every command in a meeting.
 
 ## References (Load on Demand)
 
@@ -82,7 +82,7 @@ Before starting a new meeting, run the read-only setup preview with the same rep
 ./scripts/config.sh show --setup --repo "<REPO_ROOT>" [--recipe review|plan|brainstorm] --json
 ```
 
-If `first_run` is true, show the user the profile, mode, language, and isolation defaults with their sources and available choices. Explain that unset isolation uses a worktree for full Git sessions. Mention any skipped repository settings and whether an existing user config is loaded. First use is based on saved meeting metadata for the repository under the configured state root. If a previous meeting exists, continue directly unless the user asks to review settings.
+If `first_run` is true, show the user the profile, mode, language, and isolation defaults with their sources and available choices. Explain that unset isolation uses a worktree for full Git sessions. Mention any skipped repository settings and whether an existing user config is loaded. First use is based on saved meeting metadata for the repository under the configured state root. Check `state_dir.writable` in the preview JSON; if the configured state root is not writable, report the exact path and error to the user instead of escalating out of a sandbox for setup preview. If a previous meeting exists, continue directly unless the user asks to review settings.
 
 Offer to continue with inherited settings, change settings for this meeting through `init` flags, or save selected repository defaults. Respect choices the user already made. User config is inherited automatically. If the user elects to save defaults, create a missing project template with `config.sh init --repo "<REPO_ROOT>"` and persist only the requested settings with `config.sh set <key> <value> --repo "<REPO_ROOT>"`. Use profile, mode, and language as durable setup choices. Apply the existing repository trust rules for other settings.
 
@@ -199,7 +199,7 @@ Use `config.sh show --effective --sources --repo "<REPO_ROOT>"` to inspect all o
   ./scripts/status.sh --repo <REPO_ROOT> --watch
   ```
   `status.sh [ID] [--watch] [--interval SEC] [--json]` reports the host, current call, next turn, last recorded statement, and budgets. After conversation compaction, use `status.sh <ID>` to recover meeting context. Use `meeting.sh recover <ID>` after an interrupted command and check for any live call before retrying.
-- **Check host permissions** with `verify_env.sh --host <HOST>` and the same `--participants` passed to init. The shell needs write access to Roundtable state, the worktree and child CLI session storage, plus outbound network for the child. Codex `workspace-write` protects `.git`, so worktree creation and cleanup can require a policy-approved execution path. In a Claude Code sandbox allow the same required paths and network. Run long calls in the background and poll status, or allow sufficient host tool timeout for the call and finalization.
+- **Check host permissions** with `verify_env.sh --host <HOST>` and the same `--participants` passed to init. Project-local `.roundtable-tmp` keeps Roundtable state inside the workspace, while invoking sub-CLIs still needs host access to child CLI binaries and state (`~/.codex`, `~/.claude`, `~/.local/share/claude`) plus outbound network. In AGY, the default terminal sandbox hides home paths and blocks outbound network (and `BypassSandbox` may be denied by policy hooks); use AGY's `Request Review` preset or allow the required paths and API domains when running sub-CLIs. Codex `workspace-write` protects `.git`, so worktree creation and cleanup can require a policy-approved execution path. In a Claude Code sandbox allow the same required paths and network. Run long calls in the background and poll status, or allow sufficient host tool timeout for the call and finalization.
 - **Track usage** by counting host turns with `--count-call`. Host conversation tokens are unmeasured. Sub-CLI token budgets check previously reported usage before the next call. `strict` blocks the next call after an unmeasured result. The prompt byte cap covers text transmitted by Roundtable.
 - **Read the meeting record**:
   ```bash

@@ -105,17 +105,21 @@ Open a new session in your host, or run /skills reload in AGY.
 
 `./scripts/config.sh <subcommand>` and `./scripts/meeting.sh config <subcommand>` invoke the exact same parser. Both are refused when `ROUNDTABLE_SUBCLI=1`.
 
-### Project-local state
+### Project-local state (default in Git repositories)
 
-From the Git repository root, set the following before launching your host or running Roundtable commands. Keep the same value throughout the meeting.
+Inside a Git repository, Roundtable defaults to `<repo>/.roundtable-tmp` for live session state, locks, and managed worktrees when neither `ROUNDTABLE_STATE_DIR` nor user `storage.state_dir` is set. Outside Git, state falls back to `$XDG_STATE_HOME/roundtable` or `~/.local/state/roundtable`.
+
+To override back to global/external storage, configure `storage.state_dir` in `~/.config/roundtable/config.toml` or export `ROUNDTABLE_STATE_DIR`:
 
 ```bash
-export ROUNDTABLE_STATE_DIR="$PWD/.roundtable-tmp"
+./scripts/config.sh set storage.state_dir ~/.local/state/roundtable
+# Or per-shell:
+export ROUNDTABLE_STATE_DIR="$HOME/.local/state/roundtable"
 ```
 
-Roundtable creates the private directory and its own `.gitignore` on meeting initialization. Git and Roundtable snapshots then ignore the state and any nested worktrees. Setup previews leave the filesystem untouched. Git worktree creation and removal still need access to Git metadata.
+Roundtable creates `<repo>/.roundtable-tmp` with private permissions (`0700`) and its own `.gitignore` (`*`) on meeting initialization. Git and Roundtable snapshots ignore the directory and any nested worktrees. Setup previews leave the filesystem untouched and report `state_dir.writable` in `--setup --json`. Git worktree creation and removal still need access to Git metadata.
 
-Project-local state supports discussion, planning, review, and full meetings with worktree isolation. Full meetings with `inplace` isolation use external state. Git cleanup with `git clean -x` can remove ignored state.
+Project-local state supports discussion, planning, review, and full meetings with worktree isolation. Full meetings with `inplace` isolation require an external state directory. Git cleanup with `git clean -x` can remove ignored state.
 
 ### `config init`
 
@@ -156,7 +160,7 @@ repo: /path/to/repo/.roundtable.toml (missing)
 
 Show explicit overrides or the full resolved effective configuration with source labels (`default`, `profile`, `user`, `repo`, `env`, `recipe`, `flag`).
 
-Use `--setup` for a read-only preview of profile, mode, language, and isolation. It defaults to the current project's root and prints sources for the displayed settings. Pass `--recipe review|plan|brainstorm` to preview the exact settings resolved for that recipe. With `--json`, the response also includes `recipe`, each option's choices, and a `first_run` boolean based on the absence of saved meeting metadata for the project under the active state root. The preview uses the same repo config trust rules as `meeting.sh init`. Pass `--no-repo-config` to skip the repo layer; `--trust-repo-config` opts into allowed trusted overrides.
+Use `--setup` for a read-only preview of profile, mode, language, and isolation. It defaults to the current project's root and prints sources for the displayed settings. Pass `--recipe review|plan|brainstorm` to preview the exact settings resolved for that recipe. With `--json`, the response also includes `recipe`, `state_dir` (`path`, `source`, `project_local`, `writable`, `error`), each option's choices, and a `first_run` boolean based on the absence of saved meeting metadata for the project under the active state root. The preview uses the same repo config trust rules as `meeting.sh init`. Pass `--no-repo-config` to skip the repo layer; `--trust-repo-config` opts into allowed trusted overrides.
 
 ```bash
 ./scripts/config.sh show --effective --sources --repo /path/to/repo

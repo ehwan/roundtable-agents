@@ -10,7 +10,7 @@
 
 # Live session storage (trusted user config only)
 [storage]
-# Directory for live session state, locks, and managed worktrees. For project-local state, set $ROUNDTABLE_STATE_DIR to the absolute path of <repo>/.roundtable-tmp. Unset uses $XDG_STATE_HOME/roundtable or ~/.local/state/roundtable.
+# Directory for live session state, locks, and managed worktrees. Unset defaults to <repo>/.roundtable-tmp inside a Git repository, or $XDG_STATE_HOME/roundtable (~/.local/state/roundtable) outside Git. Set an external directory here or via $ROUNDTABLE_STATE_DIR to override.
 # (type: str; default: unset; env: $ROUNDTABLE_STATE_DIR)
 # state_dir = "~/.local/state/roundtable"
 

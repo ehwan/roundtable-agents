@@ -239,11 +239,11 @@ def get_skill_dir() -> Path:
     return Path(__file__).resolve().parent.parent.parent
 
 
-def get_state_root() -> Path:
-    """Resolve session state root ($ROUNDTABLE_STATE_DIR > user config storage.state_dir > $XDG_STATE_HOME > default)."""
+def get_state_root(repo_root: str | Path | None = None) -> Path:
+    """Resolve session state root ($ROUNDTABLE_STATE_DIR > user config storage.state_dir > <repo>/.roundtable-tmp > XDG/home)."""
     from .config import get_configured_state_root
 
-    return get_configured_state_root()
+    return get_configured_state_root(repo_root=repo_root)
 
 
 def redact_secrets(text: str) -> str:

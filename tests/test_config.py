@@ -866,6 +866,151 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         )
         self.assertNotEqual(bad_init.returncode, 0)
 
+    def test_default_state_uses_project_local_in_git_and_allows_external_override(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "default-local")
+        other = init_hermetic_git_repo(self.tmp / "other-repo")
+        non_git = self.tmp / "non-git"
+        non_git.mkdir()
+        os.environ.pop("ROUNDTABLE_STATE_DIR", None)
+
+        # In a Git repository, unset storage.state_dir defaults to <repo>/.roundtable-tmp
+        preview = self._run_config(repo / "src", "show", "--setup", "--json")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        setup = json.loads(preview.stdout)
+        expected_local = (repo / ".roundtable-tmp").resolve()
+        self.assertTrue(setup["first_run"])
+        self.assertEqual(Path(setup["state_dir"]["path"]), expected_local)
+        self.assertEqual(setup["state_dir"]["source"], "default")
+        self.assertTrue(setup["state_dir"]["project_local"])
+        self.assertTrue(setup["state_dir"]["writable"])
+        self.assertIsNone(setup["state_dir"]["error"])
+        self.assertFalse(expected_local.exists())
+
+        # Starting a meeting from another repo CWD with --repo binds to target repo's .roundtable-tmp
+        meeting = json.loads(
+            self._run_meeting(
+                other,
+                "init",
+                "--repo",
+                str(repo),
+                "--title",
+                "Local Default",
+                "--agenda",
+                "Verify default .roundtable-tmp",
+                "--host",
+                "codex",
+                "--mode",
+                "full",
+            ).stdout
+        )
+        sid = meeting["session_id"]
+        self.assertEqual(Path(meeting["state_dir"]), expected_local / "sessions" / sid)
+        self.assertEqual((expected_local / ".gitignore").read_text(), "*\n")
+        self.assertFalse((other / ".roundtable-tmp").exists())
+
+        # list / status / view work from inside the repo and with --repo from another directory
+        listed = json.loads(self._run_meeting(other, "list", "--repo", str(repo)).stdout)["sessions"]
+        self.assertEqual([row["id"] for row in listed], [sid])
+        status_out = json.loads(self._run_meeting(other, "status", "--repo", str(repo), "--json").stdout)
+        self.assertEqual(status_out["session_id"], sid)
+        view_out = json.loads(self._run_meeting(repo, "view", "--transcript", "--json").stdout)
+        self.assertEqual(view_out["session_id"], sid)
+
+        # Full mode + inplace isolation is still rejected under default project-local state
+        inplace_fail = self._run_meeting(
+            repo,
+            "init",
+            "--repo",
+            str(repo),
+            "--title",
+            "Bad Inplace",
+            "--agenda",
+            "Should fail",
+            "--host",
+            "codex",
+            "--mode",
+            "full",
+            "--isolation",
+            "inplace",
+            check=False,
+        )
+        self.assertNotEqual(inplace_fail.returncode, 0)
+        self.assertIn("PROJECT_STATE_REQUIRES_WORKTREE", inplace_fail.stderr)
+
+        # Outside a Git repository, default falls back to XDG_STATE_HOME/roundtable
+        non_git_preview = self._run_config(non_git, "show", "--setup", "--json")
+        self.assertEqual(non_git_preview.returncode, 0, non_git_preview.stderr)
+        non_git_setup = json.loads(non_git_preview.stdout)
+        self.assertEqual(Path(non_git_setup["state_dir"]["path"]), (self.tmp / "xdg-state" / "roundtable").resolve())
+        self.assertEqual(non_git_setup["state_dir"]["source"], "env")
+        self.assertFalse(non_git_setup["state_dir"]["project_local"])
+
+        # User config storage.state_dir overrides the project-local default to an external directory
+        external_dir = self.tmp / "external-global-state"
+        self.config_file.parent.mkdir(parents=True, exist_ok=True)
+        self.config_file.write_text(f'[storage]\nstate_dir = "{external_dir}"\n', encoding="utf-8")
+        override_preview = self._run_config(repo, "show", "--setup", "--json")
+        self.assertEqual(override_preview.returncode, 0, override_preview.stderr)
+        override_setup = json.loads(override_preview.stdout)
+        self.assertEqual(Path(override_setup["state_dir"]["path"]), external_dir.resolve())
+        self.assertEqual(override_setup["state_dir"]["source"], "user")
+        self.assertFalse(override_setup["state_dir"]["project_local"])
+        self.assertTrue(override_setup["first_run"])
+
+    def test_setup_preview_reports_unwritable_state_dir(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "ro-state-repo")
+        readonly_parent = self.tmp / "readonly-parent"
+        readonly_parent.mkdir(mode=0o700)
+        readonly_parent.chmod(0o500)
+        try:
+            os.environ["ROUNDTABLE_STATE_DIR"] = str(readonly_parent / "roundtable")
+            preview = self._run_config(repo, "show", "--setup", "--json")
+            self.assertEqual(preview.returncode, 0, preview.stderr)
+            payload = json.loads(preview.stdout)
+            self.assertFalse(payload["state_dir"]["writable"])
+            self.assertTrue(payload["state_dir"]["error"])
+
+            text_preview = self._run_config(repo, "show", "--setup")
+            self.assertEqual(text_preview.returncode, 0, text_preview.stderr)
+            self.assertIn("not writable", text_preview.stdout)
+        finally:
+            readonly_parent.chmod(0o700)
+
+    def test_verify_env_detects_broken_symlinks_and_emits_agy_sandbox_hints(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "verify-agy-repo")
+        os.environ.pop("ROUNDTABLE_STATE_DIR", None)
+        broken_bin = self.tmp / "broken-bin"
+        broken_bin.mkdir()
+        (broken_bin / "agy").symlink_to(self.fake_bin / "agy")
+        (broken_bin / "codex").symlink_to(self.tmp / "unmounted-codex" / "bin" / "codex")
+        (broken_bin / "claude").symlink_to(self.tmp / "unmounted-claude" / "claude")
+
+        env = os.environ.copy()
+        env["PATH"] = f"{broken_bin}:/usr/bin:/bin"
+        result = subprocess.run(
+            [
+                str(SCRIPTS_DIR / "verify_env.sh"),
+                "--host",
+                "agy",
+                "--participants",
+                "agy,codex,claude",
+                "--repo",
+                str(repo),
+                "--no-auth",
+            ],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"State directory : {(repo / '.roundtable-tmp').resolve()}", result.stdout)
+        self.assertIn("broken symlink", result.stdout)
+        self.assertIn("host sandbox may hide it", result.stdout)
+        self.assertIn("AGY terminal sandbox hides home paths", result.stdout)
+        self.assertIn("Request Review", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

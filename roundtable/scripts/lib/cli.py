@@ -20,6 +20,7 @@ from .config import (
     init_config_file,
     load_config_file,
     resolve_effective_config,
+    scoped_repo_root,
     set_config_value,
     unset_config_value,
     validate_config_files,
@@ -169,7 +170,8 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--no-repo-config", action="store_true")
 
     # list
-    sub.add_parser("list", help="List saved sessions (metadata only)")
+    p_list = sub.add_parser("list", help="List saved sessions (metadata only)")
+    p_list.add_argument("--repo", default=None)
 
     # resume
     p_res = sub.add_parser("resume", help="Resume a saved roundtable session")
@@ -480,7 +482,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "list":
-            _print_json({"sessions": list_sessions()})
+            repo_filter = resolve_repo_root(os.path.expanduser(args.repo)) if args.repo else None
+            _print_json({"sessions": list_sessions(repo_filter)})
             return 0
 
         if args.cmd == "resume":
@@ -499,60 +502,66 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "status":
-            interval = args.interval
-            if interval is None:
-                resolved_cfg = resolve_effective_config(repo_root=args.repo, use_repo_config=bool(args.repo))
-                interval = float(resolved_cfg["values"]["defaults.status_interval"])
-            if not math.isfinite(interval) or interval <= 0:
-                raise ValueError("--interval must be a positive finite number")
-            if args.iterations is not None and (not args.watch or args.iterations < 1):
-                raise ValueError("--iterations requires --watch and a positive count")
-            session_id = resolve_session_id(args.session_id, args.repo)
-            iteration = 0
-            try:
-                while True:
-                    st = get_status(session_id)
-                    if args.as_json and args.watch:
-                        print(json.dumps(st, ensure_ascii=False), flush=True)
-                    elif args.as_json:
-                        _print_json(st)
-                    else:
-                        if iteration and sys.stdout.isatty():
-                            print("\x1b[2J\x1b[H", end="")
-                        print(display_text(st["formatted"]), flush=True)
-                    iteration += 1
-                    if not args.watch or iteration == args.iterations:
-                        break
-                    time.sleep(interval)
-            except KeyboardInterrupt:
+            scoped_repo = resolve_repo_root(os.path.expanduser(args.repo)) if args.repo else None
+            with scoped_repo_root(scoped_repo):
+                interval = args.interval
+                if interval is None:
+                    resolved_cfg = resolve_effective_config(repo_root=args.repo, use_repo_config=bool(args.repo))
+                    interval = float(resolved_cfg["values"]["defaults.status_interval"])
+                if not math.isfinite(interval) or interval <= 0:
+                    raise ValueError("--interval must be a positive finite number")
+                if args.iterations is not None and (not args.watch or args.iterations < 1):
+                    raise ValueError("--iterations requires --watch and a positive count")
+                session_id = resolve_session_id(args.session_id, args.repo)
+                iteration = 0
+                try:
+                    while True:
+                        st = get_status(session_id)
+                        if args.as_json and args.watch:
+                            print(json.dumps(st, ensure_ascii=False), flush=True)
+                        elif args.as_json:
+                            _print_json(st)
+                        else:
+                            if iteration and sys.stdout.isatty():
+                                print("\x1b[2J\x1b[H", end="")
+                            print(display_text(st["formatted"]), flush=True)
+                        iteration += 1
+                        if not args.watch or iteration == args.iterations:
+                            break
+                        time.sleep(interval)
+                except KeyboardInterrupt:
+                    return 0
                 return 0
-            return 0
 
         if args.cmd == "view":
             if args.tail is not None and args.tail < 0:
                 raise ValueError("--tail must be nonnegative")
-            if args.section == "list":
-                if args.session_id is not None:
-                    raise ValueError("--list accepts --repo but no session ID")
-                rows = sessions_for_repo(args.repo)
-                rows = rows[:args.tail]
+            scoped_repo = resolve_repo_root(os.path.expanduser(args.repo)) if args.repo else None
+            with scoped_repo_root(scoped_repo):
+                if args.section == "list":
+                    if args.session_id is not None:
+                        raise ValueError("--list accepts --repo but no session ID")
+                    rows = sessions_for_repo(args.repo)
+                    rows = rows[:args.tail]
+                    if args.as_json:
+                        _print_json({"sessions": rows})
+                    elif not rows:
+                        print("이 레포의 회의 기록이 없습니다.")
+                    else:
+                        for row in rows:
+                            print(display_text(f"{row['id']}  {row['status']}/{row['phase']}  {row['title']}"))
+                    return 0
+                result = view_session(resolve_session_id(args.session_id, args.repo), args.section, args.tail)
                 if args.as_json:
-                    _print_json({"sessions": rows})
-                elif not rows:
-                    print("이 레포의 회의 기록이 없습니다.")
+                    _print_json(result)
                 else:
-                    for row in rows:
-                        print(display_text(f"{row['id']}  {row['status']}/{row['phase']}  {row['title']}"))
+                    print(result["formatted"])
                 return 0
-            result = view_session(resolve_session_id(args.session_id, args.repo), args.section, args.tail)
-            if args.as_json:
-                _print_json(result)
-            else:
-                print(result["formatted"])
-            return 0
 
         if args.cmd == "export":
-            _print_json(export_session_to_repo(resolve_session_id(args.session_id, args.repo), args.out))
+            scoped_repo = resolve_repo_root(os.path.expanduser(args.repo)) if args.repo else None
+            with scoped_repo_root(scoped_repo):
+                _print_json(export_session_to_repo(resolve_session_id(args.session_id, args.repo), args.out))
             return 0
 
         if args.cmd == "next-turn":
@@ -802,12 +811,14 @@ def main(argv: list[str] | None = None) -> int:
                         use_repo_config=use_repo_config,
                     )
                     if args.setup:
-                        validate_configured_state_root(repo_root)
-                        first_run = not list_sessions(repo_root)
+                        with scoped_repo_root(repo_root):
+                            validate_configured_state_root(repo_root)
+                            first_run = not list_sessions(repo_root)
                         if args.as_json:
                             preview = {
                                 "first_run": first_run,
                                 "recipe": resolved["recipe"],
+                                "state_dir": resolved["state_dir"],
                                 "files": resolved["files"],
                                 "settings": {
                                     key: {
@@ -823,6 +834,11 @@ def main(argv: list[str] | None = None) -> int:
                         else:
                             print("First meeting for this project." if first_run else "This project has saved meetings.")
                             print(format_effective_config_table(resolved, show_sources=True, keys=SETUP_CONFIG_KEYS))
+                            if not resolved["state_dir"]["writable"]:
+                                print(
+                                    f"Warning: State directory {resolved['state_dir']['path']} is not writable "
+                                    f"({resolved['state_dir']['error']})."
+                                )
                             print("Unset isolation uses a worktree for full Git sessions.")
                             print("See all settings with config show --effective --sources.")
                     elif args.as_json:

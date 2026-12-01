@@ -5,6 +5,8 @@ Python 3.10 standard-library only (zero external dependencies).
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import fcntl
 import math
 import os
@@ -13,7 +15,7 @@ import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .constants import (
     CLAUDE_EFFORT_LEVELS,
@@ -71,8 +73,9 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         default=None,
         description=(
             "Directory for live session state, locks, and managed worktrees. "
-            "For project-local state, set $ROUNDTABLE_STATE_DIR to the absolute path of <repo>/.roundtable-tmp. "
-            "Unset uses $XDG_STATE_HOME/roundtable or ~/.local/state/roundtable."
+            "Unset defaults to <repo>/.roundtable-tmp inside a Git repository, or "
+            "$XDG_STATE_HOME/roundtable (~/.local/state/roundtable) outside Git. "
+            "Set an external directory here or via $ROUNDTABLE_STATE_DIR to override."
         ),
         repo_policy="forbidden",
         example="~/.local/state/roundtable",
@@ -656,15 +659,91 @@ def validate_state_root(
     return True
 
 
+_ACTIVE_REPO_ROOT: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
+    "roundtable_active_repo_root",
+    default=None,
+)
+
+
+@contextlib.contextmanager
+def scoped_repo_root(repo_root: str | Path | None) -> Iterator[None]:
+    """Bind a target repository root for default project-local state resolution."""
+    if repo_root is None:
+        yield
+        return
+    token = _ACTIVE_REPO_ROOT.set(Path(repo_root).expanduser().resolve())
+    try:
+        yield
+    finally:
+        _ACTIVE_REPO_ROOT.reset(token)
+
+
+def get_external_fallback_state_root() -> tuple[Path, str]:
+    """Return the global external fallback state root and its source label."""
+    if xdg := os.environ.get("XDG_STATE_HOME"):
+        return Path(xdg).expanduser() / "roundtable", "env"
+    return Path.home() / ".local" / "state" / "roundtable", "default"
+
+
+def resolve_default_state_root(repo_root: str | Path | None = None) -> tuple[Path, str, bool]:
+    """Resolve the default state root: <repo>/.roundtable-tmp in Git repos, else XDG/home fallback."""
+    from .git_ops import resolve_main_git_root
+
+    candidate: Path | None
+    if repo_root is not None:
+        candidate = Path(repo_root).expanduser()
+    elif active := _ACTIVE_REPO_ROOT.get():
+        candidate = active
+    else:
+        try:
+            candidate = Path(os.getcwd())
+        except OSError:
+            candidate = None
+
+    if candidate is not None and candidate.exists():
+        main_root = resolve_main_git_root(str(candidate))
+        if main_root is not None:
+            return main_root / REPO_STATE_DIRNAME, "default", True
+
+    fallback, source = get_external_fallback_state_root()
+    return fallback, source, False
+
+
+def probe_state_root_writability(state_root: str | Path) -> dict[str, Any]:
+    """Check whether state_root (or its nearest existing ancestor) is writable without mutating the tree."""
+    path = Path(state_root).expanduser()
+    parent = path
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    try:
+        with tempfile.TemporaryFile(dir=parent):
+            pass
+    except OSError as exc:
+        return {
+            "writable": False,
+            "probe_dir": str(parent),
+            "error": exc.strerror or str(exc),
+        }
+    return {
+        "writable": True,
+        "probe_dir": str(parent),
+        "error": None,
+    }
+
+
 def validate_configured_state_root(
     repo_root: str | Path | None = None, *, initialize: bool = False, require_initialized: bool = False
 ) -> bool:
+    effective_repo = repo_root if repo_root is not None else _ACTIVE_REPO_ROOT.get()
+    explicit_env = bool(os.environ.get("ROUNDTABLE_STATE_DIR"))
+    explicit_user = bool(_load_trusted_user_config_silent().get("storage.state_dir"))
+    allow_project = explicit_env or (not explicit_user)
     return validate_state_root(
-        get_configured_state_root(resolve=False),
-        repo_root,
+        get_configured_state_root(repo_root=effective_repo, resolve=False),
+        effective_repo,
         initialize=initialize,
         require_initialized=require_initialized,
-        allow_project_override=bool(os.environ.get("ROUNDTABLE_STATE_DIR")),
+        allow_project_override=allow_project,
     )
 
 
@@ -1084,15 +1163,13 @@ def _load_trusted_user_config_silent() -> dict[str, Any]:
     return load_config_file(path, is_repo_config=False)
 
 
-def get_configured_state_root(*, resolve: bool = True) -> Path:
-    """Resolve state root: ROUNDTABLE_STATE_DIR > user config storage.state_dir > XDG_STATE_HOME > default."""
+def get_configured_state_root(repo_root: str | Path | None = None, *, resolve: bool = True) -> Path:
+    """Resolve state root: ROUNDTABLE_STATE_DIR > user config storage.state_dir > <repo>/.roundtable-tmp > XDG/home."""
     configured = os.environ.get("ROUNDTABLE_STATE_DIR") or _load_trusted_user_config_silent().get("storage.state_dir")
     if configured:
         path = Path(configured).expanduser()
-    elif xdg := os.environ.get("XDG_STATE_HOME"):
-        path = Path(xdg).expanduser() / "roundtable"
     else:
-        path = Path.home() / ".local" / "state" / "roundtable"
+        path, _, _ = resolve_default_state_root(repo_root)
     return path.resolve() if resolve else path
 
 
@@ -1255,14 +1332,26 @@ def resolve_effective_config(
                 limit_sources[lim_name] = "profile"
 
     if values["storage.state_dir"] is not None:
-        resolved_state_dir = str(Path(str(values["storage.state_dir"])).expanduser().resolve())
+        resolved_state_path = Path(str(values["storage.state_dir"])).expanduser().resolve()
+        project_local_state = False
+        if repo_root is not None:
+            from .git_ops import resolve_main_git_root
+
+            main_git = resolve_main_git_root(str(repo_root))
+            project_local_state = bool(main_git and resolved_state_path == (main_git / REPO_STATE_DIRNAME).resolve())
     else:
-        xdg = os.environ.get("XDG_STATE_HOME")
-        if xdg:
-            resolved_state_dir = str((Path(xdg).expanduser() / "roundtable").resolve())
-            sources["storage.state_dir"] = "env"
-        else:
-            resolved_state_dir = str((Path.home() / ".local" / "state" / "roundtable").resolve())
+        default_state_path, default_src, project_local_state = resolve_default_state_root(repo_root)
+        resolved_state_path = default_state_path.resolve()
+        sources["storage.state_dir"] = default_src
+    resolved_state_dir = str(resolved_state_path)
+    writability = probe_state_root_writability(resolved_state_path)
+    state_dir_info = {
+        "path": resolved_state_dir,
+        "source": sources["storage.state_dir"],
+        "project_local": project_local_state,
+        "writable": writability["writable"],
+        "error": writability["error"],
+    }
 
     participant_models: dict[str, str] = {}
     participant_efforts: dict[str, str] = {}
@@ -1286,6 +1375,7 @@ def resolve_effective_config(
         "effective_limits": effective_limits,
         "limit_sources": limit_sources,
         "resolved_state_dir": resolved_state_dir,
+        "state_dir": state_dir_info,
         "participant_models": participant_models,
         "participant_efforts": participant_efforts,
         "token_budgets": token_budgets,

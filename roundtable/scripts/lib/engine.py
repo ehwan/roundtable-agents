@@ -21,6 +21,7 @@ from typing import Any
 from .cli_runner import _kill_process_group, run_sub_cli
 from .config import (
     resolve_effective_config,
+    scoped_repo_root,
     validate_configured_state_root,
     validate_effort_level,
     validate_model_name,
@@ -454,146 +455,147 @@ def init_session(
         review_base_commit = resolve_git_ref(repo_root, eff_review_base_cfg)
 
     sid = custom_id or _generate_session_id()
-    sdir = session_dir(sid)
-    if sdir.exists():
-        raise FileExistsError(f"Session already exists: {sid}")
+    with scoped_repo_root(repo_root):
+        sdir = session_dir(sid)
+        if sdir.exists():
+            raise FileExistsError(f"Session already exists: {sid}")
 
-    if project_storage:
-        validate_configured_state_root(repo_root, initialize=True)
-    ensure_private_dir(sdir)
-    baseline = capture_git_snapshot(repo_root)
-    atomic_write_json(baseline_path(sid), baseline)
+        if project_storage:
+            validate_configured_state_root(repo_root, initialize=True)
+        ensure_private_dir(sdir)
+        baseline = capture_git_snapshot(repo_root)
+        atomic_write_json(baseline_path(sid), baseline)
 
-    preset = PROFILE_PRESETS[eff_profile]
-    limits = dict(resolved_cfg["effective_limits"])
-    eff_models = dict(resolved_cfg["participant_models"])
-    eff_efforts = dict(resolved_cfg["participant_efforts"])
+        preset = PROFILE_PRESETS[eff_profile]
+        limits = dict(resolved_cfg["effective_limits"])
+        eff_models = dict(resolved_cfg["participant_models"])
+        eff_efforts = dict(resolved_cfg["participant_efforts"])
 
-    initial_phase = "review" if eff_mode == "review" else "discuss"
-    now_iso = utc_now()
-    usage = init_usage_state(eff_host, configured)
-    usage["clock_running_since"] = unix_now()
+        initial_phase = "review" if eff_mode == "review" else "discuss"
+        now_iso = utc_now()
+        usage = init_usage_state(eff_host, configured)
+        usage["clock_running_since"] = unix_now()
 
-    config_snapshot = {
-        "files": resolved_cfg["files"],
-        "sources": resolved_cfg["sources"],
-        "limit_sources": resolved_cfg["limit_sources"],
-        "repo_applied": resolved_cfg["repo_applied"],
-        "repo_skipped": resolved_cfg["repo_skipped"],
-        "auto_export_to_repo": bool(cfg_vals["export.auto_to_repo"]),
-        "export_dir": cfg_vals["export.dir"],
-        "test_timeout": int(cfg_vals["defaults.test_timeout"]),
-    }
+        config_snapshot = {
+            "files": resolved_cfg["files"],
+            "sources": resolved_cfg["sources"],
+            "limit_sources": resolved_cfg["limit_sources"],
+            "repo_applied": resolved_cfg["repo_applied"],
+            "repo_skipped": resolved_cfg["repo_skipped"],
+            "auto_export_to_repo": bool(cfg_vals["export.auto_to_repo"]),
+            "export_dir": cfg_vals["export.dir"],
+            "test_timeout": int(cfg_vals["defaults.test_timeout"]),
+        }
 
-    state: dict[str, Any] = {
-        "schema_version": 2,
-        "id": sid,
-        "title": title,
-        "agenda": agenda,
-        "scope": scope,
-        "acceptance_criteria": list(acceptance_criteria or []),
-        "mode": eff_mode,
-        "isolation": eff_isolation,
-        "profile": eff_profile,
-        "recipe": validated_recipe,
-        "recipe_guidance": RECIPE_DEFINITIONS[validated_recipe]["guidance"] if validated_recipe else None,
-        "exploration_guidance": preset["exploration_guidance"],
-        "language": eff_language,
-        "participant_models": eff_models,
-        "participant_efforts": eff_efforts,
-        "config_snapshot": config_snapshot,
-        "review_base": eff_review_base,
-        "review_base_commit": review_base_commit,
-        "repo_root": repo_root,
-        "host": eff_host,
-        "configured_participants": list(configured),
-        "host_conversation_id": conversation_id,
-        **({"agy_conversation_id": conversation_id} if eff_host == DEFAULT_HOST else {}),
-        "phase": initial_phase,
-        "status": "active",
-        "halt_reason": None,
-        "moderator": eff_moderator,
-        "implementer": None,
-        "reviewer": reviewer,
-        "writer": None,
-        "last_seq": 0,
-        "effects_applied_seq": 0,
-        "summary_watermark_seq": 0,
-        "knowledge_entries": [],
-        "created_at": now_iso,
-        "updated_at": now_iso,
-        "baseline_snapshot_id": baseline["snapshot_id"],
-        "participants": {
-            p: {
-                "native_session_id": None,
-                "session_generation": 1,
-                "cursor": 0,
-                "knowledge_cursor": 0,
-                "degraded": False,
-                "needs_recovery": False,
-                "replaced_history": [],
-                "consecutive_turns": 0,
-            }
-            for p in configured
-        },
-        "queue": [],
-        "blocks": [],
-        "decision": None,
-        "implementation": {
-            "pre_impl_snapshot": None,
-            "last_known_snapshot": baseline,
-            "last_test": None,
-            "allowed_paths": [],
-            "pass_active": False,
-            "impl_approved_decision_id": None,
-            "worktree_path": None,
-            "worktree_base_commit": None,
-            "worktree_applied": False,
-            "apply_intent": None,
-        },
-        "review": {
-            "target_snapshot_id": baseline["snapshot_id"] if eff_mode == "review" else None,
-            "approved_snapshot_id": None,
-            "verdict": None,
+        state: dict[str, Any] = {
+            "schema_version": 2,
+            "id": sid,
+            "title": title,
+            "agenda": agenda,
+            "scope": scope,
+            "acceptance_criteria": list(acceptance_criteria or []),
+            "mode": eff_mode,
+            "isolation": eff_isolation,
+            "profile": eff_profile,
+            "recipe": validated_recipe,
+            "recipe_guidance": RECIPE_DEFINITIONS[validated_recipe]["guidance"] if validated_recipe else None,
+            "exploration_guidance": preset["exploration_guidance"],
+            "language": eff_language,
+            "participant_models": eff_models,
+            "participant_efforts": eff_efforts,
+            "config_snapshot": config_snapshot,
+            "review_base": eff_review_base,
+            "review_base_commit": review_base_commit,
+            "repo_root": repo_root,
+            "host": eff_host,
+            "configured_participants": list(configured),
+            "host_conversation_id": conversation_id,
+            **({"agy_conversation_id": conversation_id} if eff_host == DEFAULT_HOST else {}),
+            "phase": initial_phase,
+            "status": "active",
+            "halt_reason": None,
+            "moderator": eff_moderator,
+            "implementer": None,
             "reviewer": reviewer,
-            "decision_id": None,
-            "rework_pending": False,
-            "history": [],
-        },
-        "active_call": None,
-        "limits": limits,
-        "limit_overrides": [],
-        "token_budgets": merged_token_budgets,
-        "usage": usage,
-    }
-
-    with session_lock(sid):
-        transcript_path(sid).touch(mode=0o600, exist_ok=True)
-        seed_content = agenda
-        if scope:
-            seed_content += f"\n\nScope: {scope}"
-        if acceptance_criteria:
-            seed_content += "\n\nAcceptance Criteria:\n" + "\n".join(f"- {c}" for c in acceptance_criteria)
-        if excerpt:
-            seed_content += "\n\nExplicit User Excerpt:\n" + excerpt
-
-        committed = append_transcript_entry(
-            sid,
-            {
-                "speaker": "user",
-                "role": "user",
-                "type": "USER_INPUT",
-                "summary": f"회의 시작: {title}",
-                "content": redact_secrets(seed_content),
-                "target": None,
-                "reply_to": None,
-                "evidence": [],
-                "effects": False,
+            "writer": None,
+            "last_seq": 0,
+            "effects_applied_seq": 0,
+            "summary_watermark_seq": 0,
+            "knowledge_entries": [],
+            "created_at": now_iso,
+            "updated_at": now_iso,
+            "baseline_snapshot_id": baseline["snapshot_id"],
+            "participants": {
+                p: {
+                    "native_session_id": None,
+                    "session_generation": 1,
+                    "cursor": 0,
+                    "knowledge_cursor": 0,
+                    "degraded": False,
+                    "needs_recovery": False,
+                    "replaced_history": [],
+                    "consecutive_turns": 0,
+                }
+                for p in configured
             },
-        )
-        state["last_seq"] = committed["seq"]
-        state["effects_applied_seq"] = committed["seq"]
-        _save_state(sid, state)
+            "queue": [],
+            "blocks": [],
+            "decision": None,
+            "implementation": {
+                "pre_impl_snapshot": None,
+                "last_known_snapshot": baseline,
+                "last_test": None,
+                "allowed_paths": [],
+                "pass_active": False,
+                "impl_approved_decision_id": None,
+                "worktree_path": None,
+                "worktree_base_commit": None,
+                "worktree_applied": False,
+                "apply_intent": None,
+            },
+            "review": {
+                "target_snapshot_id": baseline["snapshot_id"] if eff_mode == "review" else None,
+                "approved_snapshot_id": None,
+                "verdict": None,
+                "reviewer": reviewer,
+                "decision_id": None,
+                "rework_pending": False,
+                "history": [],
+            },
+            "active_call": None,
+            "limits": limits,
+            "limit_overrides": [],
+            "token_budgets": merged_token_budgets,
+            "usage": usage,
+        }
+
+        with session_lock(sid):
+            transcript_path(sid).touch(mode=0o600, exist_ok=True)
+            seed_content = agenda
+            if scope:
+                seed_content += f"\n\nScope: {scope}"
+            if acceptance_criteria:
+                seed_content += "\n\nAcceptance Criteria:\n" + "\n".join(f"- {c}" for c in acceptance_criteria)
+            if excerpt:
+                seed_content += "\n\nExplicit User Excerpt:\n" + excerpt
+
+            committed = append_transcript_entry(
+                sid,
+                {
+                    "speaker": "user",
+                    "role": "user",
+                    "type": "USER_INPUT",
+                    "summary": f"회의 시작: {title}",
+                    "content": redact_secrets(seed_content),
+                    "target": None,
+                    "reply_to": None,
+                    "evidence": [],
+                    "effects": False,
+                },
+            )
+            state["last_seq"] = committed["seq"]
+            state["effects_applied_seq"] = committed["seq"]
+            _save_state(sid, state)
 
     return {
         "session_id": sid,
@@ -622,39 +624,41 @@ def init_session(
 
 def list_sessions(repo: str | None = None) -> list[dict[str, Any]]:
     """List saved sessions using metadata ONLY (never reads transcript/knowledge/summary)."""
-    project_storage = validate_configured_state_root()
-    sroot = get_state_root() / "sessions"
-    if not sroot.exists():
-        return []
-    out: list[dict[str, Any]] = []
-    for child in sorted(sroot.iterdir()):
-        if not child.is_dir() or (project_storage and child.is_symlink()):
-            continue
-        sp = child / "state.json"
-        if not sp.exists():
-            continue
-        try:
-            st = read_json(sp)
-            if repo is not None and repo not in (st.get("repo_root"), work_root(st)):
+    scoped_target = resolve_repo_root(os.path.expanduser(repo)) if repo is not None else None
+    with scoped_repo_root(scoped_target):
+        project_storage = validate_configured_state_root(scoped_target)
+        sroot = get_state_root(scoped_target) / "sessions"
+        if not sroot.exists():
+            return []
+        out: list[dict[str, Any]] = []
+        for child in sorted(sroot.iterdir()):
+            if not child.is_dir() or (project_storage and child.is_symlink()):
                 continue
-            out.append(
-                {
-                    "id": st.get("id", child.name),
-                    "title": st.get("title", ""),
-                    "created_at": st.get("created_at"),
-                    "updated_at": st.get("updated_at"),
-                    "repo_root": st.get("repo_root"),
-                    "mode": st.get("mode"),
-                    "recipe": st.get("recipe"),
-                    "phase": st.get("phase"),
-                    "status": st.get("status"),
-                    "halt_reason": st.get("halt_reason"),
-                }
-            )
-        except Exception:
-            if repo is None:
-                out.append({"id": child.name, "corrupted": True})
-    return out
+            sp = child / "state.json"
+            if not sp.exists():
+                continue
+            try:
+                st = read_json(sp)
+                if repo is not None and repo not in (st.get("repo_root"), work_root(st)):
+                    continue
+                out.append(
+                    {
+                        "id": st.get("id", child.name),
+                        "title": st.get("title", ""),
+                        "created_at": st.get("created_at"),
+                        "updated_at": st.get("updated_at"),
+                        "repo_root": st.get("repo_root"),
+                        "mode": st.get("mode"),
+                        "recipe": st.get("recipe"),
+                        "phase": st.get("phase"),
+                        "status": st.get("status"),
+                        "halt_reason": st.get("halt_reason"),
+                    }
+                )
+            except Exception:
+                if repo is None:
+                    out.append({"id": child.name, "corrupted": True})
+        return out
 
 
 def sessions_for_repo(repo: str | None = None) -> list[dict[str, Any]]:

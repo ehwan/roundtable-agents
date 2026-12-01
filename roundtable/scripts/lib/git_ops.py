@@ -129,6 +129,26 @@ def is_git_repo(repo_root: str) -> bool:
     return proc.returncode == 0 and proc.stdout.decode("utf-8", errors="replace").strip() == "true"
 
 
+def resolve_main_git_root(path: str) -> Path | None:
+    """Return the canonical main Git worktree root, or None if path is not in a Git work tree."""
+    real = os.path.realpath(path)
+    if not is_git_repo(real):
+        return None
+    common = _run_git(real, ["rev-parse", "--git-common-dir"])
+    if common.returncode == 0:
+        raw = common.stdout.decode("utf-8", errors="replace").strip()
+        if raw:
+            common_path = Path(raw)
+            if not common_path.is_absolute():
+                common_path = Path(real) / common_path
+            common_resolved = Path(os.path.realpath(str(common_path)))
+            if common_resolved.name == ".git":
+                main_root = common_resolved.parent
+                if is_git_repo(str(main_root)):
+                    return main_root
+    return Path(resolve_repo_root(real))
+
+
 def git_path_is_tracked(repo_root: str, path: str) -> bool:
     """Check both the index and HEAD so staged removals cannot hide tracked paths."""
     index = _run_git(repo_root, ["ls-files", "-z", "--", path], check=True)

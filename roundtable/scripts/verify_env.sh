@@ -49,12 +49,16 @@ try:
     selection = sys.argv[3:]
     participants = resolve_participants(host, *selection)
     if repo_arg:
-        validate_configured_state_root(resolve_repo_root(repo_arg))
+        resolved_repo = resolve_repo_root(repo_arg)
+        validate_configured_state_root(resolved_repo)
+        state_root = get_state_root(resolved_repo)
     else:
         cwd_root = resolve_repo_root(os.getcwd())
-        validate_configured_state_root(cwd_root if is_git_repo(cwd_root) else None)
+        target_repo = cwd_root if is_git_repo(cwd_root) else None
+        validate_configured_state_root(target_repo)
+        state_root = get_state_root(target_repo)
     print(" ".join(participants))
-    print(get_state_root())
+    print(state_root)
     print(get_user_config_path())
 except ValueError as exc:
     sys.exit(str(exc))
@@ -80,10 +84,27 @@ echo "Host / participants: ${HOST:-unspecified} / ${SELECTED[*]}"
 echo "Kernel          : $(uname -srm)"
 echo ""
 
+find_broken_symlink_on_path() {
+  local name="$1"
+  local IFS=':'
+  local dir candidate
+  for dir in $PATH; do
+    [[ -n "$dir" ]] || continue
+    candidate="${dir%/}/${name}"
+    if [[ -L "$candidate" && ! -e "$candidate" ]]; then
+      printf '%s -> %s\n' "$candidate" "$(readlink "$candidate" 2>/dev/null || echo unknown)"
+      return 0
+    fi
+  done
+  return 1
+}
+
 echo "--- Required Tools ---"
 for bin in "${SELECTED[@]}" git bash python3 flock timeout sha256sum; do
   if path="$(command -v "$bin" 2>/dev/null)"; then
     printf "  [OK]   %-10s -> %s\n" "$bin" "$path"
+  elif broken="$(find_broken_symlink_on_path "$bin")"; then
+    printf "  [MISS] %-10s -> broken symlink (%s; target unreachable, host sandbox may hide it)\n" "$bin" "$broken"
   else
     printf "  [MISS] %-10s -> not found on PATH\n" "$bin"
   fi
@@ -157,6 +178,10 @@ for cli in sys.argv[2:]:
     check(f"{cli} state", os.environ.get(env_var) or default)
 PY
 case "$HOST" in
+  agy)
+    echo "  [HINT] AGY terminal sandbox hides home paths (such as ~/.codex, ~/.claude, ~/.local/share/claude) and blocks outbound network."
+    echo "  [HINT] Project-local .roundtable-tmp works inside the sandbox for Roundtable state, while invoking sub-CLIs needs host binary/state access and outbound network."
+    echo "  [HINT] Use AGY's Request Review preset (or allow the required paths and API domains) when running sub-CLIs, and avoid BypassSandbox when blocked by policy hooks." ;;
   codex)
     echo "  [HINT] Codex host needs writable state/worktree and child CLI state, plus outbound network for the child."
     echo "  [HINT] workspace-write protects .git. Use an approved execution path for worktree metadata changes."

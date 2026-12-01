@@ -16,7 +16,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from lib.config import validate_configured_state_root
+from lib.config import get_external_fallback_state_root, validate_configured_state_root
 from lib.constants import SKILL_VERSION, get_state_root
 from lib.git_ops import is_git_repo, resolve_repo_root
 from lib.storage import is_pid_alive, read_json
@@ -50,22 +50,28 @@ def content_hash(root):
     return digest.hexdigest()
 
 
-def require_inactive_sessions():
-    for state_path in sorted((get_state_root() / "sessions").glob("*/state.json")):
-        try:
-            state = read_json(state_path)
-        except FileNotFoundError:
+def require_inactive_sessions(state_roots):
+    checked = set()
+    for root in state_roots:
+        resolved_root = Path(root).expanduser().resolve()
+        if resolved_root in checked:
             continue
-        if not isinstance(state, dict):
-            raise ValueError("Cannot verify saved session status before overwriting the skill")
-        call = state.get("active_call") or {}
-        if not isinstance(call, dict):
-            raise ValueError("Cannot verify saved active call before overwriting the skill")
-        running = any(
-            type(pid) is int and is_pid_alive(pid) for pid in (call.get("pid"), call.get("host_pid"))
-        )
-        if state.get("status") == "active" or running:
-            raise ValueError(f"Active roundtable session {state_path.parent.name}; close it or use --force")
+        checked.add(resolved_root)
+        for state_path in sorted((resolved_root / "sessions").glob("*/state.json")):
+            try:
+                state = read_json(state_path)
+            except FileNotFoundError:
+                continue
+            if not isinstance(state, dict):
+                raise ValueError("Cannot verify saved session status before overwriting the skill")
+            call = state.get("active_call") or {}
+            if not isinstance(call, dict):
+                raise ValueError("Cannot verify saved active call before overwriting the skill")
+            running = any(
+                type(pid) is int and is_pid_alive(pid) for pid in (call.get("pid"), call.get("host_pid"))
+            )
+            if state.get("status") == "active" or running:
+                raise ValueError(f"Active roundtable session {state_path.parent.name}; close it or use --force")
 
 
 def exchange(left, right):
@@ -83,7 +89,7 @@ def exchange(left, right):
     raise OSError(error, os.strerror(error))
 
 
-def install(source, target, force):
+def install(source, target, force, state_roots):
     target.parent.mkdir(parents=True, exist_ok=True)
     parent_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -91,7 +97,7 @@ def install(source, target, force):
         if target.is_symlink() or (target.exists() and not target.is_dir()):
             raise ValueError(f"Install target must be a real directory: {target}")
         if target.exists() and not force:
-            require_inactive_sessions()
+            require_inactive_sessions(state_roots)
         staging = Path(tempfile.mkdtemp(prefix=".roundtable-sync-", dir=target.parent))
         backup = staging / "previous"
         replaced = False
@@ -109,7 +115,7 @@ def install(source, target, force):
                 staged.rename(target)
             else:
                 if not force:
-                    require_inactive_sessions()
+                    require_inactive_sessions(state_roots)
                 if not exchange(staged, target):
                     target.rename(backup)
                     staged.rename(target)
@@ -182,8 +188,11 @@ def main():
     if args.target == "local":
         target_repo = resolve_repo_root(str(project))
         validate_configured_state_root(target_repo)
-    elif not validate_configured_state_root() and is_git_repo(str(source.parent)):
-        validate_configured_state_root(resolve_repo_root(str(source.parent)))
+        state_roots = [get_state_root(target_repo)]
+    else:
+        if not validate_configured_state_root() and is_git_repo(str(source.parent)):
+            validate_configured_state_root(resolve_repo_root(str(source.parent)))
+        state_roots = [get_state_root(), get_external_fallback_state_root()[0]]
 
     if args.check:
         source_hash = content_hash(source)
@@ -197,9 +206,9 @@ def main():
         return result
 
     if not args.force and any(target.exists() for target in targets):
-        require_inactive_sessions()
+        require_inactive_sessions(state_roots)
     for target in targets:
-        install(source, target, args.force)
+        install(source, target, args.force, state_roots)
         print(f"Synced {source} -> {target}")
     return 0
 
