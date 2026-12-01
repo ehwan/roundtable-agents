@@ -1,0 +1,366 @@
+"""Turn scheduler, discussion convergence, and read-only step/closing-recommendation helpers."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from typing import Any
+
+from .constants import CLOSING_WRAP_UP_RATIO, RECIPE_DEFINITIONS, SUB_CLIS, active_participants
+from .storage import is_pid_alive, read_json, read_transcript, state_path
+from .usage import current_active_seconds
+
+
+def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -> dict[str, Any]:
+    """Dynamic priority-based turn scheduler (Section 5 & A04)."""
+    phase = state["phase"]
+    status = state["status"]
+    limits = state["limits"]
+    usage = state["usage"]
+
+    if status in ("completed", "aborted"):
+        return {"next_speaker": None, "role": None, "reason": f"회의 종료 ({status})"}
+    if status == "paused":
+        return {"next_speaker": "user", "role": "user", "reason": state.get("halt_reason") or "일시 중지됨 — 사용자 확인 필요"}
+
+    # Budget / time exhaustion guard
+    elapsed = current_active_seconds(state)
+    if usage["total_calls_attempted"] >= limits["max_total_calls"]:
+        return {"next_speaker": "user", "role": "user", "reason": "전체 호출 한도 도달 — 사용자 판단 필요"}
+    if elapsed >= limits["max_total_seconds"]:
+        return {"next_speaker": "user", "role": "user", "reason": "회의 누적 시간 한도 도달 — 사용자 판단 필요"}
+
+    active_blocks = [b for b in state.get("blocks", []) if not b.get("resolved")]
+
+    if phase == "implement":
+        if active_blocks:
+            return {
+                "next_speaker": state["moderator"],
+                "role": "moderator",
+                "reason": f"미해결 BLOCK #{active_blocks[0]['seq']} 해소 필요",
+            }
+        impl = state.get("implementer")
+        if impl:
+            return {"next_speaker": impl, "role": "implementer", "reason": "지정된 단일 구현자 작업 진행"}
+        return {"next_speaker": state["moderator"], "role": "moderator", "reason": "구현자 지정 필요"}
+
+    if phase == "review":
+        rev = state.get("reviewer")
+        if rev:
+            return {"next_speaker": rev, "role": "reviewer", "reason": "독립 리뷰어 스냅샷 검토 예정"}
+        return {"next_speaker": "user", "role": "user", "reason": "독립 리뷰어 미지정 — 사용자 확인 필요"}
+
+    if phase == "decide":
+        return {"next_speaker": state["moderator"], "role": "moderator", "reason": "중재자 결정 작성 및 담당자 지정"}
+
+    # phase == "discuss"
+    if usage["no_progress_streak"] >= limits["max_no_progress"]:
+        return {
+            "next_speaker": state["moderator"],
+            "role": "moderator",
+            "reason": f"토론 무진전 ({usage['no_progress_streak']}/{limits['max_no_progress']}) — 기존 근거로 중재자 결론 또는 사용자 판단 필요",
+        }
+    if usage["discussion_calls_attempted"] >= limits["max_discussion_calls"]:
+        return {
+            "next_speaker": state["moderator"],
+            "role": "moderator",
+            "reason": f"토론 호출 상한 도달 ({usage['discussion_calls_attempted']}/{limits['max_discussion_calls']}) — 중재자 결론 또는 사용자 판단 필요",
+        }
+
+    # Check priority queue: 1=USER_DIRECTIVE, 2=BLOCK, 3=INTERRUPT, 4=QUESTION/CHALLENGE, 5=REQUEST_TOOL
+    active_p = active_participants(state)
+    queue = state.get("queue") or []
+    for item in queue:
+        cand = item.get("speaker")
+        if cand in active_p:
+            consec = int(state["participants"][cand].get("consecutive_turns", 0))
+            prio = int(item.get("priority", 99))
+            # Anti-monopoly: block >2 consecutive unless priority <= 4 (user/block/interrupt/direct question)
+            if consec >= 2 and prio > 4:
+                continue
+            return {
+                "next_speaker": cand,
+                "role": item.get("role") or ("moderator" if cand == state["moderator"] and prio == 2 else "participant"),
+                "reason": item.get("reason", item.get("kind", "대기열 배정")),
+                "priority": prio,
+                "ref_seq": item.get("ref_seq"),
+            }
+
+    if active_blocks:
+        return {
+            "next_speaker": state["moderator"],
+            "role": "moderator",
+            "reason": f"미해결 BLOCK #{active_blocks[0]['seq']} 검토",
+        }
+
+    # Pick an active participant who has spoken least recently (or hasn't spoken since last USER_INPUT/PROPOSE)
+    last_spoke, passed_since_last_change = _discussion_convergence(active_p, transcript)
+
+    # If all active participants have signaled PASS/CONSENSUS/AGREE since last substantive message, hand to moderator
+    if active_p and len(passed_since_last_change) >= len(active_p):
+        return {
+            "next_speaker": state["moderator"],
+            "role": "moderator",
+            "reason": "전원 합의/패스 표시 — 중재자 결론 정리 예정",
+        }
+
+    # Prefer active participants who haven't passed yet and spoke earliest
+    candidates = [p for p in active_p if p not in passed_since_last_change] or list(active_p)
+    candidates.sort(key=lambda p: (last_spoke.get(p, 0), p))
+    chosen = candidates[0] if candidates else state["moderator"]
+    return {
+        "next_speaker": chosen,
+        "role": "participant",
+        "reason": "일반 후속 발언 (최소 최근 발언 기준)",
+    }
+
+
+def _discussion_convergence(
+    active_p: list[str], transcript: list[dict[str, Any]]
+) -> tuple[dict[str, int], set[str]]:
+    """Return (last spoken seq per active participant, participants who passed since the last substantive entry)."""
+    last_spoke: dict[str, int] = {p: 0 for p in active_p}
+    passed_since_last_change: set[str] = set()
+    last_substantive_seq = 0
+    for entry in transcript:
+        sp = entry.get("speaker")
+        et = entry.get("type")
+        seq = int(entry.get("seq", 0))
+        if sp in last_spoke:
+            last_spoke[sp] = seq
+        if et in ("USER_INPUT", "PROPOSE", "DISAGREE", "CHALLENGE", "QUESTION", "INTERRUPT", "BLOCK"):
+            last_substantive_seq = seq
+            passed_since_last_change.clear()
+        elif et in ("PASS", "CONSENSUS", "AGREE") and sp in active_p and seq > last_substantive_seq:
+            passed_since_last_change.add(sp)
+    return last_spoke, passed_since_last_change
+
+
+def _step_sub_cli_turn(status: dict[str, Any]) -> dict[str, str] | None:
+    if status["status"] != "active" or status.get("active_call"):
+        return None
+    turn = status["next_turn"] or {}
+    speaker = turn.get("next_speaker")
+    if speaker == status["host"] or speaker not in SUB_CLIS or speaker not in status["active_participants"]:
+        return None
+    role = turn.get("role") or "participant"
+    mode = "write" if status["phase"] == "implement" and role == "implementer" else "read-only"
+    return {"speaker": speaker, "role": role, "mode": mode}
+
+
+def _active_call_is_stale(active_call: dict[str, Any] | None) -> bool:
+    """Mirror recover_session liveness: stale when the child pid is dead and host_pid is missing, dead, or ourselves."""
+    if not active_call:
+        return False
+    if is_pid_alive(active_call.get("pid")):
+        return False
+    host_pid = active_call.get("host_pid")
+    if host_pid and host_pid != os.getpid() and is_pid_alive(host_pid):
+        return False
+    return True
+
+
+def _suggest_command(session_id: str, status: dict[str, Any]) -> str | None:
+    status_command = f"./scripts/status.sh {session_id}"
+    if status.get("active_call"):
+        if _active_call_is_stale(status["active_call"]):
+            return f"./scripts/meeting.sh recover {session_id}"
+        return status_command
+    if status["status"] == "paused":
+        return status_command
+    if status["status"] != "active":
+        return None
+
+    turn = status["next_turn"] or {}
+    speaker = turn.get("next_speaker")
+    role = turn.get("role") or "participant"
+    phase = status["phase"]
+    host = status["host"]
+    if speaker == host:
+        if phase == "implement" and role == "implementer":
+            return f"./scripts/meeting.sh snapshot {session_id} --kind post_impl"
+        if phase == "review" and role == "reviewer":
+            target_snap = (
+                (read_json(state_path(session_id)).get("review") or {}).get("target_snapshot_id")
+                or "<SNAPSHOT_ID>"
+            )
+            return (
+                f"./scripts/meeting.sh record-review {session_id} --reviewer {host} "
+                f"--verdict <VERDICT> --snapshot-id {target_snap} --summary '...' --content '...'"
+            )
+        return (
+            f"./scripts/meeting.sh record {session_id} --speaker {host} --role {role} "
+            "--type PROPOSE --summary '...' --content '...' --count-call"
+        )
+
+    sub_cli_turn = _step_sub_cli_turn(status)
+    if sub_cli_turn:
+        return (
+            f"./scripts/invoke.sh {session_id} --participant {speaker} --role {role} "
+            f"--mode {sub_cli_turn['mode']}"
+        )
+    return status_command if speaker == "user" else None
+
+
+def _unresolved_questions(state: dict[str, Any], transcript: list[dict[str, Any]]) -> list[int]:
+    """QUESTION seqs whose addressee has not answered with an explicit reply_to.
+
+    Queue consumption is not proof of an answer (a PASS pops the queue item), so resolution is
+    judged only by a later entry from the addressee whose reply_to points at the QUESTION.
+    Questions addressed to user are answered by a user USER_INPUT --reply-to <seq>. Questions to
+    participants that are no longer active are ignored so a degraded participant cannot pin the meeting.
+    """
+    active_p = active_participants(state)
+    moderator = state.get("moderator")
+    # Transcript is append-only in seq order, so a question is registered before any valid answer is seen;
+    # replies recorded earlier than the question (forward references) never resolve it.
+    open_questions: dict[int, str] = {}
+    for entry in transcript:
+        seq = int(entry.get("seq", 0))
+        speaker = entry.get("speaker")
+        reply_to = entry.get("reply_to")
+        if isinstance(reply_to, int) and not isinstance(reply_to, bool) and reply_to in open_questions:
+            addressee = open_questions[reply_to]
+            if seq > reply_to and speaker == addressee and (
+                addressee != "user" or entry.get("type") == "USER_INPUT"
+            ):
+                del open_questions[reply_to]
+        if entry.get("type") != "QUESTION":
+            continue
+        target = entry.get("target")
+        if target == "moderator":
+            target = moderator
+        if target == "user" or target in active_p:
+            open_questions[seq] = target
+    return sorted(open_questions)
+
+
+def _closing_commands(session_id: str, state: dict[str, Any], recipe: str) -> list[str]:
+    moderator = state.get("moderator") or "<MODERATOR>"
+    summary_cmd = f"./scripts/meeting.sh summary {session_id} --content '<SUMMARY>'"
+    complete_cmd = f"./scripts/meeting.sh phase {session_id} complete --reason '<REASON>'"
+    decide_base = (
+        f"./scripts/meeting.sh decide {session_id} --by {moderator} --decision-id <DECISION_ID> "
+        "--chosen '<CHOSEN_OPTION>' --rationale '<RATIONALE>' --scope '<SCOPE>'"
+    )
+    decide_tail = " --allowed-path <PATH> --criteria '<ACCEPTANCE_CRITERION>'"
+    decide_cmd = decide_base + decide_tail
+    if state.get("mode") == "full":
+        # Full mode keeps the decide -> implement -> review gates instead of a direct completion.
+        return [
+            decide_base + " --implementer <IMPLEMENTER> --reviewer <REVIEWER>" + decide_tail,
+            f"./scripts/meeting.sh phase {session_id} implement --user-approved --approval-ref <USER_INPUT_SEQ>",
+        ]
+    actions = (RECIPE_DEFINITIONS.get(recipe, {}).get("closing") or {}).get("close_actions") or []
+    by_action = {"summary": summary_cmd, "decide": decide_cmd, "complete": complete_cmd}
+    return [by_action[a] for a in actions if a in by_action]
+
+
+def _read_consistent_view(
+    session_id: str, attempts: int = 3
+) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
+    """Lock-free read of (state, transcript) that reflect the same committed point.
+
+    Writers append to the transcript before saving state, so a transcript seq beyond state['last_seq']
+    (or state changing between reads) means a write is in flight. Retry a few times, then report
+    the view as inconsistent so callers can defer instead of acting on mixed snapshots.
+    """
+    sp = state_path(session_id)
+    state: dict[str, Any] = {}
+    transcript: list[dict[str, Any]] = []
+    for _ in range(max(1, attempts)):
+        before = sp.read_bytes()
+        transcript = read_transcript(session_id, ignore_corrupt_tail=True)
+        after = sp.read_bytes()
+        state = json.loads(after.decode("utf-8"))
+        last_tr_seq = int(transcript[-1].get("seq", 0)) if transcript else 0
+        if before == after and last_tr_seq <= int(state.get("last_seq", 0)):
+            return state, transcript, True
+    return state, transcript, False
+
+
+def _build_closing_recommendation(
+    session_id: str,
+    state: dict[str, Any],
+    transcript: list[dict[str, Any]],
+    consistent: bool = True,
+    now_ts: float | None = None,
+) -> dict[str, Any] | None:
+    """Pure read-only, non-destructive wrap-up guidance for recipe meetings in discuss phase.
+
+    Every input (status, phase, usage, limits, blocks, active_call, transcript) comes from one read.
+    """
+    recipe = state.get("recipe")
+    closing = (RECIPE_DEFINITIONS.get(recipe or "", {}) or {}).get("closing")
+    if (
+        not closing
+        or closing.get("recommend_in_discuss") is False
+        or state.get("status") != "active"
+        or state.get("phase") != "discuss"
+    ):
+        return None
+
+    usage = state["usage"]
+    limits = state["limits"]
+    elapsed = current_active_seconds(state, now_ts if now_ts is not None else time.time())
+    ready_reasons: list[str] = []
+    wrap_reasons: list[str] = []
+    if int(usage.get("no_progress_streak", 0)) >= int(limits["max_no_progress"]):
+        ready_reasons.append("discussion_stalled")
+    budgets = (
+        ("discussion_calls", usage.get("discussion_calls_attempted", 0), limits.get("max_discussion_calls")),
+        ("total_calls", usage.get("total_calls_attempted", 0), limits.get("max_total_calls")),
+        ("elapsed_seconds", elapsed, limits.get("max_total_seconds")),
+    )
+    for name, used, cap in budgets:
+        if not cap:
+            continue
+        if float(used) >= float(cap):
+            ready_reasons.append(f"{name}_budget_reached")
+        elif float(used) >= CLOSING_WRAP_UP_RATIO * float(cap):
+            wrap_reasons.append(f"{name}_budget_80pct")
+    active_p = active_participants(state)
+    _, passed = _discussion_convergence(active_p, transcript)
+    if active_p and len(passed) >= len(active_p):
+        ready_reasons.append("all_participants_converged")
+
+    if not ready_reasons and not wrap_reasons:
+        return None
+
+    open_questions = _unresolved_questions(state, transcript)
+    open_blocks = [int(b["seq"]) for b in state.get("blocks") or [] if not b.get("resolved")]
+    deferred: list[str] = []
+    if not consistent:
+        deferred.append(
+            "the session changed while it was being read; step again (run meeting.sh recover if this persists)"
+        )
+    if state.get("active_call"):
+        deferred.append("a participant call is in flight; wait for it or recover before closing")
+    if open_blocks:
+        deferred.append("unresolved BLOCK " + ", ".join(f"#{s}" for s in open_blocks) + " (use meeting.sh unblock)")
+    if open_questions:
+        deferred.append(
+            "unanswered QUESTION " + ", ".join(f"#{s}" for s in open_questions)
+            + " (answer with record --reply-to <seq>)"
+        )
+
+    if deferred:
+        stage = "deferred"
+    elif ready_reasons:
+        stage = "ready_to_close"
+    else:
+        stage = "wrap_up_soon"
+    return {
+        "recipe": recipe,
+        "mode": state.get("mode"),
+        "stage": stage,
+        "should_close": stage == "ready_to_close",
+        "reasons": ready_reasons + wrap_reasons,
+        "deferred_reason": "; ".join(deferred) or None,
+        "unresolved_questions": open_questions,
+        "unresolved_blocks": open_blocks,
+        "template_sections": list(closing.get("template_sections") or []),
+        "suggested_closing_commands": _closing_commands(session_id, state, recipe),
+        "handoff_hint": closing.get("handoff_hint"),
+    }
