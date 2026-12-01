@@ -6,7 +6,7 @@ This repository hosts the `roundtable` Agent Skill source (`roundtable/`) and it
 
 For every change, check whether it affects provider access, authentication, data sharing, quota handling, or permissions. For affected providers, verify the current official terms and product documentation for the exact CLI mode, access method, and account plan. Record the sources in the [provider policy rules](roundtable/rules/authentication.md#provider-policy-sources). If coverage is unclear, ask the user through the interactive host before enabling the path.
 
-Preserve the AGY host-only boundary. Google identifies wrapping `agy` inside another coding agent as unsupported across consumer plans. Any proposed enterprise integration needs evidence that the applicable administrator terms explicitly cover that access method. Keep provider logins separate and preserve provider quota and permission controls. [Google Antigravity FAQ](https://antigravity.google/docs/faq)
+Keep provider logins separate, preserve provider quota and permission controls, and invoke only unmodified official CLIs (`agy`, `codex`, `claude`) through their documented non-interactive interfaces. Following Google's December 1, 2026 Antigravity policy update, `agy` participates symmetrically as either host or sub-CLI; never extract/relay OAuth tokens, bypass the runtime, pool accounts, or repurpose a CLI as a raw model proxy. [Google Antigravity FAQ](https://antigravity.google/docs/faq)
 
 ## Configuration Schema Rule
 
@@ -31,7 +31,7 @@ Treat `README.md` as a **concise abstract and landing page** modeled after top h
 2. **Short sentences & scannable structure**: Keep paragraphs to 1–2 short lines. Use bold-lead bullet points for key features and compact tables instead of long prose walls.
 3. **Show, don't just tell**: Keep one crisp workflow diagram (Mermaid) and one minimal real usage example with concrete sample output so readers see what happens and what result they get.
 4. **Progressive disclosure**: Keep `README.md` tight (target ~100–140 lines). Put exhaustive subcommand lists, full flag breakdowns, sample outputs, and profile tables in `docs/commands.md`, detailed policy specs in `roundtable/rules/`, and option comments in `roundtable/templates/config.toml`.
-5. **Accurate policy framing**: Keep the Google Antigravity launch boundary clear and linked to [Google Antigravity Additional Terms, Section 6](https://antigravity.google/terms).
+5. **Accurate policy framing**: Keep provider policy links accurate and linked to [Google Antigravity Additional Terms, Section 6](https://antigravity.google/terms).
 
 ### Required Doc Sync Checklist
 

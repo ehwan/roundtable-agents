@@ -31,6 +31,7 @@ from lib.cli_runner import (  # noqa: E402
     build_cli_command,
     classify_cli_error,
     detect_codex_default_usage_scope,
+    parse_agy_output,
     parse_claude_output,
     parse_codex_output,
     resolve_cli_binary,
@@ -257,6 +258,62 @@ class CliRunnerUnitTests(HermeticUnitTestCase):
             ],
         )
 
+        agy_ev = (
+            list(
+                _activity_events(
+                    "agy",
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "state": "ACTIVE",
+                            "step_type": "tool",
+                            "tool_name": "read_file",
+                            "tool_info": {"parameters": {"Path": str(repo / "src/a.py")}},
+                        },
+                    },
+                    repo,
+                )
+            )
+            + list(
+                _activity_events(
+                    "agy",
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "state": "DONE",
+                            "step_type": "tool",
+                            "tool_name": "read_file",
+                            "tool_info": {"parameters": {"Path": str(repo.parent / "outside.txt")}, "error": {"type": "denied"}},
+                        },
+                    },
+                    repo,
+                )
+            )
+            + list(
+                _activity_events(
+                    "agy",
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "state": "DONE",
+                            "step_type": "tool",
+                            "tool_name": "run_command",
+                            "tool_info": {"parameters": {"CommandLine": "echo secret"}},
+                        },
+                    },
+                    repo,
+                )
+            )
+        )
+        self.assertEqual(
+            agy_ev,
+            [
+                {"tool": "read_file", "path": "src/a.py", "summary": "started"},
+                {"tool": "read_file", "path": None, "summary": "failed"},
+                {"tool": "run_command", "path": None, "summary": "completed"},
+            ],
+        )
+
     def test_build_cli_command_least_privilege_and_output_parsers(self) -> None:
         c_ro, _ = build_cli_command("codex", "/bin/codex", "/tmp/r", "read-only", None, SCHEMA_PATH, model="gpt-5.4", effort="low")
         self.assertIn("read-only", c_ro)
@@ -279,7 +336,64 @@ class CliRunnerUnitTests(HermeticUnitTestCase):
         self.assertIn("acceptEdits", cl_wr)
         self.assertIn("--resume", cl_wr)
 
+        agy_ro, _ = build_cli_command("agy", "/bin/agy", "/tmp/r", "read-only", None, SCHEMA_PATH, model="gemini-4-neon-high", effort="high")
+        self.assertIn("--input-format", agy_ro)
+        self.assertIn("--output-format", agy_ro)
+        self.assertIn("--disable-slash-commands", agy_ro)
+        self.assertIn("--sandbox", agy_ro)
+        self.assertIn("--model", agy_ro)
+        self.assertIn("gemini-4-neon-high", agy_ro)
+        self.assertIn("--effort", agy_ro)
+        self.assertNotIn("--mode", agy_ro)
+        ro_cfg = json.loads(agy_ro[agy_ro.index("--settings") + 1])
+        self.assertEqual(ro_cfg["toolPermission"], "request-review")
+        self.assertFalse(ro_cfg["allowNonWorkspaceAccess"])
+        self.assertIn("write_file(*)", ro_cfg["permissions"]["deny"])
+        self.assertIn("command(*)", ro_cfg["permissions"]["deny"])
+        self.assertIn("mcp(*)", ro_cfg["permissions"]["deny"])
+        for forbidden in ("-c", "--continue", "--add-dir", "--remote-agent", "--remote-control", "--dangerously-skip-permissions"):
+            self.assertNotIn(forbidden, agy_ro)
+
+        agy_wr, _ = build_cli_command("agy", "/bin/agy", "/tmp/r", "write", "conv-7", SCHEMA_PATH)
+        self.assertIn("--mode", agy_wr)
+        self.assertIn("accept-edits", agy_wr)
+        self.assertIn("--conversation", agy_wr)
+        self.assertIn("conv-7", agy_wr)
+        wr_cfg = json.loads(agy_wr[agy_wr.index("--settings") + 1])
+        self.assertEqual(wr_cfg["agentMode"], "accept-edits")
+        self.assertEqual(wr_cfg["toolPermission"], "proceed-in-sandbox")
+        self.assertNotIn("write_file(*)", wr_cfg["permissions"]["deny"])
+        self.assertNotIn("command(*)", wr_cfg["permissions"]["deny"])
+        self.assertIn("mcp(*)", wr_cfg["permissions"]["deny"])
+
         # Output parsers
+        agy_stdout = "\n".join(
+            [
+                json.dumps({"event": "init", "conversation_id": "conv-abc"}),
+                json.dumps(
+                    {
+                        "event": "result",
+                        "result": {
+                            "conversation_id": "conv-abc",
+                            "status": "SUCCESS",
+                            "response": json.dumps({"type": "PASS"}),
+                            "structured_output": {"type": "PASS"},
+                            "usage": {"input_tokens": 100, "cache_read_tokens": 400, "output_tokens": 25, "thinking_tokens": 10},
+                        },
+                    }
+                ),
+            ]
+        )
+        p_agy = parse_agy_output(agy_stdout)
+        self.assertEqual(p_agy["native_session_id"], "conv-abc")
+        self.assertEqual(p_agy["speech_act"], {"type": "PASS"})
+        self.assertFalse(p_agy["is_error"])
+        self.assertEqual(p_agy["usage"]["cached_input_tokens"], 400)
+        self.assertEqual(p_agy["usage"]["reasoning_tokens"], 10)
+        p_agy_err = parse_agy_output(json.dumps({"event": "result", "result": {"conversation_id": "conv-err", "status": "ERROR", "error": "authentication required"}}))
+        self.assertTrue(p_agy_err["is_error"])
+        self.assertIn("authentication required", p_agy_err["error_messages"][0])
+        self.assertEqual(classify_cli_error(1, "authentication required", ""), "AUTH_EXPIRED")
         codex_stdout = "\n".join(
             [
                 json.dumps({"type": "thread.started", "thread_id": "thr-abc"}),
@@ -405,17 +519,27 @@ class CliRunnerUnitTests(HermeticUnitTestCase):
 
 class CliDispatcherUnitTests(HermeticUnitTestCase):
     def test_parsers_and_subcli_host_only_guards(self) -> None:
-        self.assertEqual(_parse_participant_models(["codex:gpt-5.4", "claude:claude-sonnet-4-6"]), {"codex": "gpt-5.4", "claude": "claude-sonnet-4-6"})
-        self.assertEqual(_parse_participant_efforts(["codex:medium", "claude:high"]), {"codex": "medium", "claude": "high"})
         self.assertEqual(
-            _parse_token_budgets(["codex:50000:strict", "claude:20000"]),
-            {"codex": {"max_tokens": 50000, "strict": True}, "claude": {"max_tokens": 20000, "strict": False}},
+            _parse_participant_models(["agy:gemini-4-neon-high", "codex:gpt-5.4", "claude:claude-sonnet-4-6"]),
+            {"agy": "gemini-4-neon-high", "codex": "gpt-5.4", "claude": "claude-sonnet-4-6"},
+        )
+        self.assertEqual(
+            _parse_participant_efforts(["agy:high", "codex:medium", "claude:high"]),
+            {"agy": "high", "codex": "medium", "claude": "high"},
+        )
+        self.assertEqual(
+            _parse_token_budgets(["agy:40000", "codex:50000:strict", "claude:20000"]),
+            {
+                "agy": {"max_tokens": 40000, "strict": False},
+                "codex": {"max_tokens": 50000, "strict": True},
+                "claude": {"max_tokens": 20000, "strict": False},
+            },
         )
 
         with self.assertRaises(ValueError):
-            _parse_participant_models(["agy:gemini"])
+            _parse_participant_models(["unknown:model"])
         with self.assertRaises(ValueError):
-            _parse_participant_efforts(["agy:high"])
+            _parse_participant_efforts(["agy:minimal"])
         with self.assertRaises(ValueError):
             _parse_token_budgets(["badformat"])
 

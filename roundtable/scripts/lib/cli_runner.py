@@ -1,4 +1,4 @@
-"""Safe subprocess execution for official Codex and Claude Code CLIs."""
+"""Safe subprocess execution for official Antigravity, Codex, and Claude Code CLIs."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from typing import Any, Callable
 
 from .config import get_configured_cli_setting, validate_effort_level, validate_model_name
 from .constants import get_skill_dir, redact_secrets, validate_speech_act
-from .usage import parse_claude_usage, parse_codex_usage
+from .usage import parse_agy_usage, parse_claude_usage, parse_codex_usage
 
 MAX_STDOUT_BYTES = 16 * 1024 * 1024
 MAX_STDERR_BYTES = 64 * 1024
@@ -27,6 +27,7 @@ MAX_STDERR_BYTES = 64 * 1024
 AUTH_ERROR_MARKERS = (
     "not logged in",
     "login required",
+    "authentication required",
     "authentication failed",
     "unauthorized",
     "invalid_api_key",
@@ -50,6 +51,7 @@ QUOTA_ERROR_MARKERS = (
 SESSION_LOST_MARKERS = (
     "session not found",
     "thread not found",
+    "conversation not found",
     "no conversation found",
     "could not find session",
     "unknown session",
@@ -69,6 +71,11 @@ TRANSIENT_ERROR_MARKERS = (
 
 
 def resolve_cli_binary(participant: str) -> str | None:
+    if participant == "agy":
+        override = get_configured_cli_setting("cli.agy_bin")
+        if override:
+            return override if Path(override).exists() else shutil.which(override)
+        return shutil.which("agy")
     if participant == "codex":
         override = get_configured_cli_setting("cli.codex_bin")
         if override:
@@ -168,6 +175,53 @@ def _activity_path(root: Path, value: Any) -> str | None:
 
 def _activity_events(participant: str, event: dict[str, Any], root: Path):
     """Derive display-only activity from known fields, never from free-form output."""
+    if participant == "agy":
+        if event.get("event") != "step_update":
+            return
+        step = event.get("step_update")
+        if not isinstance(step, dict) or step.get("step_type") != "tool":
+            return
+        state = step.get("state")
+        if state not in ("ACTIVE", "DONE"):
+            return
+        tool = step.get("tool_name")
+        tool_info = step.get("tool_info")
+        tool_info = tool_info if isinstance(tool_info, dict) else {}
+        params = tool_info.get("parameters")
+        params = params if isinstance(params, dict) else {}
+        file_tools = (
+            "read_file",
+            "write_file",
+            "edit_file",
+            "write_to_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "view_file",
+            "view_file_outline",
+            "view_code_item",
+            "list_dir",
+            "find_by_name",
+            "grep_search",
+        )
+        if tool in file_tools:
+            raw_path = (
+                params.get("Path")
+                or params.get("TargetFile")
+                or params.get("AbsolutePath")
+                or params.get("DirectoryPath")
+                or params.get("SearchPath")
+                or params.get("SearchDirectory")
+                or params.get("path")
+            )
+            path = _activity_path(root, raw_path)
+        elif tool in ("run_command", "search_web", "read_url_content", "invoke_subagent"):
+            path = None
+        else:
+            return
+        summary = "started" if state == "ACTIVE" else ("failed" if tool_info.get("error") else "completed")
+        yield {"tool": tool, "path": path, "summary": summary}
+        return
+
     event_type = event.get("type")
     if participant == "codex":
         if event_type not in ("item.started", "item.completed"):
@@ -320,12 +374,68 @@ def build_cli_command(
     model: str | None = None,
     effort: str | None = None,
 ) -> tuple[list[str], str]:
-    """Build verified non-interactive command line for Codex or Claude Code."""
+    """Build verified non-interactive command line for Antigravity, Codex, or Claude Code."""
     if mode not in ("read-only", "write"):
         raise ValueError(f"Invalid invocation mode: {mode}")
 
     validated_model = validate_model_name(participant, model) if model is not None else None
     validated_effort = validate_effort_level(participant, effort) if effort is not None else None
+
+    if participant == "agy":
+        if mode == "read-only":
+            agy_settings: dict[str, Any] = {
+                "agentMode": "",
+                "toolPermission": "request-review",
+                "allowNonWorkspaceAccess": False,
+                "enableTerminalSandbox": True,
+                "disableSlashCommands": True,
+                "permissions": {
+                    "deny": [
+                        "write_file(*)",
+                        "command(*)",
+                        "read_url(*)",
+                        "execute_url(*)",
+                        "mcp(*)",
+                    ]
+                },
+            }
+        else:
+            agy_settings = {
+                "agentMode": "accept-edits",
+                "toolPermission": "proceed-in-sandbox",
+                "allowNonWorkspaceAccess": False,
+                "enableTerminalSandbox": True,
+                "disableSlashCommands": True,
+                "permissions": {
+                    "deny": [
+                        "read_url(*)",
+                        "execute_url(*)",
+                        "mcp(*)",
+                    ]
+                },
+            }
+        cmd = [
+            binary,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--json-schema",
+            str(schema_path),
+            "--settings",
+            json.dumps(agy_settings, separators=(",", ":")),
+            "--disable-slash-commands",
+            "--sandbox",
+        ]
+        if mode == "write":
+            cmd.extend(["--mode", "accept-edits"])
+        if validated_model:
+            cmd.extend(["--model", validated_model])
+        if validated_effort:
+            cmd.extend(["--effort", validated_effort])
+        if native_session_id:
+            cmd.extend(["--conversation", native_session_id])
+        return cmd, repo_root
 
     if participant == "codex":
         sandbox = "read-only" if mode == "read-only" else "workspace-write"
@@ -552,6 +662,77 @@ def parse_claude_output(stdout: str) -> dict[str, Any]:
     }
 
 
+def parse_agy_output(stdout: str) -> dict[str, Any]:
+    raw = stdout.strip()
+    conv_id: str | None = None
+    payload: dict[str, Any] | None = None
+
+    if raw:
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+                    payload = obj["result"]
+                elif obj.get("event") == "init" and isinstance(obj.get("conversation_id"), str):
+                    conv_id = obj["conversation_id"]
+                elif "status" in obj or "structured_output" in obj or "response" in obj:
+                    payload = obj
+        except json.JSONDecodeError:
+            for line in raw.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                ev = item.get("event")
+                if ev == "init" and isinstance(item.get("conversation_id"), str) and item["conversation_id"]:
+                    conv_id = item["conversation_id"]
+                elif ev == "result" and isinstance(item.get("result"), dict):
+                    payload = item["result"]
+
+    if payload is None:
+        return {
+            "native_session_id": conv_id,
+            "speech_act": None,
+            "raw_text": raw,
+            "usage": None,
+            "is_error": True,
+            "error_messages": ["Invalid JSON output from AGY CLI"],
+        }
+
+    res_conv = payload.get("conversation_id")
+    if isinstance(res_conv, str) and res_conv:
+        conv_id = res_conv
+
+    status = str(payload.get("status") or "").upper()
+    is_error = status != "SUCCESS"
+    usage = parse_agy_usage(payload)
+
+    speech_act: dict[str, Any] | None = None
+    if isinstance(payload.get("structured_output"), dict):
+        speech_act = payload["structured_output"]
+    elif isinstance(payload.get("response"), str):
+        speech_act = _extract_json_object(payload["response"])
+
+    errs: list[str] = []
+    if is_error:
+        err_text = payload.get("error") or f"AGY returned status={status or 'UNKNOWN'}"
+        errs.append(str(err_text))
+
+    return {
+        "native_session_id": conv_id,
+        "speech_act": speech_act,
+        "raw_text": str(payload.get("response") or ""),
+        "usage": usage,
+        "is_error": is_error,
+        "error_messages": errs,
+    }
+
+
 def run_sub_cli(
     participant: str,
     repo_root: str,
@@ -564,7 +745,7 @@ def run_sub_cli(
     on_spawn: Callable[[int], None] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Execute Codex or Claude CLI cleanly with timeout, process-group cleanup, and strict validation."""
+    """Execute Antigravity, Codex, or Claude CLI cleanly with timeout, process-group cleanup, and strict validation."""
     def unavailable(message: str) -> dict[str, Any]:
         return {
             "ok": False,
@@ -609,7 +790,9 @@ def run_sub_cli(
         env = {
             key: value
             for key, value in os.environ.items()
-            if key not in host_markers and not key.startswith("CODEX_SANDBOX")
+            if key not in host_markers
+            and not key.startswith("CODEX_SANDBOX")
+            and not key.startswith("ANTIGRAVITY_")
         }
         env["ROUNDTABLE_SUBCLI"] = "1"
         env["ROUNDTABLE_PARTICIPANT"] = participant
@@ -649,9 +832,14 @@ def run_sub_cli(
                 for activity in _activity_events(participant, event, root):
                     on_event(activity)
 
+        stdin_payload = (
+            (json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False) + "\n").encode("utf-8")
+            if participant == "agy"
+            else prompt_text.encode("utf-8")
+        )
         try:
             stdout_b, stderr_b = _stream_process(
-                proc, prompt_text.encode("utf-8"), max(1, int(timeout_seconds)),
+                proc, stdin_payload, max(1, int(timeout_seconds)),
                 emit_activity if on_event is not None else None,
             )
         except (subprocess.TimeoutExpired, _OutputLimitExceeded) as exc:
@@ -677,11 +865,12 @@ def run_sub_cli(
         stdout = stdout_b.decode("utf-8", errors="replace")
         stderr = stderr_b.decode("utf-8", errors="replace")
 
-        parsed = (
-            parse_codex_output(stdout, tmp_last_msg, default_usage_scope=detect_codex_default_usage_scope(binary))
-            if participant == "codex"
-            else parse_claude_output(stdout)
-        )
+        if participant == "codex":
+            parsed = parse_codex_output(stdout, tmp_last_msg, default_usage_scope=detect_codex_default_usage_scope(binary))
+        elif participant == "agy":
+            parsed = parse_agy_output(stdout)
+        else:
+            parsed = parse_claude_output(stdout)
         extracted_sid = parsed.get("native_session_id") or native_session_id
         usage = parsed.get("usage")
 
@@ -691,7 +880,8 @@ def run_sub_cli(
             # For nonzero exit codes, prefer actual stderr (and non-synthetic parsed errors)
             # over synthetic parse errors caused by empty stdout.
             if proc.returncode != 0:
-                non_synthetic = [e for e in parsed_errs if e != "Invalid JSON output from Claude CLI"]
+                synthetic = {"Invalid JSON output from Claude CLI", "Invalid JSON output from AGY CLI"}
+                non_synthetic = [e for e in parsed_errs if e not in synthetic]
                 detail_parts: list[str] = []
                 if stderr_clean:
                     detail_parts.append(stderr_clean)

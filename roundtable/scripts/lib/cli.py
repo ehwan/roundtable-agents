@@ -84,13 +84,11 @@ def _parse_participant_models(specs: list[str] | None) -> dict[str, str]:
     out: dict[str, str] = {}
     for spec in specs or []:
         if ":" not in spec:
-            raise ValueError(f"Invalid --model format: {spec!r}. Expected cli:model_name (e.g. codex:gpt-5)")
+            raise ValueError(f"Invalid --model format: {spec!r}. Expected cli:model_name (e.g. agy:gemini-4-neon-high, codex:gpt-5)")
         cli, model_name = spec.split(":", 1)
         cli = cli.strip()
         model_name = model_name.strip()
-        if cli == DEFAULT_HOST:
-            raise ValueError("AGY_SUBCLI_NOT_SUPPORTED: AGY is host-only; manage AGY model in Antigravity UI")
-        if cli not in ("codex", "claude"):
+        if cli not in PARTICIPANTS:
             raise ValueError(f"Unknown CLI in --model: {cli!r}")
         if not model_name:
             raise ValueError(f"Empty model name in --model: {spec!r}")
@@ -102,13 +100,11 @@ def _parse_participant_efforts(specs: list[str] | None) -> dict[str, str]:
     out: dict[str, str] = {}
     for spec in specs or []:
         if ":" not in spec:
-            raise ValueError(f"Invalid --effort format: {spec!r}. Expected cli:level (e.g. codex:medium, claude:high)")
+            raise ValueError(f"Invalid --effort format: {spec!r}. Expected cli:level (e.g. agy:high, codex:medium, claude:high)")
         cli, level = spec.split(":", 1)
         cli = cli.strip()
         level = level.strip()
-        if cli == DEFAULT_HOST:
-            raise ValueError("AGY_SUBCLI_NOT_SUPPORTED: AGY is host-only; manage AGY thinking level in Antigravity UI")
-        if cli not in ("codex", "claude"):
+        if cli not in PARTICIPANTS:
             raise ValueError(f"Unknown CLI in --effort: {cli!r}")
         if not level:
             raise ValueError(f"Empty effort level in --effort: {spec!r}")
@@ -365,7 +361,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rcv.add_argument("session_id")
 
     # replace-session
-    p_rpl = sub.add_parser("replace-session", help="Trigger clean native session replacement for Codex/Claude")
+    p_rpl = sub.add_parser("replace-session", help="Trigger clean native session replacement for a sub-CLI")
     p_rpl.add_argument("session_id")
     p_rpl.add_argument("--participant", required=True, choices=PARTICIPANTS)
     p_rpl.add_argument("--reason", required=True)
@@ -376,7 +372,7 @@ def main(argv: list[str] | None = None) -> int:
     p_del.add_argument("--user-approved", action="store_true")
 
     # invoke
-    p_inv = sub.add_parser("invoke", help="Invoke Codex or Claude sub-CLI with delta delivery and limits")
+    p_inv = sub.add_parser("invoke", help="Invoke a configured sub-CLI with delta delivery and limits")
     p_inv.add_argument("session_id")
     p_inv.add_argument("--participant", required=True, choices=PARTICIPANTS)
     p_inv.add_argument("--role", default="participant", choices=["participant", "moderator", "implementer", "reviewer"])

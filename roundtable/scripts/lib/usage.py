@@ -315,6 +315,35 @@ def parse_claude_usage(payload: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def parse_agy_usage(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract AGY usage from stream-json/json result payload without double-counting.
+
+    Empirically verified against `agy --output-format stream-json`: `result.usage` reports
+    session-cumulative totals across `--conversation` resumes, and `input_tokens` excludes
+    `cache_read_tokens` (`total_tokens == input_tokens + output_tokens`).
+    """
+    if not isinstance(payload, dict):
+        return None
+    u = payload.get("usage")
+    if not isinstance(u, dict):
+        return None
+    if not any(
+        k in u
+        for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cached_input_tokens", "thinking_tokens", "total_tokens")
+    ):
+        return None
+    scope = payload.get("usage_scope") or u.get("scope") or "session_cumulative"
+    return {
+        "scope": scope,
+        "input_includes_cache": bool(u.get("input_includes_cache", False)),
+        "input_tokens": int(u.get("input_tokens", 0) or 0),
+        "cached_input_tokens": int(u.get("cache_read_tokens", u.get("cached_input_tokens", 0)) or 0),
+        "cache_creation_input_tokens": int(u.get("cache_creation_input_tokens", 0) or 0),
+        "output_tokens": int(u.get("output_tokens", 0) or 0),
+        "reasoning_tokens": int(u.get("thinking_tokens", u.get("reasoning_tokens", 0)) or 0),
+    }
+
+
 def record_call_usage(
     state: dict[str, Any],
     invocation_id: str,

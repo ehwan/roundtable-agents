@@ -25,7 +25,7 @@ In a Git repository, each meeting defaults to project-local state under `<REPO_R
 - Scripts (always invoke relative to this skill directory):
   - [meeting.sh](./scripts/meeting.sh) — Session lifecycle, state, turns, snapshots, decisions, `run-test`, `degrade`, `apply-worktree`, `step`, `config`, recovery
   - [config.sh](./scripts/config.sh) — Manage commented TOML user (`~/.config/roundtable/config.toml`) and repo (`<repo>/.roundtable.toml`) configuration
-  - [invoke.sh](./scripts/invoke.sh) — Safe non-interactive Codex/Claude CLI runner with delta delivery & limits
+  - [invoke.sh](./scripts/invoke.sh) — Safe non-interactive AGY/Codex/Claude CLI runner with delta delivery & limits
   - [status.sh](./scripts/status.sh) — Read-only progress, usage, and live activity with `--watch`
   - [view.sh](./scripts/view.sh) — Read-only repository session list, transcripts, summaries, decisions, and reviews
   - [verify_env.sh](./scripts/verify_env.sh) — Local environment, CLI capability, auth, and `--smoke` live check
@@ -75,10 +75,10 @@ Before a first live run, check your chosen CLIs, login status, and state storage
 
 ## Core Invariants
 
-1. **Host-Only Invocation**. Only the interactive host runs `invoke.sh`, for a configured Codex or Claude sub-CLI. To honor the Antigravity policy boundary, sessions hosted by Codex or Claude exclude AGY and the runner rejects AGY as a sub-CLI. See the [provider policy sources](./rules/authentication.md#provider-policy-sources) for Google's consumer-plan guidance and the documented Codex and Claude CLI modes. All sub-CLIs are forbidden to run `agy`, `codex`, or `claude` directly or through another script. This is a best-effort restriction on direct shell commands in write mode. The host mediates `REQUEST_TOOL`.
-2. **Strict Session Isolation**: New meetings start with a new roundtable ID and fresh Codex/Claude sessions. Never read prior meetings' transcripts, summaries, knowledge, or CLI session IDs unless the user explicitly passes an excerpt.
+1. **Host-Only Invocation**. Only the interactive host runs `invoke.sh`, for the other configured sub-CLIs (`agy`, `codex`, or `claude`). See the [provider policy sources](./rules/authentication.md#provider-policy-sources) for the documented Antigravity, Codex, and Claude CLI modes. All sub-CLIs are forbidden to run `agy`, `codex`, or `claude` directly or through another script. This is a best-effort restriction on direct shell commands in write mode. The host mediates `REQUEST_TOOL`.
+2. **Strict Session Isolation**: New meetings start with a new roundtable ID and fresh sub-CLI sessions. Never read prior meetings' transcripts, summaries, knowledge, or CLI session IDs unless the user explicitly passes an excerpt.
 3. **Isolated Single Writer & Independent Review**: Project code is read-only until `phase implement --user-approved`. Full-mode defaults to an isolated session `git worktree` (`--isolation worktree`, overrideable with `--isolation inplace`); original dirty files stay untouched until the user approves `apply-worktree`. Only the designated implementer may write (scoped to `allowed_paths`). The designated reviewer (`reviewer != implementer`) must approve the exact latest `snapshot_id`, and full-mode completion requires a host-executed `run-test` pass (`exit_code=0`) on that exact snapshot.
-4. **Operational, Degrade & Approval Boundaries**: Respect profile/call/time/revision/stall/token budgets. If Codex or Claude fails, **always report the exact error to the user first** and ask before running `degrade --drop <cli> --user-approved` to continue 2-way. Never auto-commit, push, revert user edits, or run destructive commands without explicit user approval.
+4. **Operational, Degrade & Approval Boundaries**: Respect profile/call/time/revision/stall/token budgets. If a sub-CLI fails, **always report the exact error to the user first** and ask before running `degrade --drop <cli> --user-approved` to continue 2-way. Never auto-commit, push, revert user edits, or run destructive commands without explicit user approval.
 
 ## Workflow
 
@@ -107,7 +107,7 @@ Use `config.sh show --effective --sources --repo "<REPO_ROOT>"` to inspect all o
     --host "<HOST>"
   ```
   - Add `--scope` and `--acceptance` when the meeting has explicit boundaries and success criteria. For a built-in recipe, pass `--recipe` to setup and init as described under Workflow Recipes.
-  - Replace `<HOST>` with `agy`, `codex`, or `claude`. Always pass `--host codex` from Codex and `--host claude` from Claude Code. AGY defaults to all three participants. Codex and Claude default to `codex,claude`. Choose `--participants agy,codex` or `--participants agy,claude` when the other sub-CLI is unavailable. Each configured CLI needs working access.
+  - Replace `<HOST>` with `agy`, `codex`, or `claude`. Always pass `--host codex` from Codex and `--host claude` from Claude Code. All hosts default to all three participants (`agy,codex,claude`). Pass `--participants` with any two participants including the host when a third CLI is unavailable. Each configured CLI needs working access.
   - See the [init command reference](https://github.com/ehwan/roundtable-agents/blob/main/docs/commands.md#meetingsh-init) in `docs/commands.md` for optional flags and examples.
 - **List saved meetings** (metadata only; does not read meeting bodies):
   ```bash
@@ -133,7 +133,7 @@ Use `config.sh show --effective --sources --repo "<REPO_ROOT>"` to inspect all o
 4. On exit 2, read `invocation.error_type` in stdout JSON. On exit 1, read the command error in stderr JSON. For a paused session, inspect `status.sh <ID>` and resume after resolving the reported cause. After an interrupted call, use `meeting.sh recover <ID>`; `step` suggests it once the recorded call's process and owning host are both gone, and otherwise suggests `status.sh <ID>` without starting a duplicate call. When a CLI could not start at all, show the user `invocation.remediation_hint` together with the raw `invocation.error_message`. Follow a long call from another terminal with `status.sh <ID> --watch`.
    - If a CLI fails (`invocation.can_degrade: true`), **report the exact error to the user and ask for confirmation** before running:
      ```bash
-     ./scripts/meeting.sh degrade <ID> --drop <codex|claude> --reason "<ERR>" --user-approved
+     ./scripts/meeting.sh degrade <ID> --drop <agy|codex|claude> --reason "<ERR>" --user-approved
      ```
    - A two-participant meeting pauses on auth, quota, or CLI availability failures. Report the error and resume with `meeting.sh resume <ID>` after access is restored. Keep both participants.
 5. Periodically run moderator stall checks (`--made-progress true|false` with concrete evidence) and update `summary.md` as needed:
@@ -188,7 +188,7 @@ Use `config.sh show --effective --sources --repo "<REPO_ROOT>"` to inspect all o
   ./scripts/status.sh --repo <REPO_ROOT> --watch
   ```
   `status.sh [ID] [--watch] [--interval SEC] [--json]` reports the host, current call, next turn, last recorded statement, and budgets. After conversation compaction, use `status.sh <ID>` to recover meeting context. Use `meeting.sh recover <ID>` after an interrupted command and check for any live call before retrying.
-- **Check host permissions** with `verify_env.sh --host <HOST>` and the same `--participants` passed to init. Project-local `.roundtable-tmp` keeps Roundtable state inside the workspace, while invoking sub-CLIs still needs host access to child CLI binaries and state (`~/.codex`, `~/.claude`, `~/.local/share/claude`) plus outbound network. In AGY, the default terminal sandbox hides home paths and blocks outbound network (and `BypassSandbox` may be denied by policy hooks); use AGY's `Request Review` preset or allow the required paths and API domains when running sub-CLIs. Codex `workspace-write` protects `.git`, so worktree creation and cleanup can require a policy-approved execution path. In a Claude Code sandbox allow the same required paths and network. Run long calls in the background and poll status, or allow sufficient host tool timeout for the call and finalization.
+- **Check host permissions** with `verify_env.sh --host <HOST>` and the same `--participants` passed to init. Project-local `.roundtable-tmp` keeps Roundtable state inside the workspace, while invoking sub-CLIs still needs host access to child CLI binaries and state (`~/.gemini/antigravity-cli`, `~/.codex`, `~/.claude`, `~/.local/share/claude`) plus outbound network. In AGY, the default terminal sandbox hides home paths and blocks outbound network (and `BypassSandbox` may be denied by policy hooks); use AGY's `Request Review` preset or allow the required paths and API domains when running sub-CLIs. Codex `workspace-write` protects `.git`, so worktree creation and cleanup can require a policy-approved execution path. In a Claude Code sandbox allow the same required paths and network. Run long calls in the background and poll status, or allow sufficient host tool timeout for the call and finalization.
 - **Track usage** by counting host turns with `--count-call`. Host conversation tokens are unmeasured. Sub-CLI token budgets check previously reported usage before the next call. `strict` blocks the next call after an unmeasured result. The prompt byte cap covers text transmitted by Roundtable.
 - **Read the meeting record**:
   ```bash

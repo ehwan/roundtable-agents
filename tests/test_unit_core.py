@@ -50,6 +50,7 @@ from lib.usage import (  # noqa: E402
     current_active_seconds,
     get_participant_total_tokens,
     init_usage_state,
+    parse_agy_usage,
     parse_claude_usage,
     parse_codex_usage,
     pause_clock,
@@ -80,17 +81,20 @@ def _valid_speech_act(**overrides):
 class ConstantsUnitTests(HermeticUnitTestCase):
     def test_resolve_participants_and_roster_guards(self) -> None:
         self.assertEqual(resolve_participants("agy", None), ("agy", "codex", "claude"))
-        self.assertEqual(resolve_participants("codex", None), ("codex", "claude"))
-        self.assertEqual(resolve_participants("claude", None), ("codex", "claude"))
+        self.assertEqual(resolve_participants("codex", None), ("agy", "codex", "claude"))
+        self.assertEqual(resolve_participants("claude", None), ("agy", "codex", "claude"))
         self.assertEqual(resolve_participants("agy", "agy,codex"), ("agy", "codex"))
         self.assertEqual(resolve_participants("agy", "agy,claude"), ("agy", "claude"))
+        self.assertEqual(resolve_participants("codex", "agy,codex"), ("agy", "codex"))
+        self.assertEqual(resolve_participants("claude", "agy,claude"), ("agy", "claude"))
+        self.assertEqual(resolve_participants("claude", "codex,claude"), ("codex", "claude"))
+        self.assertEqual(resolve_participants("claude", "agy,codex,claude"), ("agy", "codex", "claude"))
 
         for host, sel, err_fragment in (
             ("invalid", None, "Invalid host"),
-            ("codex", "agy,codex", "AGY_SUBCLI_NOT_SUPPORTED"),
-            ("claude", "agy,codex,claude", "AGY_SUBCLI_NOT_SUPPORTED"),
             ("agy", "agy", "MIN_PARTICIPANTS_REQUIRED"),
             ("agy", "codex,claude", "PARTICIPANT_NOT_IN_SESSION"),
+            ("codex", "agy,claude", "PARTICIPANT_NOT_IN_SESSION"),
             ("agy", "agy,codex,codex", "DUPLICATE_PARTICIPANT"),
             ("agy", "agy,codex,", "PARTICIPANT_NOT_IN_SESSION"),
         ):
@@ -546,6 +550,32 @@ class UsageUnitTests(HermeticUnitTestCase):
         self.assertIsNotNone(claude_u)
         self.assertEqual(claude_u["cached_input_tokens"], 300)
         self.assertIsNone(parse_claude_usage({"type": "result", "usage": {}}))
+
+        agy_u = parse_agy_usage(
+            {"status": "SUCCESS", "usage": {"input_tokens": 1200, "cache_read_tokens": 8000, "output_tokens": 300, "thinking_tokens": 200, "total_tokens": 1500}}
+        )
+        self.assertIsNotNone(agy_u)
+        self.assertEqual(agy_u["scope"], "session_cumulative")
+        self.assertFalse(agy_u["input_includes_cache"])
+        self.assertEqual(agy_u["input_tokens"], 1200)
+        self.assertEqual(agy_u["cached_input_tokens"], 8000)
+        self.assertEqual(agy_u["output_tokens"], 300)
+        self.assertEqual(agy_u["reasoning_tokens"], 200)
+        self.assertIsNone(parse_agy_usage({"status": "SUCCESS", "usage": {}}))
+
+        st_agy = self._make_state()
+        st_agy["host"] = "codex"
+        record_call_usage(st_agy, "inv-agy-1", "agy", True, 2.0, 100, agy_u, native_session_id="conv-1")
+        agy_u2 = parse_agy_usage(
+            {"status": "SUCCESS", "usage": {"input_tokens": 1800, "cache_read_tokens": 12000, "output_tokens": 500, "thinking_tokens": 350, "total_tokens": 2300}}
+        )
+        record_call_usage(st_agy, "inv-agy-2", "agy", True, 2.0, 100, agy_u2, native_session_id="conv-1")
+        agy_tok = st_agy["usage"]["participants"]["agy"]["tokens"]
+        self.assertEqual(agy_tok["input_tokens"], 1800)
+        self.assertEqual(agy_tok["cached_input_tokens"], 12000)
+        self.assertEqual(agy_tok["output_tokens"], 500)
+        self.assertEqual(agy_tok["reasoning_tokens"], 350)
+        self.assertEqual(get_participant_total_tokens(st_agy["usage"]["participants"]["agy"]), 1800 + 12000 + 500)
 
         st = self._make_state()
         st["participant_efforts"] = {"codex": "medium"}

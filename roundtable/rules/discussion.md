@@ -3,7 +3,7 @@
 ## Roles
 - **Host (AGY, Codex, or Claude)**. Interactive session started by the user. Manages CLI invocations, turn scheduling, permissions, state persistence, and pause/resume. The host participates in discussion and has equal eligibility for implementation and independent review.
 - **Moderator (AGY, Codex, or Claude)**: Designated at session start. Synthesizes issues, evaluates progress, records `DECISION` with dissents, and renders final judgment.
-- **Participants**. The two or three CLIs selected at init. Propose options, challenge assumptions, ask targeted questions, and back factual claims with code paths, tests, or `#seq` transcript references. AGY participates only as the host.
+- **Participants**. The two or three CLIs selected at init. Propose options, challenge assumptions, ask targeted questions, and back factual claims with code paths, tests, or `#seq` transcript references.
 
 ## Speech Act Types
 | Type | Meaning |

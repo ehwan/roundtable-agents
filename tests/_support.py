@@ -99,6 +99,7 @@ class HermeticUnitTestCase(unittest.TestCase):
         for key in (
             "ROUNDTABLE_SUBCLI",
             "ROUNDTABLE_PARTICIPANT",
+            "ROUNDTABLE_AGY_BIN",
             "ROUNDTABLE_CODEX_BIN",
             "ROUNDTABLE_CLAUDE_BIN",
             "ROUNDTABLE_CODEX_USAGE_SCOPE",

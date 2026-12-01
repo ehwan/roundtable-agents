@@ -77,8 +77,27 @@ class RoundtableDocumentationTests(unittest.TestCase):
         self.assertIn("sync_skill.sh local /path/to/your/project", readme)
         self.assertIn("$roundtable Discuss", readme)
         self.assertIn("roundtable/SKILL.md#install-and-invoke", readme)
-        self.assertIn("three-way meeting where you opened Antigravity as the host", readme)
+        self.assertIn("Illustrative exchange from a three-way meeting:", readme)
+        self.assertIn("December 1, 2026", readme)
         self.assertNotIn("./roundtable/scripts/meeting.sh init", readme)
+
+    def test_public_docs_reflect_full_agy_parity(self) -> None:
+        for rel in (
+            "README.md",
+            "AGENT.md",
+            "docs/commands.md",
+            "docs/assets/roundtable-overview.svg",
+            "roundtable/SKILL.md",
+            "roundtable/rules/authentication.md",
+            "roundtable/rules/discussion.md",
+            "roundtable/templates/config.toml",
+        ):
+            text = (WORKSPACE_ROOT / rel).read_text(encoding="utf-8")
+            with self.subTest(path=rel):
+                self.assertNotIn("AGY_SUBCLI_NOT_SUPPORTED", text)
+                self.assertNotIn("AGY participates only as", text)
+                self.assertNotIn("AGY is host-only", text)
+                self.assertNotIn("Antigravity joins through its interactive host", text)
 
     def test_overview_svg_is_valid_and_github_safe(self) -> None:
         svg_path = WORKSPACE_ROOT / "docs" / "assets" / "roundtable-overview.svg"

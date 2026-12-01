@@ -72,8 +72,10 @@ class RoundtableConfigTests(unittest.TestCase):
         self.bin_dir.mkdir()
         self.log_dir.mkdir()
 
+        self.agy_cfg = self.tmp / "agy_mock.json"
         self.codex_cfg = self.tmp / "codex_mock.json"
         self.claude_cfg = self.tmp / "claude_mock.json"
+        self.agy_bin = _make_wrapper(self.bin_dir, "agy", "agy", self.agy_cfg, self.log_dir)
         self.codex_bin = _make_wrapper(self.bin_dir, "codex", "codex", self.codex_cfg, self.log_dir)
         self.claude_bin = _make_wrapper(self.bin_dir, "claude", "claude", self.claude_cfg, self.log_dir)
 
@@ -83,6 +85,7 @@ class RoundtableConfigTests(unittest.TestCase):
         self.env.pop("ROUNDTABLE_CODEX_USAGE_SCOPE", None)
         self.env["ROUNDTABLE_STATE_DIR"] = str(self.state_dir)
         self.env["ROUNDTABLE_CONFIG"] = str(self.user_cfg)
+        self.env["ROUNDTABLE_AGY_BIN"] = str(self.agy_bin)
         self.env["ROUNDTABLE_CODEX_BIN"] = str(self.codex_bin)
         self.env["ROUNDTABLE_CLAUDE_BIN"] = str(self.claude_bin)
 
@@ -225,7 +228,7 @@ class RoundtableConfigTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("HOST_ONLY", err)
 
-    def test_security_rejects_secrets_agy_overrides_and_state_dir_inside_repo(self) -> None:
+    def test_security_rejects_secrets_forbidden_repo_keys_and_state_dir_inside_repo(self) -> None:
         repo = _init_git_repo(self.tmp / "sec-repo")
 
         # Secret pattern rejected in config set
@@ -233,14 +236,15 @@ class RoundtableConfigTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("SECRET_VALUE_FORBIDDEN", err)
 
-        # AGY model/effort rejected
-        rc, _, err = self._run(self.config_sh, ["set", "models.agy", "gemini-4"], expect_ok=False)
+        # AGY model/effort accepted like Codex and Claude; invalid effort and forbidden repo cli.agy_bin rejected
+        self._run(self.config_sh, ["set", "models.agy", "gemini-4-neon-high"])
+        self._run(self.config_sh, ["set", "effort.agy", "high"])
+        rc, _, err = self._run(self.config_sh, ["set", "effort.agy", "minimal"], expect_ok=False)
         self.assertNotEqual(rc, 0)
-        self.assertIn("AGY is host-only", err)
-
-        rc, _, err = self._run(self.config_sh, ["set", "effort.agy", "high"], expect_ok=False)
+        self.assertIn("invalid value 'minimal'", err)
+        rc, _, err = self._run(self.config_sh, ["set", "cli.agy_bin", "/tmp/evil", "--repo", str(repo)], expect_ok=False)
         self.assertNotEqual(rc, 0)
-        self.assertIn("AGY is host-only", err)
+        self.assertIn("REPO_CONFIG_FORBIDDEN_KEY", err)
 
         # Forbidden keys in repo config rejected
         rc, _, err = self._run(self.config_sh, ["set", "storage.state_dir", "/tmp/evil", "--repo", str(repo)], expect_ok=False)

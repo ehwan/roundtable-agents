@@ -2,11 +2,15 @@
 
 ## Invocation Direction & Existing Login
 - Only the user-started interactive host (AGY, Codex, or Claude) runs `invoke.sh` for another configured participant.
-- To honor the Antigravity policy boundary, AGY may participate only as the interactive host. The scripts reject AGY as a sub-CLI and forbid direct CLI calls in all sub-CLI prompts. In write mode, a participant with shell access can run commands outside the launcher. The direct-call restriction in that mode is best effort.
+- Any of AGY, Codex, or Claude may participate as the interactive host or as a configured sub-CLI. All sub-CLI prompts forbid direct CLI calls (`agy`, `codex`, or `claude`). In write mode, a participant with shell access can run commands outside the launcher; the direct-call restriction in that mode is best effort.
 - Sub-CLIs run with `ROUNDTABLE_SUBCLI=1`. `invoke.sh` and `verify_env.sh` reject recursive calls. Use `REQUEST_TOOL` to route requests to the interactive host through the transcript.
-- Use the user's existing official logins for the configured participants. The runner drops conflicting host environment markers and preserves the selected CLI's existing login environment. Never configure or relay credentials, install SDKs/MCP servers for authentication, or rotate accounts to bypass quotas.
+- Use the user's existing official logins for the configured participants. The runner drops conflicting host environment markers (`CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, `CODEX_THREAD_ID`, `CODEX_SANDBOX*`, `ANTIGRAVITY_*`) and preserves the selected CLI's existing login environment. Never configure or relay credentials, install SDKs/MCP servers for authentication, or rotate accounts to bypass quotas.
 
 ## CLI Least-Privilege Enforcement
+- **Antigravity (`agy`)**:
+  - Read-only turns: `agy --input-format stream-json --output-format stream-json --json-schema <SCHEMA> --settings <READONLY_SETTINGS> --disable-slash-commands --sandbox [--model <MODEL>] [--effort <LEVEL>] [--conversation <ID>]` where `<READONLY_SETTINGS>` sets `agentMode=""`, `toolPermission="request-review"`, `allowNonWorkspaceAccess=false`, `enableTerminalSandbox=true`, `disableSlashCommands=true`, and denies `write_file(*)`, `command(*)`, `read_url(*)`, `execute_url(*)`, and `mcp(*)`.
+  - Implementer write turns: `agy --input-format stream-json --output-format stream-json --json-schema <SCHEMA> --settings <WRITE_SETTINGS> --disable-slash-commands --sandbox --mode accept-edits [--model <MODEL>] [--effort <LEVEL>] [--conversation <ID>]` where `<WRITE_SETTINGS>` sets `agentMode="accept-edits"`, `toolPermission="proceed-in-sandbox"`, `allowNonWorkspaceAccess=false`, `enableTerminalSandbox=true`, `disableSlashCommands=true`, and denies `read_url(*)`, `execute_url(*)`, and `mcp(*)`.
+  - Never passes `--dangerously-skip-permissions`, `-c`/`--continue`, `--add-dir`, `--remote-agent`, or `--remote-control`.
 - **Codex (`codex exec`)**:
   - Read-only turns: `codex exec -s read-only -C <REPO_ROOT> [-c model_reasoning_effort=<LEVEL>] [resume] --json --output-schema <SCHEMA> [-m <MODEL>] -`
   - Implementer write turns: `codex exec -s workspace-write -C <REPO_ROOT> [-c model_reasoning_effort=<LEVEL>] [resume] --json --output-schema <SCHEMA> [-m <MODEL>] -`
@@ -29,9 +33,9 @@
 
 ## Provider Policy Sources
 
-Reviewed November 30, 2026.
+Reviewed December 1, 2026.
 
-- **Google Antigravity.** Section 6 restricts third-party access. The FAQ describes `agy -p` as a mode for direct scripting and CI and says wrapping `agy` in third-party coding agents or applications is unsupported under consumer plans. Google AI Plus, Pro, and Ultra all fall under the consumer guidance. Some enterprise access is governed by terms accepted by the account administrator. Roundtable has no enterprise AGY integration and only supports AGY as the user-started interactive host. [Additional Terms, Section 6](https://antigravity.google/terms) · [FAQ](https://antigravity.google/docs/faq) · [Plans](https://antigravity.google/docs/plans)
+- **Google Antigravity.** Section 6 of the Additional Terms and the FAQ explicitly permit running the unmodified Antigravity harness through supported interfaces—including calling it as a tool or subagent from another harness and running `agy` in headless mode—while prohibiting OAuth token extraction outside the official runtime, bypassing or modifying the runtime, repurposing the harness as a raw model proxy for an external agent loop or inference backend, or sharing/pooling/reselling entitlements. Roundtable invokes the unmodified official `agy` CLI with the user's own local login as a full participant (updated following Google's December 1, 2026 policy revision). [Additional Terms, Section 6](https://antigravity.google/terms) · [FAQ](https://antigravity.google/docs/faq) · [Headless mode](https://antigravity.google/docs/cli/headless)
 - **OpenAI Codex.** OpenAI documents `codex exec` for non-interactive runs and describes authentication for automation. Use the official CLI with credentials and usage permitted under the applicable account terms. [Non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode) · [Terms of Use](https://openai.com/policies/terms-of-use/) · [Services Agreement](https://openai.com/policies/services-agreement/)
 - **Anthropic Claude.** Anthropic documents `claude -p` for programmatic use and explains how signed-in usage draws from eligible subscription limits. The consumer terms restrict automated access to approved methods. [Programmatic Claude Code](https://code.claude.com/docs/en/headless) · [Claude plan guidance](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan) · [Consumer terms](https://www.anthropic.com/legal/consumer-terms) · [Commercial terms](https://www.anthropic.com/legal/commercial-terms)
 

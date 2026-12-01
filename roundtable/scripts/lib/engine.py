@@ -24,7 +24,6 @@ from .config import (
     validate_recipe_name,
 )
 from .constants import (
-    AGY_SUBCLI_ERROR,
     ALL_TRANSCRIPT_TYPES,
     DEFAULT_HOST,
     DEFAULT_LIMITS,
@@ -144,8 +143,6 @@ def _validate_target(state: dict[str, Any], target: str | None) -> None:
 def _validate_sub_cli(state: dict[str, Any], participant: str, action: str, *, active: bool = True) -> None:
     if participant == session_host(state):
         raise ValueError(f"CANNOT_{action.upper()}_HOST: {participant} is the interactive host")
-    if participant == DEFAULT_HOST:
-        raise ValueError(AGY_SUBCLI_ERROR)
     participants = active_participants(state) if active else session_participants(state)
     require_participant(participant, participants, "sub-CLI")
 
@@ -2219,7 +2216,7 @@ def invoke_participant(
     effort: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Host-only invocation of Codex or Claude Code with full safety, budget, and idempotency guarantees."""
+    """Host-only invocation of a configured sub-CLI with full safety, budget, and idempotency guarantees."""
     if os.environ.get("ROUNDTABLE_SUBCLI") == "1":
         raise RuntimeError("RECURSIVE_INVOCATION_FORBIDDEN: sub-CLIs may never invoke roundtable sub-CLIs")
     if role not in ("participant", "moderator", "implementer", "reviewer"):
@@ -2709,6 +2706,7 @@ def invoke_participant(
             _save_state(session_id, state)
             can_degrade = (
                 participant in SUB_CLIS
+                and participant != session_host(state)
                 and participant != state.get("moderator")
                 and len(active_participants(state)) > 2
                 and err_type in ("AUTH_EXPIRED", "QUOTA_EXCEEDED", "CLI_UNAVAILABLE", "CLI_ERROR", "SCHEMA_VALIDATION_FAILED")

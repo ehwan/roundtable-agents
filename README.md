@@ -12,7 +12,7 @@ This project started after seeing [Gemini Neon's Chain-of-Thought](https://www.r
 
 ## Quick Start
 
-To run a roundtable, install and sign in to **at least two** of Codex (`codex`), Claude Code (`claude`), and Antigravity (`agy`). If you use Antigravity, start the meeting there as the interactive host. [Hosts and roles](#hosts-and-roles)
+To run a roundtable, install and sign in to **at least two** of Antigravity (`agy`), Codex (`codex`), and Claude Code (`claude`). [Hosts and roles](#hosts-and-roles)
 
 Run the installer from the checkout to set up the Roundtable skill for Antigravity, Codex, and Claude Code in one step.
 
@@ -40,10 +40,10 @@ Use discussion mode.
 **Example output**
 
 ```text
-Codex   PROPOSE    Lead with the workflow or name Codex, Claude Code, and
-                   Antigravity. The workflow shows who implements and reviews.
-Claude  CONSENSUS  Describe the workflow in one sentence. Listing all three
-                   agents could imply every host can run a three-agent session.
+Codex   PROPOSE    Lead with the workflow or name Antigravity, Codex, and
+                   Claude Code. The workflow shows who implements and reviews.
+Claude  CONSENSUS  Describe the workflow in one sentence so readers immediately
+                   understand the discuss, implement, and review loop.
 Codex   DECISION   Run a local roundtable where AI coding agents discuss a
                    change before one implements it and another reviews it.
 ```
@@ -69,13 +69,11 @@ Choose which CLI to open as the interactive host. The host participates in discu
 
 | Interactive host | Available meeting rosters | Invoke |
 | --- | --- | --- |
-| Antigravity (`agy`) | Antigravity, Codex, and Claude, or Antigravity with either one | `/roundtable`. Run `/skills reload` or start a new conversation if the skill is missing. |
-| Codex (`codex`) | Codex and Claude | `$roundtable`. Restart Codex if the skill is missing. |
-| Claude Code (`claude`) | Claude and Codex | `/roundtable`. Open a new session and check project trust if the skill is missing. |
+| Antigravity (`agy`) | Antigravity, Codex, and Claude, or any two including Antigravity | `/roundtable`. Run `/skills reload` or start a new conversation if the skill is missing. |
+| Codex (`codex`) | Antigravity, Codex, and Claude, or any two including Codex | `$roundtable`. Restart Codex if the skill is missing. |
+| Claude Code (`claude`) | Antigravity, Codex, and Claude, or any two including Claude | `/roundtable`. Open a new session and check project trust if the skill is missing. |
 
-Every seated agent can moderate, implement, or review. The moderator defaults to the host and can be assigned to another participant. Each change gets one writer and a different reviewer.
-
-Roundtable seats Antigravity through its interactive host. Google's FAQ says wrapping `agy` inside third-party coding agents is unsupported under consumer plans. Some enterprise access follows separate administrator terms. [Google FAQ](https://antigravity.google/docs/faq) · [Additional Terms, Section 6](https://antigravity.google/terms) · [Provider policy rules](roundtable/rules/authentication.md#provider-policy-sources)
+Every seated agent can host, participate as a sub-CLI, moderate, implement, or review. The moderator defaults to the host and can be assigned to another participant. Each change gets one writer and a different reviewer.
 
 ## How It Works
 
@@ -95,7 +93,7 @@ Full mode defaults to an isolated Git worktree. The host records the test result
 
 ## Three-Agent Example
 
-Illustrative exchange from a three-way meeting where you opened Antigravity as the host:
+Illustrative exchange from a three-way meeting:
 
 ```text
 Antigravity  PROPOSE          Reuse the existing report columns for CSV export.
@@ -123,3 +121,5 @@ Run the automated tests from the checkout:
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
 ```
+
+*Note: Following Google's December 1, 2026 Antigravity policy update explicitly permitting unmodified `agy` headless/subagent invocation from another harness, Antigravity participates on equal footing with Codex and Claude Code. [Google Antigravity Terms, Section 6](https://antigravity.google/terms) · [Provider policy rules](roundtable/rules/authentication.md#provider-policy-sources)*

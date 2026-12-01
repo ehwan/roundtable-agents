@@ -54,8 +54,6 @@ If `--mode full` overrides the recipe mode, the commands follow the full workflo
 
 Check local tools, CLI capability flags, state directory validity, write access, auth status, and optional live `--smoke` checks for sub-CLIs. The check exits early if `python3` on `PATH` is missing or cannot run Python 3.10 or later.
 
-Including AGY under a Codex or Claude host returns `AGY_SUBCLI_NOT_SUPPORTED` before probing any CLI. Start an interactive AGY host to include AGY, or select `codex,claude`. [Provider policy rules](../roundtable/rules/authentication.md#provider-policy-sources)
-
 ```bash
 ./scripts/verify_env.sh --host agy --participants agy,codex,claude --repo /path/to/repo
 ./scripts/verify_env.sh --host codex --no-auth
@@ -87,7 +85,7 @@ Kernel          : Linux 6.12.15 x86_64
 `verify_env.sh --smoke` sends one schema-checked call to each sub-CLI in a temporary Git repository. Before relying on a new host, sandbox, or CLI version, also run this checklist on a disposable meeting in the real host:
 
 1. **Environment**: `./scripts/verify_env.sh --host <HOST> --participants <LIST> --repo <REPO> --smoke` reports `[OK]` for every tool, auth check, and smoke call.
-2. **First call**: `init` a throwaway `brainstorm` meeting and run `meeting.sh step <ID>` without `--execute`. If `next_turn` names the host (common when AGY hosts), `step --execute` returns `executed: false`. Record the host turn with the `suggested_command` (`record ... --count-call`) first, then step again. Once a sub-CLI is next, run `meeting.sh step <ID> --execute` and confirm `executed: true`, `invocation.ok: true`, and that `status.sh <ID>` shows the recorded statement.
+2. **First call**: `init` a throwaway `brainstorm` meeting and run `meeting.sh step <ID>` without `--execute`. If `next_turn` names the host, `step --execute` returns `executed: false`. Record the host turn with the `suggested_command` (`record ... --count-call`) first, then step again. Once a sub-CLI is next, run `meeting.sh step <ID> --execute` and confirm `executed: true`, `invocation.ok: true`, and that `status.sh <ID>` shows the recorded statement.
 3. **Resume**: Keep alternating between host turns (recorded from `suggested_command`) and `step --execute` until the same sub-CLI speaks again. Confirm the second call resumes that participant's native CLI session instead of starting a new one, and that no `SESSION_NOT_FOUND` or `needs_recovery` is reported.
 4. **Launch failure**: Wait until `next_turn` names the sub-CLI under test, then point it at a missing binary (for example `ROUNDTABLE_CODEX_BIN=/nonexistent` when Codex is next) and run `step --execute`. Confirm exit 2, `invocation.error_type: CLI_UNAVAILABLE`, a `remediation_hint`, and unchanged call counters. Restore the binary, run `meeting.sh resume <ID>`, and step again. Confirm the turn is recorded exactly once.
 5. **Interrupted call**: Use a fresh disposable meeting or make sure the current meeting has enough calls left for both checks and any intervening turns.
@@ -489,7 +487,7 @@ Sample output:
 
 ### `invoke.sh` / `meeting.sh invoke`
 
-Invoke a configured Codex or Claude sub-CLI with nonce framing, delta delivery, least-privilege flags, and budget enforcement. Host-only (`ROUNDTABLE_SUBCLI=1` is rejected).
+Invoke a configured AGY, Codex, or Claude sub-CLI with nonce framing, delta delivery, least-privilege flags, and budget enforcement. Host-only (`ROUNDTABLE_SUBCLI=1` is rejected).
 
 ```bash
 ./scripts/invoke.sh RT-20261130-101012-a8c4 \
@@ -918,7 +916,7 @@ Sample output (`override-limit`, excerpt):
 
 ### `meeting.sh recover` & `meeting.sh replace-session`
 
-Repair a torn JSONL tail, reconcile an interrupted call or worktree apply, or cleanly replace a lost native Codex/Claude session thread.
+Repair a torn JSONL tail, reconcile an interrupted call or worktree apply, or cleanly replace a lost native sub-CLI session thread.
 
 ```bash
 ./scripts/meeting.sh recover RT-20261130-101012-a8c4

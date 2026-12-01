@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Configurable mock CLI imitating official `codex` and `claude` non-interactive modes for tests."""
+"""Configurable mock CLI imitating official `agy`, `codex`, and `claude` non-interactive modes for tests."""
 
 from __future__ import annotations
 
@@ -22,7 +22,22 @@ def main() -> int:
     prompt_log_dir = Path(os.environ["MOCK_CLI_LOG_DIR"])
     prompt_log_dir.mkdir(parents=True, exist_ok=True)
 
-    stdin_prompt = sys.stdin.read()
+    stdin_raw = sys.stdin.read()
+    stdin_prompt = stdin_raw
+    if kind == "agy":
+        for line in stdin_raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg_obj = json.loads(line)
+                if isinstance(msg_obj, dict) and msg_obj.get("event") == "user":
+                    content = (msg_obj.get("message") or {}).get("content")
+                    if isinstance(content, str):
+                        stdin_prompt = content
+                        break
+            except json.JSONDecodeError:
+                pass
 
     # Load scripted behavior queue or defaults
     cfg = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
@@ -37,6 +52,13 @@ def main() -> int:
             for idx, tok in enumerate(args):
                 if tok == "-" and idx > 0:
                     resumed_sid = args[idx - 1]
+                    break
+    elif kind == "agy":
+        for flag in ("--conversation", "--resume", "-r"):
+            if flag in args:
+                r_idx = args.index(flag)
+                if r_idx + 1 < len(args):
+                    resumed_sid = args[r_idx + 1]
                     break
     else:
         if "--resume" in args:
@@ -150,6 +172,25 @@ def main() -> int:
             sys.stdout.write(json.dumps(ev) + "\n")
         if out_file is not None:
             out_file.write_text(json.dumps(speech), encoding="utf-8")
+        return 0
+
+    if kind == "agy":
+        status = "ERROR" if behavior.get("is_error") else "SUCCESS"
+        result_obj: dict[str, object] = {
+            "conversation_id": sid,
+            "status": status,
+            "response": json.dumps(speech),
+            "structured_output": speech,
+            "num_turns": call_idx + 1,
+        }
+        if behavior.get("is_error"):
+            result_obj["error"] = behavior.get("error", "mock agy error")
+        if usage is not None:
+            result_obj["usage"] = usage
+        if behavior.get("usage_scope"):
+            result_obj["usage_scope"] = behavior["usage_scope"]
+        print(json.dumps({"event": "init", "conversation_id": sid, "init": {"cwd": os.getcwd(), "permission_mode": "request-review"}}))
+        print(json.dumps({"event": "result", "result": result_obj}))
         return 0
 
     # Claude stream-json output

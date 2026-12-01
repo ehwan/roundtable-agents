@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .constants import (
+    AGY_EFFORT_LEVELS,
     CLAUDE_EFFORT_LEVELS,
     CODEX_EFFORT_LEVELS,
     DEFAULT_HOST,
@@ -116,10 +117,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         name="host",
         value_type="str",
         default=DEFAULT_HOST,
-        description=(
-            "Default interactive host CLI (agy, codex, or claude). "
-            "AGY participates only as the interactive host."
-        ),
+        description="Default interactive host CLI (agy, codex, or claude).",
         repo_policy="trusted_only",
         choices=PARTICIPANTS,
         example="agy",
@@ -133,7 +131,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         default=None,
         description=(
             "Default meeting participant roster (at least 2 of agy, codex, claude). "
-            "Unset defaults to [agy, codex, claude] for AGY host or [codex, claude] for Codex/Claude host."
+            "Unset defaults to [agy, codex, claude]."
         ),
         repo_policy="trusted_only",
         choices=PARTICIPANTS,
@@ -237,6 +235,19 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
     ),
     # [models]
     ConfigOption(
+        key="models.agy",
+        section="models",
+        name="agy",
+        value_type="str",
+        default=None,
+        description=(
+            "Explicit Antigravity sub-CLI model passed via `agy --model <model>`. "
+            "Unset uses Antigravity CLI's own default."
+        ),
+        repo_policy="safe",
+        example="gemini-4-neon-high",
+    ),
+    ConfigOption(
         key="models.codex",
         section="models",
         name="codex",
@@ -244,7 +255,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         default=None,
         description=(
             "Explicit Codex sub-CLI model passed via `codex exec -m <model>`. "
-            "Unset uses Codex CLI's own default. (AGY model is managed by Antigravity UI.)"
+            "Unset uses Codex CLI's own default."
         ),
         repo_policy="safe",
         example="gpt-5.4",
@@ -263,6 +274,20 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         example="claude-sonnet-4-6",
     ),
     # [effort]
+    ConfigOption(
+        key="effort.agy",
+        section="effort",
+        name="agy",
+        value_type="str",
+        default=None,
+        description=(
+            "Antigravity reasoning effort passed via `--effort <level>` "
+            "(low, medium, high, xhigh, or max). Unset uses Antigravity CLI default."
+        ),
+        repo_policy="safe",
+        choices=AGY_EFFORT_LEVELS,
+        example="high",
+    ),
     ConfigOption(
         key="effort.codex",
         section="effort",
@@ -391,6 +416,29 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         min_value=1,
         example=DEFAULT_LIMITS["max_readonly_retries"],
     ),
+    # [token_budgets.agy]
+    ConfigOption(
+        key="token_budgets.agy.max_tokens",
+        section="token_budgets.agy",
+        name="max_tokens",
+        value_type="int",
+        default=None,
+        description="Optional cumulative reported token cap for Antigravity sub-CLI calls.",
+        repo_policy="lower_only",
+        min_value=1,
+        example=100000,
+    ),
+    ConfigOption(
+        key="token_budgets.agy.strict",
+        section="token_budgets.agy",
+        name="strict",
+        value_type="bool",
+        default=False,
+        description="When true, block the next Antigravity call if a previous call returned unmeasured token usage.",
+        repo_policy="trusted_only",
+        example=False,
+        nullable=False,
+    ),
     # [token_budgets.codex]
     ConfigOption(
         key="token_budgets.codex.max_tokens",
@@ -439,6 +487,17 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
     ),
     # [cli]
     ConfigOption(
+        key="cli.agy_bin",
+        section="cli",
+        name="agy_bin",
+        value_type="str",
+        default=None,
+        description="Optional path or binary name for the Antigravity CLI (trusted user config or env only).",
+        repo_policy="forbidden",
+        example="agy",
+        env_var="ROUNDTABLE_AGY_BIN",
+    ),
+    ConfigOption(
         key="cli.codex_bin",
         section="cli",
         name="codex_bin",
@@ -486,6 +545,7 @@ SECTION_ORDER: tuple[str, ...] = (
     "models",
     "effort",
     "limits",
+    "token_budgets.agy",
     "token_budgets.codex",
     "token_budgets.claude",
     "cli",
@@ -495,9 +555,10 @@ SECTION_HEADERS: dict[str, str] = {
     "storage": "Live session storage (trusted user config only)",
     "export": "Redacted Markdown export to <repo>/.roundtable/",
     "defaults": "Default session options (overridden by CLI flags on `meeting.sh init`)",
-    "models": "Default sub-CLI models (AGY model is controlled in Antigravity UI, never set here)",
+    "models": "Default sub-CLI models",
     "effort": "Default sub-CLI thinking / reasoning effort levels",
     "limits": "Operational budget overrides (unset keys inherit from the resolved profile preset)",
+    "token_budgets.agy": "Optional cumulative token budget for Antigravity sub-CLI",
     "token_budgets.codex": "Optional cumulative token budget for Codex sub-CLI",
     "token_budgets.claude": "Optional cumulative token budget for Claude Code sub-CLI",
     "cli": "Sub-CLI binary overrides and accounting (trusted user config or env only)",
@@ -527,8 +588,6 @@ def get_repo_config_path(repo_root: str | Path) -> Path:
 
 
 def validate_model_name(cli: str, model: str) -> str:
-    if cli == DEFAULT_HOST:
-        raise ValueError("AGY_SUBCLI_NOT_SUPPORTED: AGY is host-only; manage its model in Antigravity UI")
     if cli not in SUB_CLIS:
         raise ValueError(f"Unknown sub-CLI for model: {cli!r}")
     if not isinstance(model, str) or not model.strip():
@@ -544,8 +603,6 @@ def validate_model_name(cli: str, model: str) -> str:
 
 
 def validate_effort_level(cli: str, effort: str) -> str:
-    if cli == DEFAULT_HOST:
-        raise ValueError("AGY_SUBCLI_NOT_SUPPORTED: AGY is host-only; manage its thinking level in Antigravity UI")
     if cli not in EFFORT_LEVELS_BY_CLI:
         raise ValueError(f"Unknown sub-CLI for effort: {cli!r}")
     if not isinstance(effort, str) or not effort.strip():
@@ -1003,8 +1060,6 @@ def parse_cli_config_value(key: str, raw_value: str) -> Any:
 
 def validate_config_entry(key: str, value: Any) -> Any:
     """Validate one config key/value pair against CONFIG_SCHEMA and security rules."""
-    if key in ("models.agy", "effort.agy"):
-        raise ValueError(f"{key}: AGY_SUBCLI_NOT_SUPPORTED (AGY is host-only; manage model/thinking in Antigravity UI)")
     opt = SCHEMA_BY_KEY.get(key)
     if opt is None:
         raise ValueError(f"{key}: unknown configuration key")
@@ -1042,14 +1097,10 @@ def validate_config_entry(key: str, value: Any) -> Any:
             raise ValueError(f"{key}: SECRET_VALUE_FORBIDDEN (value matches a credential pattern)")
         if opt.choices is not None and cleaned not in opt.choices:
             raise ValueError(f"{key}: invalid value {cleaned!r}; expected one of {', '.join(opt.choices)}")
-        if key == "models.codex":
-            return validate_model_name("codex", cleaned)
-        if key == "models.claude":
-            return validate_model_name("claude", cleaned)
-        if key == "effort.codex":
-            return validate_effort_level("codex", cleaned)
-        if key == "effort.claude":
-            return validate_effort_level("claude", cleaned)
+        if key.startswith("models."):
+            return validate_model_name(key.split(".", 1)[1], cleaned)
+        if key.startswith("effort."):
+            return validate_effort_level(key.split(".", 1)[1], cleaned)
         if key == "export.dir":
             return validate_export_dir(cleaned)
         return cleaned
@@ -1086,9 +1137,6 @@ def validate_config_dict(
     errors: list[str] = []
 
     for key, raw_val in data.items():
-        if key in ("models.agy", "effort.agy"):
-            errors.append(f"{key}: AGY is host-only; manage AGY model/thinking in Antigravity UI")
-            continue
         opt = SCHEMA_BY_KEY.get(key)
         if opt is None:
             errors.append(f"{key}: unknown configuration key")
@@ -1174,7 +1222,7 @@ def get_configured_state_root(repo_root: str | Path | None = None, *, resolve: b
 
 
 def get_configured_cli_setting(key: str) -> str | None:
-    """Read a trusted user-only CLI setting (cli.codex_bin, cli.claude_bin, cli.codex_usage_scope)."""
+    """Read a trusted user-only CLI setting (cli.agy_bin, cli.codex_bin, cli.claude_bin, cli.codex_usage_scope)."""
     opt = SCHEMA_BY_KEY[key]
     if opt.env_var:
         env_val = os.environ.get(opt.env_var)
@@ -1220,8 +1268,6 @@ def resolve_effective_config(
             raise ValueError(f"CONFIG_NOT_A_FILE: {repo_path} is not a regular file")
         raw_repo = parse_toml_subset(repo_path.read_text(encoding="utf-8"))
         for key, raw_val in raw_repo.items():
-            if key in ("models.agy", "effort.agy"):
-                raise ValueError(f"Invalid config in {repo_path}: {key} is forbidden (AGY is host-only)")
             opt = SCHEMA_BY_KEY.get(key)
             if opt is None:
                 raise ValueError(f"Invalid config in {repo_path}: unknown configuration key {key!r}")
@@ -1538,8 +1584,6 @@ def set_config_value(
     """Validate and update one key in place while preserving comments and formatting."""
     opt = SCHEMA_BY_KEY.get(key)
     if opt is None:
-        if key in ("models.agy", "effort.agy"):
-            raise ValueError(f"{key}: AGY is host-only; manage AGY model/thinking in Antigravity UI")
         raise ValueError(f"Unknown configuration key: {key!r}")
     if is_repo_config and opt.repo_policy == "forbidden":
         raise ValueError(

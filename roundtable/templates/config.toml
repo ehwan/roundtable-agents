@@ -26,11 +26,11 @@
 
 # Default session options (overridden by CLI flags on `meeting.sh init`)
 [defaults]
-# Default interactive host CLI (agy, codex, or claude). AGY participates only as the interactive host.
+# Default interactive host CLI (agy, codex, or claude).
 # (type: str; allowed: agy | codex | claude; default: "agy")
 # host = "agy"
 
-# Default meeting participant roster (at least 2 of agy, codex, claude). Unset defaults to [agy, codex, claude] for AGY host or [codex, claude] for Codex/Claude host.
+# Default meeting participant roster (at least 2 of agy, codex, claude). Unset defaults to [agy, codex, claude].
 # (type: str_list; allowed: agy | codex | claude; default: unset)
 # participants = ["agy", "codex", "claude"]
 
@@ -66,9 +66,13 @@
 # (type: float; min: 0.1; default: 1.0)
 # status_interval = 1.0
 
-# Default sub-CLI models (AGY model is controlled in Antigravity UI, never set here)
+# Default sub-CLI models
 [models]
-# Explicit Codex sub-CLI model passed via `codex exec -m <model>`. Unset uses Codex CLI's own default. (AGY model is managed by Antigravity UI.)
+# Explicit Antigravity sub-CLI model passed via `agy --model <model>`. Unset uses Antigravity CLI's own default.
+# (type: str; default: unset)
+# agy = "gemini-4-neon-high"
+
+# Explicit Codex sub-CLI model passed via `codex exec -m <model>`. Unset uses Codex CLI's own default.
 # (type: str; default: unset)
 # codex = "gpt-5.4"
 
@@ -78,6 +82,10 @@
 
 # Default sub-CLI thinking / reasoning effort levels
 [effort]
+# Antigravity reasoning effort passed via `--effort <level>` (low, medium, high, xhigh, or max). Unset uses Antigravity CLI default.
+# (type: str; allowed: low | medium | high | xhigh | max; default: unset)
+# agy = "high"
+
 # Codex reasoning effort passed via `-c model_reasoning_effort=<level>` (none, minimal, low, medium, high, or xhigh). Unset uses Codex CLI default.
 # (type: str; allowed: none | minimal | low | medium | high | xhigh; default: unset)
 # codex = "medium"
@@ -124,6 +132,16 @@
 # (type: int; min: 1; default: unset)
 # max_readonly_retries = 1
 
+# Optional cumulative token budget for Antigravity sub-CLI
+[token_budgets.agy]
+# Optional cumulative reported token cap for Antigravity sub-CLI calls.
+# (type: int; min: 1; default: unset)
+# max_tokens = 100000
+
+# When true, block the next Antigravity call if a previous call returned unmeasured token usage.
+# (type: bool; default: false)
+# strict = false
+
 # Optional cumulative token budget for Codex sub-CLI
 [token_budgets.codex]
 # Optional cumulative reported token cap for Codex sub-CLI calls.
@@ -146,6 +164,10 @@
 
 # Sub-CLI binary overrides and accounting (trusted user config or env only)
 [cli]
+# Optional path or binary name for the Antigravity CLI (trusted user config or env only).
+# (type: str; default: unset; env: $ROUNDTABLE_AGY_BIN)
+# agy_bin = "agy"
+
 # Optional path or binary name for the Codex CLI (trusted user config or env only).
 # (type: str; default: unset; env: $ROUNDTABLE_CODEX_BIN)
 # codex_bin = "codex"

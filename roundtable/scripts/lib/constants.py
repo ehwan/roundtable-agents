@@ -10,13 +10,8 @@ from typing import Any
 SKILL_VERSION = "0.2.0"
 
 PARTICIPANTS = ("agy", "codex", "claude")
-SUB_CLIS = ("codex", "claude")
+SUB_CLIS = PARTICIPANTS
 DEFAULT_HOST = "agy"
-AGY_SUBCLI_ERROR = (
-    "AGY_SUBCLI_NOT_SUPPORTED: AGY can participate only as the interactive host. "
-    "Start AGY interactively to include it, or use codex,claude. "
-    "See https://antigravity.google/docs/faq for Google's consumer-plan guidance."
-)
 PARTICIPANT_LABELS = {"agy": "AGY", "codex": "Codex", "claude": "Claude"}
 
 
@@ -42,15 +37,13 @@ def resolve_participants(host: str | None, selection: str | None = None) -> tupl
     if host is not None and host not in PARTICIPANTS:
         raise ValueError(f"Invalid host: {host!r}. Must be one of {PARTICIPANTS}")
     if selection is None:
-        return PARTICIPANTS if host in (None, DEFAULT_HOST) else SUB_CLIS
+        return PARTICIPANTS
     participants = tuple(part.strip() for part in selection.split(","))
     for participant in participants:
         require_participant(participant, PARTICIPANTS, "participant")
     if len(set(participants)) != len(participants):
         raise ValueError("DUPLICATE_PARTICIPANT: each participant must be listed once")
     if host is not None:
-        if host != DEFAULT_HOST and DEFAULT_HOST in participants:
-            raise ValueError(AGY_SUBCLI_ERROR)
         require_participant(host, participants, "host")
     if len(participants) < 2:
         raise ValueError("MIN_PARTICIPANTS_REQUIRED: configure at least 2 participants")
@@ -66,9 +59,11 @@ LANGUAGES = ("auto", "ko", "en")
 PHASES = ("discuss", "decide", "implement", "review", "complete", "paused", "aborted")
 STATUSES = ("active", "paused", "completed", "aborted", "blocked")
 
+AGY_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 CODEX_EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh")
 CLAUDE_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 EFFORT_LEVELS_BY_CLI: dict[str, tuple[str, ...]] = {
+    "agy": AGY_EFFORT_LEVELS,
     "codex": CODEX_EFFORT_LEVELS,
     "claude": CLAUDE_EFFORT_LEVELS,
 }

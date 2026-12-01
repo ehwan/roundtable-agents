@@ -76,7 +76,6 @@ selected() {
   [[ " ${SELECTED[*]} " == *" $1 "* ]]
 }
 
-if [[ -z "$HOST" ]] && selected agy; then HOST=agy; fi
 SUB_CLIS=()
 for cli in "${SELECTED[@]}"; do
   if [[ "$cli" != "$HOST" ]]; then SUB_CLIS+=("$cli"); fi
@@ -129,6 +128,17 @@ done
 echo ""
 
 echo "--- CLI Capability Checks ---"
+if selected agy && command -v agy >/dev/null 2>&1; then
+  AGY_HELP="$(agy --help 2>&1 || true)"
+  for flag in "--print" "--input-format" "--output-format" "--json-schema" "--conversation" "--mode" "--model" "--effort" "--sandbox" "--settings" "--disable-slash-commands"; do
+    if grep -q -- "$flag" <<<"$AGY_HELP"; then
+      echo "  [OK]   agy supports $flag"
+    else
+      echo "  [WARN] agy missing expected flag $flag"
+    fi
+  done
+fi
+
 if selected codex && command -v codex >/dev/null 2>&1; then
   if codex exec -s read-only -C /tmp resume --help >/dev/null 2>&1; then
     echo "  [OK]   codex exec -s read-only -C <dir> resume supported"
@@ -179,9 +189,14 @@ def check(label, path):
 
 
 check("Roundtable state", sys.argv[1])
+state_dirs = {
+    "agy": (None, "~/.gemini/antigravity-cli"),
+    "codex": ("CODEX_HOME", "~/.codex"),
+    "claude": ("CLAUDE_CONFIG_DIR", "~/.claude"),
+}
 for cli in sys.argv[2:]:
-    env_var, default = ("CODEX_HOME", "~/.codex") if cli == "codex" else ("CLAUDE_CONFIG_DIR", "~/.claude")
-    check(f"{cli} state", os.environ.get(env_var) or default)
+    env_var, default = state_dirs[cli]
+    check(f"{cli} state", (os.environ.get(env_var) if env_var else None) or default)
 PY
 case "$HOST" in
   agy)
@@ -189,14 +204,14 @@ case "$HOST" in
     echo "  [HINT] Project-local .roundtable-tmp works inside the sandbox for Roundtable state, while invoking sub-CLIs needs host binary/state access and outbound network."
     echo "  [HINT] Use AGY's Request Review preset (or allow the required paths and API domains) when running sub-CLIs, and avoid BypassSandbox when blocked by policy hooks." ;;
   codex)
-    echo "  [HINT] Codex host needs writable state/worktree and child CLI state, plus outbound network for the child."
+    echo "  [HINT] Codex host needs writable state/worktree and child CLI state (such as ~/.gemini/antigravity-cli, ~/.claude), plus outbound network for sub-CLIs."
     echo "  [HINT] workspace-write protects .git. Use an approved execution path for worktree metadata changes."
     echo "  [HINT] Run long calls in the background with status polling so the shell tool can return early."
     if [[ "${CODEX_SANDBOX_NETWORK_DISABLED:-}" == 1 ]]; then
       echo "  [WARN] Codex reports restricted network access for this shell."
     fi ;;
   claude)
-    echo "  [HINT] Allow Roundtable and child CLI state and network in the Claude Code sandbox."
+    echo "  [HINT] Allow Roundtable and child CLI state (such as ~/.gemini/antigravity-cli, ~/.codex) and network in the Claude Code sandbox."
     echo "  [HINT] Use Bash background execution with status polling or allow enough time for the call and finalization." ;;
 esac
 echo ""
@@ -221,6 +236,9 @@ echo ""
 
 if [[ "$CHECK_AUTH" -eq 1 ]]; then
   echo "--- Auth Status (Non-Secret) ---"
+  if selected agy && command -v agy >/dev/null 2>&1; then
+    echo "  [INFO] agy auth: uses cached local login (use --smoke to verify headless auth)"
+  fi
   if selected codex && command -v codex >/dev/null 2>&1; then
     if codex login status >/dev/null 2>&1; then
       echo "  [OK]   codex login status: logged in"
