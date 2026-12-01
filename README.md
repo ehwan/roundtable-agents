@@ -2,9 +2,13 @@
 
 **Roundtable Agents is a skill for Codex, Claude Code, and Antigravity to discuss code changes in local roundtables on Linux, macOS, or WSL, with one agent implementing each change and another reviewing it.**
 
-[Quick start](#quick-start) · [Example](#example-in-action) · [Commands](#commands) · [Hosts and roles](#hosts-and-roles) · [Skill guide](roundtable/SKILL.md) · [Command reference](docs/commands.md)
+[Motivation](#motivation) · [Quick start](#quick-start) · [Example](#example-in-action) · [Commands](#commands) · [Hosts and roles](#hosts-and-roles) · [Skill guide](roundtable/SKILL.md) · [Command reference](docs/commands.md)
 
 <img src="docs/assets/roundtable-overview.svg" alt="Choose Antigravity, Codex, or Claude as the interactive host. Participants discuss, moderate, implement, and review through a shared roundtable workflow.">
+
+## Motivation
+
+This project started after seeing [Gemini Neon's Chain-of-Thought](https://www.reddit.com/r/SearchAPIs/s/m4vTVgcSYR). Reading how differently Gemini, ChatGPT/Codex, and Claude think made it clear that each model family has its own personality, reasoning style, and putting them in the same meeting would be both fun and genuinely useful.
 
 ## Quick Start
 

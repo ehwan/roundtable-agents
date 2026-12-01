@@ -201,6 +201,11 @@ class RoundtableDocumentationTests(unittest.TestCase):
             self.assertIn(term, commands_md)
         self.assertIn("Never copy `recipe`-sourced", setup_section)
 
+    def test_motivation_section_is_documented(self) -> None:
+        readme = (WORKSPACE_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("## Motivation", readme)
+        self.assertIn("https://www.reddit.com/r/SearchAPIs/s/m4vTVgcSYR", readme)
+
 
 if __name__ == "__main__":
     unittest.main()
