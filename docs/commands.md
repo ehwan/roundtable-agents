@@ -280,7 +280,9 @@ Start a new isolated roundtable session with fresh native CLI session IDs.
   --model codex:gpt-5.4 --effort codex:medium --effort claude:high
 ```
 
-Optional flags: `--recipe review|plan|brainstorm`, `--moderator`, `--reviewer`, `--base HEAD|<REF>|dirty`, `--language auto|ko|en`, `--host-conversation <ID>`, `--excerpt`, `--excerpt-file`, `--id`, `--max-*`, `--token-budget <cli:max[:strict]>`, `--trust-repo-config`, `--no-repo-config`.
+Select a workflow with `--recipe review|plan|brainstorm` or `--mode full|discuss|plan|review`. Set `--profile fast|balanced|deep`, `--isolation worktree|inplace`, and `--language auto|ko|en` to override the inherited settings. Use `--moderator <PARTICIPANT>` to override the host as moderator. For review-only sessions, set `--reviewer <PARTICIPANT>` and optionally choose `--base HEAD|<REF>|dirty`.
+
+Use `--host-conversation <ID>` at init or resume to bind the host conversation. Other init options include `--model <CLI>:<MODEL>`, `--effort <CLI>:<LEVEL>`, `--excerpt`, `--excerpt-file`, `--id`, `--max-*`, `--token-budget <cli:max[:strict]>`, `--trust-repo-config`, and `--no-repo-config`. See the configuration commands above for persistent defaults.
 
 Sample output:
 
@@ -481,14 +483,20 @@ Sample output (`--dry-run`):
 
 ### `meeting.sh step`
 
-Consolidated host helper: inspects `next-turn` and status, suggests the exact host command when it is the host's turn, or executes the next sub-CLI turn with `--execute`.
+Use `step --execute` for one turn of the host's discussion loop. It runs the next sub-CLI turn or suggests an action for the host. Without `--execute` it only inspects the session.
 
 ```bash
 ./scripts/meeting.sh step RT-20261130-101012-a8c4
 ./scripts/meeting.sh step RT-20261130-101012-a8c4 --execute --task "Respond to #2"
 ```
 
-Sample output:
+`executed_turn` describes the turn that step attempted. `next_turn` and `suggested_command` describe the resulting state. The host handles any `REQUEST_TOOL` and executes host actions before stepping again. In a review suggestion, replace `<VERDICT>` with `APPROVE`, `REQUEST_CHANGES`, or `REDESIGN` before running the command.
+
+Use `--task` for a short instruction written by the host and cite transcript entries by `#seq` when referring to external or participant text. Long tasks may be truncated to make room for transcript updates. A response from an invocation reports this in `task_truncated`.
+
+A failed invocation returns exit 2 and an `invocation.error_type` in stdout JSON. A command exception returns exit 1 and an error in stderr JSON. A paused session suggests `status.sh`. Use `status.sh <ID> --watch` from another terminal to follow a long call.
+
+An inspection can include the following fields.
 
 ```json
 {
@@ -496,7 +504,8 @@ Sample output:
   "phase": "discuss",
   "status": "active",
   "suggested_command": "./scripts/invoke.sh RT-20261130-101012-a8c4 --participant claude --role participant --mode read-only",
-  "executed": false
+  "executed": false,
+  "executed_turn": null
 }
 ```
 

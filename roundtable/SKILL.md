@@ -96,25 +96,11 @@ Use `config.sh show --effective --sources --repo "<REPO_ROOT>"` to inspect all o
     --repo "<REPO_ROOT>" \
     --title "<SHORT_TITLE>" \
     --agenda "<AGENDA>" \
-    --scope "<SCOPE>" \
-    --acceptance "<CRITERION>" \
-    --mode full \
-    --profile balanced \
-    --isolation worktree \
     --host "<HOST>"
   ```
-  - Start with a built-in recipe by passing `--recipe review|plan|brainstorm` and omitting `--mode`/`--profile`/`--isolation` unless explicitly overridden:
-    ```bash
-    ./scripts/meeting.sh init \
-      --repo "<REPO_ROOT>" \
-      --title "<SHORT_TITLE>" \
-      --agenda "<AGENDA>" \
-      --recipe review \
-      --reviewer "<PARTICIPANT>" \
-      --host "<HOST>"
-    ```
+  - Add `--scope` and `--acceptance` when the meeting has explicit boundaries and success criteria. For a built-in recipe, pass `--recipe` to setup and init as described under Workflow Recipes.
   - Replace `<HOST>` with `agy`, `codex`, or `claude`. Always pass `--host codex` from Codex and `--host claude` from Claude Code. AGY defaults to all three participants. Codex and Claude default to `codex,claude`. Choose `--participants agy,codex` or `--participants agy,claude` when the other sub-CLI is unavailable. Each configured CLI needs working access.
-  - The moderator defaults to the host. Override with `--moderator <PARTICIPANT>`. Optional settings include `--recipe review|plan|brainstorm`, `--profile fast|balanced|deep`, `--mode discuss|plan|review`, `--language auto|ko|en`, `--model <CLI>:<MODEL>`, `--effort <CLI>:<LEVEL>`, `--reviewer <PARTICIPANT>` and `--base HEAD|<REF>|dirty` for review mode, `--excerpt-file <path>`, `--token-budget <SUB_CLI>:50000:strict`, `--trust-repo-config`, and `--no-repo-config`. Defaults can be stored in `~/.config/roundtable/config.toml` (and allowlisted project overrides in `<repo>/.roundtable.toml`) via `./scripts/config.sh init|show|get|set|unset|validate`. Use `--host-conversation <CONVERSATION_ID>` at init or resume to bind the host conversation.
+  - See the [init command reference](https://github.com/ehwan/roundtable-agents/blob/main/docs/commands.md#meetingsh-init) in `docs/commands.md` for optional flags and examples.
 - **List saved meetings** (metadata only; does not read meeting bodies):
   ```bash
   ./scripts/meeting.sh list
@@ -130,19 +116,14 @@ Use `config.sh show --effective --sources --repo "<REPO_ROOT>"` to inspect all o
    ```bash
    ./scripts/meeting.sh knowledge <ID> --add "Entry point: src/app.py:L10-L45" --source "<HOST>"
    ```
-2. Determine the next speaker via priority queue (`meeting.sh next-turn <ID>`) or use the consolidated helper (`meeting.sh step <ID> [--execute --task "<TASK>"]`).
-3. Record the host's own turn (counted toward meeting call budgets via `--count-call`):
+2. Run one turn at a time with `step --execute`. Omit `--execute` to inspect the next turn.
    ```bash
-   ./scripts/meeting.sh record <ID> \
-     --speaker "<HOST>" --role participant --type PROPOSE \
-     --summary "<ONE_LINE>" --content "<BODY>" \
-     --evidence "src/app.py:L10-L45" --count-call
+   ./scripts/meeting.sh step <ID> --execute
    ```
-4. Invoke the next configured sub-CLI in read-only mode. The runner handles first calls, resume deltas, nonce framing, and the prompt byte cap.
-   ```bash
-   ./scripts/invoke.sh <ID> --participant "<SUB_CLI>" --role participant --mode read-only --task "<TASK>"
-   ```
-   - If a CLI fails (`can_degrade: true`), **report the exact error to the user and ask for confirmation** before running:
+   - For `step` and `invoke.sh`, use `--task` only for a short instruction written by the host, such as `--task "Respond to #42"`. Refer to external or participant text by transcript `#seq`. Keep that text in the transcript and out of `--task`, which is a trusted instruction field. Long tasks may be truncated to preserve space for transcript updates.
+3. Read `executed_turn` and `invocation` to see which turn was attempted and how it ended. Use `next_turn` and `suggested_command` for the next action. Handle any `REQUEST_TOOL` as the interactive host before continuing. When the host is next, use `record --count-call`, `snapshot --kind post_impl`, or `record-review` as appropriate. Replace `<VERDICT>` with `APPROVE`, `REQUEST_CHANGES`, or `REDESIGN` before running the review command. Repeat step 2 after the host action.
+4. On exit 2, read `invocation.error_type` in stdout JSON. On exit 1, read the command error in stderr JSON. For a paused session, inspect `status.sh <ID>` and resume after resolving the reported cause. After an interrupted call, use `meeting.sh recover <ID>`. Follow a long call from another terminal with `status.sh <ID> --watch`.
+   - If a CLI fails (`invocation.can_degrade: true`), **report the exact error to the user and ask for confirmation** before running:
      ```bash
      ./scripts/meeting.sh degrade <ID> --drop <codex|claude> --reason "<ERR>" --user-approved
      ```

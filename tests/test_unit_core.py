@@ -499,6 +499,26 @@ class UsageUnitTests(HermeticUnitTestCase):
         self.assertEqual(len(w1), 1)
         self.assertEqual(w2, [])
 
+    def test_call_warnings_exclude_unconfirmed_reservation(self) -> None:
+        for in_discussion in (True, False):
+            with self.subTest(in_discussion=in_discussion):
+                state = self._make_state(limits_override={"max_total_calls": 5, "max_discussion_calls": 5})
+                usage = state["usage"]
+                usage["total_calls_attempted"] = usage["discussion_calls_attempted"] = 4
+                state["active_call"] = {"pid": None, "reserved_in_discussion": in_discussion}
+
+                before = check_80pct_warnings(state, now_ts=1000.0)
+                self.assertEqual(len(before), 0 if in_discussion else 1)
+                self.assertEqual(usage["warnings_emitted"], [] if in_discussion else ["discussion_calls"])
+                self.assertEqual((usage["total_calls_attempted"], usage["discussion_calls_attempted"]), (4, 4))
+
+                state["active_call"]["pid"] = 12345
+                after = check_80pct_warnings(state, now_ts=1000.0)
+                self.assertEqual(len(after), 2 if in_discussion else 1)
+                self.assertTrue(all("4/5" in warning for warning in after))
+                self.assertEqual(usage["warnings_emitted"], ["discussion_calls", "total_calls"])
+                self.assertEqual(check_80pct_warnings(state, now_ts=1000.0), [])
+
     def test_usage_parsers_and_readonly_status(self) -> None:
         codex_cum = parse_codex_usage(
             [

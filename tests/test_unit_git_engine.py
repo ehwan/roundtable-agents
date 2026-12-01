@@ -6,6 +6,7 @@ import os
 import subprocess
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests._support import HermeticUnitTestCase, init_hermetic_git_repo
 
@@ -18,6 +19,7 @@ from lib.engine import (  # noqa: E402
     delete_session,
     display_text,
     init_session,
+    invoke_participant,
     moderator_check,
     override_limit,
     record_decision,
@@ -56,6 +58,7 @@ from lib.storage import (  # noqa: E402
     read_transcript,
     state_path,
 )
+from lib.usage import check_preflight_budgets  # noqa: E402
 
 
 class GitOpsUnitTests(HermeticUnitTestCase):
@@ -268,6 +271,78 @@ class EngineUnitTests(HermeticUnitTestCase):
             transition_phase(sid, "complete")
         self.assertIn("POST_REVIEW_DRIFT", str(ctx_drift.exception))
 
+    def test_invocation_exception_refunds_only_before_spawn_and_saves_bounded_task(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "spawn-repo")
+        sid = init_session(
+            repo=str(repo), title="Launch", agenda="Account only launched calls",
+            token_budgets={"codex": {"max_tokens": 500, "strict": True}},
+        )["session_id"]
+        task = "Respond to #1 " + "가" * 4000
+        baseline = read_json(state_path(sid))["usage"]
+        for spawned in (False, True):
+            with self.subTest(spawned=spawned):
+                def fail_runner(**kwargs):
+                    state = read_json(state_path(sid))
+                    call = state["active_call"]
+                    self.assertTrue(call["reserved_in_discussion"])
+                    self.assertIn(call["task"], kwargs["prompt_text"])
+                    self.assertLessEqual(len(call["task"].encode("utf-8")), 2048)
+                    self.assertTrue(call["task"].endswith("[TASK TRUNCATED]"))
+                    self.assertEqual(state["usage"]["total_calls_attempted"], 1)
+                    if spawned:
+                        kwargs["on_spawn"](12345)
+                    raise OSError("runner setup failed")
+
+                with mock.patch("lib.engine.run_sub_cli", side_effect=fail_runner):
+                    with self.assertRaisesRegex(OSError, "runner setup failed"):
+                        invoke_participant(sid, "codex", "participant", task=task)
+                state = read_json(state_path(sid))
+                self.assertIsNone(state["active_call"])
+                usage = state["usage"]
+                if spawned:
+                    self.assertEqual(usage["total_calls_attempted"], 1)
+                    self.assertEqual(usage["discussion_calls_attempted"], 1)
+                    participant = usage["participants"]["codex"]
+                    self.assertEqual((participant["attempts"], participant["failed"]), (1, 1))
+                    self.assertGreater(participant["prompt_bytes_sent"], 0)
+                    self.assertEqual(participant["tokens"]["unmeasured_calls"], 1)
+                    self.assertEqual(len(usage["recorded_invocation_ids"]), 1)
+                else:
+                    self.assertEqual(usage, baseline)
+                self.assertEqual(check_preflight_budgets(state, "codex", "discuss")["allowed"], not spawned)
+
+    def test_recovery_refunds_unconfirmed_reservation_once(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "unconfirmed-repo")
+        sid = init_session(
+            repo=str(repo), title="Recovery", agenda="Test unconfirmed spawn",
+            token_budgets={"codex": {"max_tokens": 500, "strict": True}},
+        )["session_id"]
+        state = read_json(state_path(sid))
+        baseline = read_json(state_path(sid))["usage"]
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                state["usage"]["total_calls_attempted"] = state["usage"]["discussion_calls_attempted"] = 1
+                state["usage"]["participants"]["codex"]["attempts"] = 1
+                state["active_call"] = {
+                    "invocation_id": f"inv-unconfirmed-{legacy}",
+                    "participant": "codex",
+                    "mode": "read-only",
+                    "pid": None,
+                    "host_pid": 99999999,
+                    "prompt_bytes": 300,
+                }
+                if not legacy:
+                    state["active_call"]["reserved_in_discussion"] = True
+                atomic_write_json(state_path(sid), state)
+                recovered = recover_session(sid)
+                self.assertFalse(recovered["in_progress"])
+                self.assertTrue(any("Refunded the reservation" in action for action in recovered["actions"]))
+                recover_session(sid)
+                final = read_json(state_path(sid))
+                self.assertIsNone(final["active_call"])
+                self.assertEqual(final["usage"], baseline)
+                self.assertTrue(check_preflight_budgets(final, "codex", "discuss")["allowed"])
+
     def test_crash_recovery_before_and_after_commit_is_idempotent(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "rec-repo")
         sid = init_session(repo=str(repo), title="Recovery", agenda="Test crash recovery", isolation="inplace")["session_id"]
@@ -295,6 +370,10 @@ class EngineUnitTests(HermeticUnitTestCase):
         self.assertIsNone(st_after_a["active_call"])
         self.assertEqual(st_after_a["participants"]["codex"]["cursor"], 0)
         self.assertEqual(st_after_a["participants"]["codex"]["knowledge_cursor"], 0)
+        failed_usage = st_after_a["usage"]["participants"]["codex"]
+        self.assertEqual(failed_usage["failed"], 1)
+        self.assertEqual(failed_usage["prompt_bytes_sent"], 100)
+        self.assertEqual(failed_usage["tokens"]["unmeasured_calls"], 1)
 
         # Case B: crash AFTER transcript commit -> recovery advances cursors and repeated recovery is idempotent
         append_transcript_entry(
@@ -316,7 +395,8 @@ class EngineUnitTests(HermeticUnitTestCase):
             "participant": "codex",
             "role": "participant",
             "mode": "read-only",
-            "pid": 99999999,
+            "pid": None,
+            "reserved_in_discussion": True,
             "host_pid": 99999998,
             "delivered_up_to_seq": 1,
             "delivered_knowledge_seq": 1,
@@ -331,6 +411,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         # Advances cursor only as far as delivered_up_to_seq (1) and knowledge_cursor to 1
         self.assertEqual(st_after_b1["participants"]["codex"]["cursor"], 1)
         self.assertEqual(st_after_b1["participants"]["codex"]["knowledge_cursor"], 1)
+        self.assertEqual(st_after_b1["usage"]["participants"]["codex"]["succeeded"], 1)
 
         # Running recover_session again produces zero duplicate transcript entries or usage counts
         recover_session(sid)

@@ -165,18 +165,25 @@ def check_80pct_warnings(state: dict[str, Any], now_ts: float | None = None) -> 
     warned = set(usage.get("warnings_emitted", []))
     new_warnings: list[str] = []
 
+    # A pending reservation protects the call limit but may still be refunded.
+    active_call = state.get("active_call") or {}
+    reserved_in_discussion = active_call.get("reserved_in_discussion")
+    pending = active_call.get("pid") is None and reserved_in_discussion is not None
+    total_calls = usage["total_calls_attempted"] - int(pending)
+    discussion_calls = usage["discussion_calls_attempted"] - int(pending and reserved_in_discussion)
+
     checks = [
         (
             "total_calls",
-            usage["total_calls_attempted"],
+            total_calls,
             limits["max_total_calls"],
-            f"전체 호출 80% 도달 ({usage['total_calls_attempted']}/{limits['max_total_calls']})",
+            f"전체 호출 80% 도달 ({total_calls}/{limits['max_total_calls']})",
         ),
         (
             "discussion_calls",
-            usage["discussion_calls_attempted"],
+            discussion_calls,
             limits["max_discussion_calls"],
-            f"토론 호출 80% 도달 ({usage['discussion_calls_attempted']}/{limits['max_discussion_calls']})",
+            f"토론 호출 80% 도달 ({discussion_calls}/{limits['max_discussion_calls']})",
         ),
         (
             "moderator_checks",

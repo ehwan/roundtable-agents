@@ -2319,6 +2319,83 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertIn("claude-sonnet-4-5", self._get_calls("claude")[0]["args"])
 
 
+    def test_step_refunds_launch_failures_and_counts_a_spawned_failure(self) -> None:
+        repo = _init_git_repo(self.tmp / "launch-accounting")
+        sid = self._json(self.meeting_sh, [
+            "init", "--repo", str(repo), "--title", "Launch accounting", "--agenda", "Check spawn boundary",
+            "--host", "agy", "--participants", "agy,codex", "--max-total-calls", "5",
+            "--max-discussion-calls", "5", "--token-budget", "codex:1000:strict",
+        ])["session_id"]
+        for attempt in range(3):
+            self._json(self.meeting_sh, [
+                "record", sid, "--speaker", "agy", "--role", "participant", "--type", "PROPOSE",
+                "--summary", f"Discussion point {attempt + 1}", "--content", "Check launch", "--count-call",
+            ])
+        state_path = self.state_dir / "sessions" / sid / "state.json"
+        baseline = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(baseline["usage"]["total_calls_attempted"], 3)
+
+        missing = self.bin_dir / "missing-cli"
+        bad_interpreter = self.bin_dir / "bad-interpreter"
+        bad_interpreter.write_text(f"#!{self.bin_dir / 'missing-interpreter'}\n", encoding="utf-8")
+        bad_interpreter.chmod(0o755)
+        for binary, expected_message in (
+            (missing, "binary not found"),
+            (bad_interpreter, "Could not start codex"),
+        ):
+            with self.subTest(binary=binary.name):
+                env = dict(self.env, ROUNDTABLE_CODEX_BIN=str(binary))
+                rc, out, err = self._run(self.meeting_sh, ["step", sid, "--execute"], expect_ok=False, env=env)
+                self.assertEqual((rc, err), (2, ""))
+                step = json.loads(out)
+                invocation = step["invocation"]
+                self.assertTrue(step["executed"])
+                self.assertEqual(step["executed_turn"], {"speaker": "codex", "role": "participant", "mode": "read-only"})
+                self.assertEqual(invocation["error_type"], "CLI_UNAVAILABLE")
+                self.assertIn(expected_message, invocation["error_message"])
+                self.assertTrue(Path(invocation["log_file"]).is_file())
+                self.assertEqual(step["status"], "paused")
+                self.assertEqual(step["next_turn"]["next_speaker"], "user")
+                self.assertEqual(step["suggested_command"], f"./scripts/status.sh {sid}")
+
+                next_step = self._json(self.meeting_sh, ["step", sid, "--execute"])
+                self.assertFalse(next_step["executed"])
+                self.assertIsNone(next_step["executed_turn"])
+                after = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertIsNone(after["active_call"])
+                self.assertEqual(after["participants"]["codex"]["cursor"], baseline["participants"]["codex"]["cursor"])
+                for key in ("total_calls_attempted", "discussion_calls_attempted", "warnings_emitted", "recorded_invocation_ids"):
+                    self.assertEqual(after["usage"][key], baseline["usage"][key])
+                self.assertEqual(after["usage"]["participants"]["codex"], baseline["usage"]["participants"]["codex"])
+                self._json(self.meeting_sh, ["resume", sid])
+
+        # The same error reported by a child that actually started must still count once.
+        self._set_script("codex", [{"exit_code": 127, "stderr": "child dependency not found"}])
+        rc, out, err = self._run(self.meeting_sh, ["step", sid, "--execute"], expect_ok=False)
+        self.assertEqual((rc, err), (2, ""))
+        invocation = json.loads(out)["invocation"]
+        self.assertEqual(invocation["error_type"], "CLI_UNAVAILABLE")
+        self.assertEqual(len(invocation["warnings"]), 2)
+        self.assertEqual(len(self._get_calls("codex")), 1)
+        after = json.loads(state_path.read_text(encoding="utf-8"))
+        usage = after["usage"]
+        self.assertIsNone(after["active_call"])
+        self.assertEqual((usage["total_calls_attempted"], usage["discussion_calls_attempted"]), (4, 4))
+        self.assertEqual(usage["recorded_invocation_ids"].count(invocation["invocation_id"]), 1)
+        self.assertEqual(usage["warnings_emitted"], ["discussion_calls", "total_calls"])
+        codex = usage["participants"]["codex"]
+        self.assertEqual((codex["attempts"], codex["failed"], codex["retries"]), (1, 1, 0))
+        self.assertGreater(codex["prompt_bytes_sent"], 0)
+        self.assertEqual(codex["tokens"]["unmeasured_calls"], 1)
+
+        self._json(self.meeting_sh, ["resume", sid])
+        rc, out, err = self._run(self.meeting_sh, ["step", sid, "--execute"], expect_ok=False)
+        self.assertEqual((rc, err), (2, ""))
+        invocation = json.loads(out)["invocation"]
+        self.assertEqual(invocation["error_type"], "BUDGET_EXHAUSTED")
+        self.assertIn("TOKEN_BUDGET_UNMEASURED", invocation["error_message"])
+        self.assertEqual(len(self._get_calls("codex")), 1)
+
     def test_codex_and_claude_hosts_can_each_implement_or_review(self) -> None:
         for host, sub_cli in (("codex", "claude"), ("claude", "codex")):
             for host_implements in (True, False):
@@ -2349,8 +2426,10 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                     step = self._json(self.meeting_sh, ["step", sid, "--execute"])
                     self.assertTrue(step["executed"])
                     self.assertEqual(step["invocation"]["participant"], sub_cli)
+                    self.assertEqual(step["executed_turn"], {"speaker": sub_cli, "role": "participant", "mode": "read-only"})
                     self.assertEqual(step["next_turn"]["next_speaker"], host)
                     self.assertEqual(step["next_turn"]["role"], "host")
+                    self.assertIn(f" --speaker {host} ", step["suggested_command"])
                     prompt = Path(self._get_calls(sub_cli)[0]["prompt_file"]).read_text()
                     self.assertIn(f"HOST: {host} | ACTIVE PARTICIPANTS: codex,claude", prompt)
 
@@ -2417,6 +2496,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                         step = self._json(self.meeting_sh, ["step", sid, "--execute"])
                         self.assertFalse(step["executed"])
                         self.assertIn(f"record-review {sid} --reviewer {host} ", step["suggested_command"])
+                        self.assertIn("--verdict <VERDICT>", step["suggested_command"])
                         self.assertIn(f"--snapshot-id {snap}", step["suggested_command"])
                         self._json(self.meeting_sh, [
                             "record-review", sid, "--reviewer", host, "--verdict", "APPROVE",

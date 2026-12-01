@@ -565,12 +565,12 @@ def run_sub_cli(
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Execute Codex or Claude CLI cleanly with timeout, process-group cleanup, and strict validation."""
-    binary = resolve_cli_binary(participant)
-    if not binary:
+    def unavailable(message: str) -> dict[str, Any]:
         return {
             "ok": False,
+            "spawned": False,
             "error_type": "CLI_UNAVAILABLE",
-            "error_message": f"{participant} binary not found on PATH",
+            "error_message": message,
             "returncode": 127,
             "elapsed_seconds": 0.0,
             "native_session_id": native_session_id,
@@ -578,16 +578,20 @@ def run_sub_cli(
             "usage": None,
         }
 
+    binary = resolve_cli_binary(participant)
+    if not binary:
+        return unavailable(f"{participant} binary not found on PATH")
+
     schema_path = get_skill_dir() / "schemas" / "speech_act.schema.json"
     tmp_last_msg: Path | None = None
-    if participant == "codex":
-        fd, name = tempfile.mkstemp(prefix="rt-codex-last-", suffix=".json")
-        os.close(fd)
-        os.chmod(name, 0o600)
-        tmp_last_msg = Path(name)
-
     started = time.monotonic()
     try:
+        if participant == "codex":
+            fd, name = tempfile.mkstemp(prefix="rt-codex-last-", suffix=".json")
+            tmp_last_msg = Path(name)
+            os.close(fd)
+            os.chmod(name, 0o600)
+
         cmd, cwd = build_cli_command(
             participant=participant,
             binary=binary,
@@ -610,15 +614,18 @@ def run_sub_cli(
         env["ROUNDTABLE_SUBCLI"] = "1"
         env["ROUNDTABLE_PARTICIPANT"] = participant
 
-        proc = subprocess.Popen(
-            cmd,
-            cwd=cwd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            start_new_session=True,
-        )
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return unavailable(f"Could not start {participant}: {redact_secrets(str(exc))}")
         if on_spawn is not None:
             try:
                 on_spawn(proc.pid)
@@ -655,6 +662,7 @@ def run_sub_cli(
             )
             return {
                 "ok": False,
+                "spawned": True,
                 "error_type": "TIMEOUT" if timed_out else "OUTPUT_LIMIT_EXCEEDED",
                 "error_message": detail,
                 "returncode": -1,
@@ -698,6 +706,7 @@ def run_sub_cli(
             err_type = classify_cli_error(proc.returncode, diag_text, "")
             return {
                 "ok": False,
+                "spawned": True,
                 "error_type": err_type,
                 "error_message": redact_secrets(err_detail[:1024]),
                 "returncode": proc.returncode,
@@ -712,6 +721,7 @@ def run_sub_cli(
         if speech_act is None:
             return {
                 "ok": False,
+                "spawned": True,
                 "error_type": "INVALID_JSON",
                 "error_message": f"{participant} returned non-JSON or empty structured response",
                 "returncode": proc.returncode,
@@ -726,6 +736,7 @@ def run_sub_cli(
         if not valid:
             return {
                 "ok": False,
+                "spawned": True,
                 "error_type": "SCHEMA_VALIDATION_FAILED",
                 "error_message": "; ".join(val_errors),
                 "returncode": proc.returncode,
@@ -738,6 +749,7 @@ def run_sub_cli(
 
         return {
             "ok": True,
+            "spawned": True,
             "error_type": None,
             "error_message": None,
             "returncode": proc.returncode,

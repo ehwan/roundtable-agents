@@ -1953,6 +1953,15 @@ def pause_session(session_id: str, reason: str = "사용자 일시 중지") -> d
     return transition_phase(session_id, "paused", reason=reason)
 
 
+def _refund_reserved_attempt(state: dict[str, Any], active_call: dict[str, Any]) -> None:
+    usage = state["usage"]
+    usage["total_calls_attempted"] -= 1
+    # Legacy reservations lack the flag. Phase transitions already require clearing active_call.
+    if active_call.get("reserved_in_discussion", state["phase"] == "discuss"):
+        usage["discussion_calls_attempted"] -= 1
+    usage["participants"][active_call["participant"]]["attempts"] -= 1
+
+
 def recover_session(session_id: str) -> dict[str, Any]:
     """Repair torn JSONL tail, reconcile interrupted active_call without duplicate commit/count, check drift (A07, A14)."""
     with session_lock(session_id):
@@ -2091,17 +2100,21 @@ def recover_session(session_id: str) -> dict[str, Any]:
                     f"Reconciled already-committed invocation {inv_id} (#{matched['seq']}) without duplicate commit or usage"
                 )
             else:
-                # Call crashed before committing response: do NOT advance cursor!
-                elapsed = max(0.0, time.time() - float(ac.get("started_epoch", time.time())))
-                record_call_usage(
-                    state,
-                    invocation_id=inv_id,
-                    participant=participant,
-                    succeeded=False,
-                    elapsed_seconds=elapsed,
-                    prompt_bytes=int(ac.get("prompt_bytes", 0)),
-                    token_report=None,
-                )
+                if pid is None:
+                    _refund_reserved_attempt(state, ac)
+                    note = "Spawn was unconfirmed. Refunded the reservation and preserved the cursor."
+                else:
+                    elapsed = max(0.0, time.time() - float(ac.get("started_epoch", time.time())))
+                    record_call_usage(
+                        state,
+                        invocation_id=inv_id,
+                        participant=participant,
+                        succeeded=False,
+                        elapsed_seconds=elapsed,
+                        prompt_bytes=int(ac.get("prompt_bytes", 0)),
+                        token_report=None,
+                    )
+                    note = "Process terminated before committing transcript entry. Preserved the cursor."
                 write_diagnostic_log(
                     session_id,
                     "interrupted-call",
@@ -2110,12 +2123,11 @@ def recover_session(session_id: str) -> dict[str, Any]:
                         "participant": participant,
                         "mode": ac.get("mode"),
                         "pid": pid,
-                        "note": "Process terminated before committing transcript entry; cursor preserved.",
+                        "spawn_unconfirmed": pid is None,
+                        "note": note,
                     },
                 )
-                actions.append(
-                    f"Marked interrupted invocation {inv_id} ({participant}) as failed; cursor preserved at {state['participants'][participant]['cursor']}"
-                )
+                actions.append(f"Interrupted invocation {inv_id} ({participant}). {note}")
 
                 # If interrupted write call modified working tree, hold writes for user inspection!
                 if ac.get("mode") == "write" and Path(active_root).is_dir():
@@ -2526,7 +2538,7 @@ def invoke_participant(
         raise RuntimeError(f"PERMISSION_DENIED: role={role} must run in read-only mode")
 
     retry_count = 0
-    last_error: dict[str, Any] | None = None
+    warnings: list[str] = []
 
     while True:
         # Phase 1: pre-flight validation, prompt assembly, and pre-call attempt registration
@@ -2612,6 +2624,7 @@ def invoke_participant(
                     "error_type": "BUDGET_EXHAUSTED",
                     "error_message": reason,
                     "preflight": preflight,
+                    "warnings": warnings,
                 }
 
             handoff = _build_handoff_for_invocation(session_id, state, role, snapshot_id)
@@ -2650,8 +2663,9 @@ def invoke_participant(
                 }
 
             inv_id = f"inv-{uuid.uuid4().hex[:12]}"
+            reserved_in_discussion = state["phase"] == "discuss"
             state["usage"]["total_calls_attempted"] += 1
-            if state["phase"] == "discuss":
+            if reserved_in_discussion:
                 state["usage"]["discussion_calls_attempted"] += 1
             state["usage"]["participants"][participant]["attempts"] += 1
 
@@ -2668,12 +2682,13 @@ def invoke_participant(
                 "participant": participant,
                 "role": role,
                 "mode": mode,
-                "task": task or role,
+                "task": prompt_pkg["task"] or role,
                 "work_root": active_root,
                 "started_at": utc_now(),
                 "started_epoch": unix_now(),
                 "host_pid": os.getpid(),
                 "pid": None,
+                "reserved_in_discussion": reserved_in_discussion,
                 "prompt_bytes": prompt_pkg["prompt_bytes"],
                 "upper_seq": prompt_pkg["upper_seq"],
                 "delivered_up_to_seq": prompt_pkg["delivered_up_to_seq"],
@@ -2681,11 +2696,14 @@ def invoke_participant(
                 "truncated_remaining": prompt_pkg["truncated_remaining"],
                 "pre_turn_snapshot_id": pre_turn_snapshot["snapshot_id"] if pre_turn_snapshot else None,
             }
-            pre_warnings = check_80pct_warnings(state)
             _save_state(session_id, state)
 
         # Phase 2: spawn sub-CLI outside session lock so read-only status.sh works mid-call!
+        spawn_confirmed = False
+
         def _record_pid(pid: int) -> None:
+            nonlocal spawn_confirmed
+            spawn_confirmed = True
             with session_lock(session_id):
                 st = _load_state(session_id)
                 ac_now = st.get("active_call")
@@ -2726,28 +2744,31 @@ def invoke_participant(
                 on_spawn=_record_pid,
                 on_event=_record_activity,
             )
-        except BaseException as spawn_exc:
+        except BaseException:
             # Clean up active_call and lock PID ONLY if we still own inv_id!
             with session_lock(session_id):
                 st_cleanup = _load_state(session_id)
                 ac_cleanup = st_cleanup.get("active_call")
                 if ac_cleanup and ac_cleanup.get("invocation_id") == inv_id:
                     st_cleanup["active_call"] = None
-                    record_call_usage(
-                        st_cleanup,
-                        invocation_id=inv_id,
-                        participant=participant,
-                        succeeded=False,
-                        elapsed_seconds=0.0,
-                        prompt_bytes=prompt_pkg["prompt_bytes"],
-                        token_report=None,
-                        native_session_id=native_sid,
-                        is_retry=(retry_count > 0),
-                    )
+                    if spawn_confirmed:
+                        record_call_usage(
+                            st_cleanup,
+                            invocation_id=inv_id,
+                            participant=participant,
+                            succeeded=False,
+                            elapsed_seconds=0.0,
+                            prompt_bytes=prompt_pkg["prompt_bytes"],
+                            token_report=None,
+                            native_session_id=native_sid,
+                            is_retry=(retry_count > 0),
+                        )
+                    else:
+                        _refund_reserved_attempt(st_cleanup, ac_cleanup)
                     _save_state(session_id, st_cleanup)
                     if mode == "write":
                         update_worktree_lock_pid(active_root, session_id, None, None, expected_invocation_id=inv_id)
-            raise spawn_exc
+            raise
 
         # Phase 3: validate ownership & post-conditions, commit transcript FIRST, then update state atomically
         with session_lock(session_id):
@@ -2812,6 +2833,7 @@ def invoke_participant(
                         state["status"] = "paused"
                         state["halt_reason"] = str(exc)
                         pause_clock(state)
+                    warnings.extend(check_80pct_warnings(state))
                     _save_state(session_id, state)
                     return {
                         "ok": False,
@@ -2819,10 +2841,12 @@ def invoke_participant(
                         "participant": participant,
                         "error_type": "POLICY_VALIDATION_FAILED",
                         "error_message": str(exc),
+                        "task_truncated": prompt_pkg["task_truncated"],
                         "path_violations": path_violations,
                         "cursor": state["participants"][participant]["cursor"],
                         "status": state["status"],
                         "halt_reason": state.get("halt_reason"),
+                        "warnings": warnings,
                     }
 
                 entry_payload: dict[str, Any] = {
@@ -2891,7 +2915,7 @@ def invoke_participant(
                 _apply_speech_act_effects(session_id, state, committed)
                 state["active_call"] = None
 
-                post_warnings = pre_warnings + check_80pct_warnings(state)
+                warnings.extend(check_80pct_warnings(state))
 
                 if path_violations:
                     state["status"] = "paused"
@@ -2904,11 +2928,11 @@ def invoke_participant(
                 if tb:
                     spent = get_participant_total_tokens(state["usage"]["participants"][participant])
                     if spent >= int(tb["max_tokens"]):
-                        post_warnings.append(
+                        warnings.append(
                             f"{participant} 토큰 예산 도달 ({spent:,}/{int(tb['max_tokens']):,}) — 다음 호출 중단 예정"
                         )
                     elif tb.get("strict") and state["usage"]["participants"][participant]["tokens"]["unmeasured_calls"] > 0:
-                        post_warnings.append(
+                        warnings.append(
                             f"{participant} 필수 토큰 예산 설정 상태에서 미측정 호출 발생 — 다음 자동 호출 보류 예정"
                         )
 
@@ -2922,26 +2946,32 @@ def invoke_participant(
                     "knowledge_cursor": p_state["knowledge_cursor"],
                     "delivered_up_to_seq": prompt_pkg["delivered_up_to_seq"],
                     "truncated_remaining": prompt_pkg["truncated_remaining"],
+                    "task_truncated": prompt_pkg["task_truncated"],
                     "entry": committed,
                     "path_violations": path_violations,
-                    "warnings": post_warnings,
+                    "warnings": warnings,
                     "usage": state["usage"]["participants"][participant],
                 }
 
             # Failure path: never advance cursor, never commit normal speech act!
             err_type = result.get("error_type") or "CLI_ERROR"
             err_msg = result.get("error_message") or "Unknown CLI error"
-            record_call_usage(
-                state,
-                invocation_id=inv_id,
-                participant=participant,
-                succeeded=False,
-                elapsed_seconds=result.get("elapsed_seconds", 0.0),
-                prompt_bytes=prompt_pkg["prompt_bytes"],
-                token_report=result.get("usage"),
-                native_session_id=native_sid,
-                is_retry=(retry_count > 0),
-            )
+            spawned = result.get("spawned") is not False
+            if spawned:
+                record_call_usage(
+                    state,
+                    invocation_id=inv_id,
+                    participant=participant,
+                    succeeded=False,
+                    elapsed_seconds=result.get("elapsed_seconds", 0.0),
+                    prompt_bytes=prompt_pkg["prompt_bytes"],
+                    token_report=result.get("usage"),
+                    native_session_id=native_sid,
+                    is_retry=(retry_count > 0),
+                )
+            else:
+                _refund_reserved_attempt(state, ac_now)
+                err_msg += ". Check the CLI installation, PATH, and sandbox permissions before resuming."
             log_path = write_diagnostic_log(
                 session_id,
                 f"invoke-error-{participant}",
@@ -2957,6 +2987,8 @@ def invoke_participant(
                 },
             )
             state["active_call"] = None
+            if spawned:
+                warnings.extend(check_80pct_warnings(state))
 
             if err_type == "SESSION_NOT_FOUND":
                 state["participants"][participant]["needs_recovery"] = True
@@ -2991,6 +3023,7 @@ def invoke_participant(
                 "participant": participant,
                 "error_type": err_type,
                 "error_message": err_msg,
+                "task_truncated": prompt_pkg["task_truncated"],
                 "cursor": state["participants"][participant]["cursor"],
                 "needs_recovery": state["participants"][participant].get("needs_recovery", False),
                 "can_degrade": can_degrade,
@@ -3003,6 +3036,7 @@ def invoke_participant(
                 "log_file": str(log_path),
                 "status": state["status"],
                 "halt_reason": state.get("halt_reason"),
+                "warnings": warnings,
             }
 
             # Transient read-only retry (at most max_readonly_retries, default 1)
@@ -3273,60 +3307,83 @@ def cleanup_worktree(
         return {"cleanup": res, "entry": committed}
 
 
+def _step_sub_cli_turn(status: dict[str, Any]) -> dict[str, str] | None:
+    if status["status"] != "active" or status.get("active_call"):
+        return None
+    turn = status["next_turn"] or {}
+    speaker = turn.get("next_speaker")
+    if speaker == status["host"] or speaker not in SUB_CLIS or speaker not in status["active_participants"]:
+        return None
+    role = turn.get("role") or "participant"
+    mode = "write" if status["phase"] == "implement" and role == "implementer" else "read-only"
+    return {"speaker": speaker, "role": role, "mode": mode}
+
+
+def _suggest_command(session_id: str, status: dict[str, Any]) -> str | None:
+    status_command = f"./scripts/status.sh {session_id}"
+    if status["status"] == "paused" or status.get("active_call"):
+        return status_command
+    if status["status"] != "active":
+        return None
+
+    turn = status["next_turn"] or {}
+    speaker = turn.get("next_speaker")
+    role = turn.get("role") or "participant"
+    phase = status["phase"]
+    host = status["host"]
+    if speaker == host:
+        if phase == "implement" and role == "implementer":
+            return f"./scripts/meeting.sh snapshot {session_id} --kind post_impl"
+        if phase == "review" and role == "reviewer":
+            target_snap = (
+                (read_json(state_path(session_id)).get("review") or {}).get("target_snapshot_id")
+                or "<SNAPSHOT_ID>"
+            )
+            return (
+                f"./scripts/meeting.sh record-review {session_id} --reviewer {host} "
+                f"--verdict <VERDICT> --snapshot-id {target_snap} --summary '...' --content '...'"
+            )
+        return (
+            f"./scripts/meeting.sh record {session_id} --speaker {host} --role {role} "
+            "--type PROPOSE --summary '...' --content '...' --count-call"
+        )
+
+    sub_cli_turn = _step_sub_cli_turn(status)
+    if sub_cli_turn:
+        return (
+            f"./scripts/invoke.sh {session_id} --participant {speaker} --role {role} "
+            f"--mode {sub_cli_turn['mode']}"
+        )
+    return status_command if speaker == "user" else None
+
+
 def step_session(
     session_id: str,
     execute: bool = False,
     task: str = "",
 ) -> dict[str, Any]:
-    """Unified host step helper: compute next turn, status summary, and optionally run the next sub-CLI turn."""
+    """Inspect the next turn or run it and suggest what to do with the resulting state."""
     st = get_status(session_id)
-    nxt = st["next_turn"] or {}
-    speaker = nxt.get("next_speaker")
-    role = nxt.get("role") or "participant"
-    phase = st["phase"]
-    mode = "write" if (phase == "implement" and role == "implementer") else "read-only"
-
-    suggested_cmd: str | None = None
-    host = st["host"]
-    invoke_next = speaker != host and speaker in SUB_CLIS and speaker in st["active_participants"]
-    if speaker == host:
-        if phase == "implement" and role == "implementer":
-            suggested_cmd = f"./scripts/meeting.sh snapshot {session_id} --kind post_impl"
-        elif phase == "review" and role == "reviewer":
-            target_snap = (
-                (read_json(state_path(session_id)).get("review") or {}).get("target_snapshot_id")
-                or "<SNAPSHOT_ID>"
-            )
-            suggested_cmd = (
-                f"./scripts/meeting.sh record-review {session_id} --reviewer {host} "
-                f"--verdict APPROVE --snapshot-id {target_snap} --summary '...' --content '...'"
-            )
-        else:
-            suggested_cmd = f"./scripts/meeting.sh record {session_id} --speaker {host} --role {role} --type PROPOSE --summary '...' --content '...' --count-call"
-    elif invoke_next:
-        suggested_cmd = f"./scripts/invoke.sh {session_id} --participant {speaker} --role {role} --mode {mode}"
-    elif speaker == "user":
-        suggested_cmd = f"./scripts/status.sh {session_id}"
-
+    executed_turn = _step_sub_cli_turn(st) if execute else None
     invocation_res = None
-    if execute and invoke_next:
+    if executed_turn:
         invocation_res = invoke_participant(
             session_id=session_id,
-            participant=speaker,
-            role=role,
-            mode=mode,
+            participant=executed_turn["speaker"],
+            role=executed_turn["role"],
+            mode=executed_turn["mode"],
             task=task,
         )
         st = get_status(session_id)
-        nxt = st["next_turn"] or {}
 
     return {
         "session_id": session_id,
         "phase": st["phase"],
         "status": st["status"],
-        "next_turn": nxt,
-        "suggested_command": suggested_cmd,
-        "executed": invocation_res is not None,
+        "next_turn": st["next_turn"] or {},
+        "suggested_command": _suggest_command(session_id, st),
+        "executed": executed_turn is not None,
+        "executed_turn": executed_turn,
         "invocation": invocation_res,
         "status_summary": st["formatted"],
     }

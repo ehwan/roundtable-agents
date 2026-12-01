@@ -132,6 +132,18 @@ class RoundtableDocumentationTests(unittest.TestCase):
             for recipe in ("review", "plan", "brainstorm"):
                 self.assertIn(f"`{recipe}`", doc)
 
+    def test_step_workflow_and_task_contract_are_documented(self) -> None:
+        skill_md = (WORKSPACE_ROOT / "roundtable" / "SKILL.md").read_text(encoding="utf-8")
+        commands_md = (WORKSPACE_ROOT / "docs" / "commands.md").read_text(encoding="utf-8")
+        discussion = skill_md.split("### 2. Run Dynamic Discussion", 1)[1].split("### 3.", 1)[0]
+        step_reference = commands_md.split("### `meeting.sh step`", 1)[1].split("\n### ", 1)[0]
+        self.assertIn("./scripts/meeting.sh step <ID> --execute", discussion)
+        self.assertIn("trusted instruction", discussion)
+        for document in (discussion, step_reference):
+            for term in ("--task", "#seq", "executed_turn", "suggested_command", "<VERDICT>",
+                         "invocation.error_type", "exit 2", "stderr JSON", "--watch", "REQUEST_TOOL"):
+                self.assertIn(term, document)
+
 
 if __name__ == "__main__":
     unittest.main()
