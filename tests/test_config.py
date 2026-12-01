@@ -789,18 +789,70 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self.assertEqual(preview.returncode, 0, preview.stderr)
         setup = json.loads(preview.stdout)
         self.assertEqual(setup["recipe"], "brainstorm")
+        self.assertEqual(setup["recipe_overrides"], ["defaults.profile", "defaults.mode"])
+        self.assertEqual(setup["durable_setup_keys"], ["defaults.profile", "defaults.language"])
+        self.assertIn("apply to this meeting only", setup["persistence_note"])
+        self.assertIn("all future plain meetings", setup["persistence_note"])
         self.assertEqual(setup["settings"]["defaults.mode"]["value"], "discuss")
         self.assertEqual(setup["settings"]["defaults.mode"]["source"], "recipe")
         self.assertEqual(setup["settings"]["defaults.profile"]["value"], "fast")
         self.assertEqual(setup["settings"]["defaults.profile"]["source"], "recipe")
         self.assertEqual(setup["settings"]["defaults.language"]["value"], "en")
         self.assertEqual(setup["settings"]["defaults.language"]["source"], "repo")
+        self.assertEqual(setup["base_settings"]["defaults.profile"], {"value": "deep", "source": "user"})
+        self.assertEqual(setup["base_settings"]["defaults.mode"], {"value": "full", "source": "repo"})
+        self.assertEqual(setup["base_settings"]["defaults.language"], {"value": "en", "source": "repo"})
+        self.assertEqual(setup["base_settings"]["defaults.isolation"], {"value": None, "source": "default"})
         self.assertEqual(setup["repo_skipped"][0]["key"], "defaults.isolation")
+        self.assertEqual(
+            repo_config.read_text(encoding="utf-8"),
+            '[defaults]\nmode = "full"\nlanguage = "en"\nisolation = "inplace"\n',
+        )
+
+        # Without a recipe, base_settings matches settings and recipe_overrides is empty
+        plain_preview = self._run_config(repo, "show", "--setup", "--json")
+        self.assertEqual(plain_preview.returncode, 0, plain_preview.stderr)
+        plain_setup = json.loads(plain_preview.stdout)
+        self.assertIsNone(plain_setup["recipe"])
+        self.assertEqual(plain_setup["recipe_overrides"], [])
+        self.assertIn("all future plain meetings", plain_setup["persistence_note"])
+        for key, entry in plain_setup["settings"].items():
+            self.assertEqual(
+                plain_setup["base_settings"][key],
+                {"value": entry["value"], "source": entry["source"]},
+            )
+
+        # --no-repo-config and --trust-repo-config apply identically to settings and base_settings
+        no_repo = self._run_config(repo, "show", "--setup", "--recipe", "brainstorm", "--no-repo-config", "--json")
+        self.assertEqual(no_repo.returncode, 0, no_repo.stderr)
+        no_repo_setup = json.loads(no_repo.stdout)
+        self.assertEqual(no_repo_setup["settings"]["defaults.language"]["value"], "ko")
+        self.assertEqual(no_repo_setup["base_settings"]["defaults.language"], {"value": "ko", "source": "user"})
+        self.assertEqual(no_repo_setup["base_settings"]["defaults.mode"], {"value": "full", "source": "user"})
+
+        trusted_bs = self._run_config(repo, "show", "--setup", "--recipe", "brainstorm", "--trust-repo-config", "--json")
+        self.assertEqual(trusted_bs.returncode, 0, trusted_bs.stderr)
+        trusted_setup = json.loads(trusted_bs.stdout)
+        self.assertEqual(trusted_setup["settings"]["defaults.isolation"]["value"], "inplace")
+        self.assertEqual(trusted_setup["base_settings"]["defaults.isolation"], {"value": "inplace", "source": "repo"})
 
         text_preview = self._run_config(repo, "show", "--setup", "--recipe", "brainstorm")
         self.assertEqual(text_preview.returncode, 0, text_preview.stderr)
         self.assertIn("Recipe      : brainstorm", text_preview.stdout)
         self.assertIn("[recipe]", text_preview.stdout)
+        self.assertIn("Recipe 'brainstorm' overrides apply to this meeting only", text_preview.stdout)
+        self.assertIn("Inherited defaults for future plain meetings:", text_preview.stdout)
+        self.assertIn("defaults.profile=deep [user]", text_preview.stdout)
+        self.assertIn("defaults.mode=full [repo]", text_preview.stdout)
+        self.assertIn(
+            "Warning: Saving settings to .roundtable.toml applies to all future plain meetings in this repository.",
+            text_preview.stdout,
+        )
+
+        # Recipes are invocation-only and can never be persisted via config set
+        bad_set = self._run_config(repo, "set", "recipe", "brainstorm", "--repo", str(repo))
+        self.assertNotEqual(bad_set.returncode, 0)
+        self.assertIn("Unknown configuration key", bad_set.stderr)
 
         # Explicit CLI flags beat --recipe in resolve_effective_config and meeting init
         resolved = resolve_effective_config(

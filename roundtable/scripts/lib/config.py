@@ -1302,10 +1302,14 @@ def resolve_effective_config(
                 values[opt.key] = validate_config_entry(opt.key, env_val)
                 sources[opt.key] = "env"
 
+    base_values = dict(values)
+    base_sources = dict(sources)
+    recipe_overrides: list[str] = []
     if validated_recipe is not None:
         for key, val in RECIPE_DEFINITIONS[validated_recipe]["overrides"].items():
             values[key] = validate_config_entry(key, val)
             sources[key] = "recipe"
+            recipe_overrides.append(key)
 
     for key, val in (cli_overrides or {}).items():
         if val is None:
@@ -1370,8 +1374,11 @@ def resolve_effective_config(
 
     return {
         "recipe": validated_recipe,
+        "recipe_overrides": recipe_overrides,
         "values": values,
         "sources": sources,
+        "base_values": base_values,
+        "base_sources": base_sources,
         "effective_limits": effective_limits,
         "limit_sources": limit_sources,
         "resolved_state_dir": resolved_state_dir,

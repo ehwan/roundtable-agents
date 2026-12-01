@@ -183,6 +183,24 @@ class RoundtableDocumentationTests(unittest.TestCase):
         for term in ("closing_recommendation", "remediation_hint", "meeting.sh recover <ID>", "executed: false"):
             self.assertIn(term, step_reference)
 
+    def test_first_meeting_setup_and_recipe_persistence_policy_are_documented(self) -> None:
+        skill_md = (WORKSPACE_ROOT / "roundtable" / "SKILL.md").read_text(encoding="utf-8")
+        commands_md = (WORKSPACE_ROOT / "docs" / "commands.md").read_text(encoding="utf-8")
+        setup_section = skill_md.split("### 0. First-Meeting Setup", 1)[1].split("### 1.", 1)[0]
+        for term in (
+            "recipe_overrides",
+            "base_settings",
+            "durable_setup_keys",
+            "persistence_note",
+            "all future plain meetings",
+            "defaults.profile",
+            "defaults.language",
+            "invocation-only",
+        ):
+            self.assertIn(term, setup_section)
+            self.assertIn(term, commands_md)
+        self.assertIn("Never copy `recipe`-sourced", setup_section)
+
 
 if __name__ == "__main__":
     unittest.main()

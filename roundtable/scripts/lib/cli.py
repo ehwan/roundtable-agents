@@ -74,6 +74,11 @@ SETUP_CONFIG_KEYS = (
     "defaults.isolation",
 )
 
+DURABLE_SETUP_KEYS = (
+    "defaults.profile",
+    "defaults.language",
+)
+
 
 def _parse_participant_models(specs: list[str] | None) -> dict[str, str]:
     out: dict[str, str] = {}
@@ -814,10 +819,29 @@ def main(argv: list[str] | None = None) -> int:
                         with scoped_repo_root(repo_root):
                             validate_configured_state_root(repo_root)
                             first_run = not list_sessions(repo_root)
+                        setup_recipe_overrides = [
+                            key for key in SETUP_CONFIG_KEYS if key in resolved["recipe_overrides"]
+                        ]
+                        if resolved["recipe"]:
+                            override_label = ", ".join(setup_recipe_overrides) or "none"
+                            persistence_note = (
+                                f"Recipe '{resolved['recipe']}' overrides ({override_label}) apply to this meeting only. "
+                                "Saving settings to .roundtable.toml changes defaults for all future plain meetings in "
+                                "this repository; do not save recipe-sourced values unless the user explicitly asks to "
+                                "change future defaults."
+                            )
+                        else:
+                            persistence_note = (
+                                "Saving settings to .roundtable.toml changes defaults for all future plain meetings in "
+                                "this repository (not just this meeting)."
+                            )
                         if args.as_json:
                             preview = {
                                 "first_run": first_run,
                                 "recipe": resolved["recipe"],
+                                "recipe_overrides": setup_recipe_overrides,
+                                "durable_setup_keys": list(DURABLE_SETUP_KEYS),
+                                "persistence_note": persistence_note,
                                 "state_dir": resolved["state_dir"],
                                 "files": resolved["files"],
                                 "settings": {
@@ -828,12 +852,35 @@ def main(argv: list[str] | None = None) -> int:
                                     }
                                     for key in SETUP_CONFIG_KEYS
                                 },
+                                "base_settings": {
+                                    key: {
+                                        "value": resolved["base_values"][key],
+                                        "source": resolved["base_sources"][key],
+                                    }
+                                    for key in SETUP_CONFIG_KEYS
+                                },
                                 "repo_skipped": resolved["repo_skipped"],
                             }
                             _print_json(redact_secrets_deep(preview))
                         else:
                             print("First meeting for this project." if first_run else "This project has saved meetings.")
                             print(format_effective_config_table(resolved, show_sources=True, keys=SETUP_CONFIG_KEYS))
+                            if resolved["recipe"] and setup_recipe_overrides:
+                                override_pairs = ", ".join(
+                                    f"{key}={resolved['values'][key]}" for key in setup_recipe_overrides
+                                )
+                                base_pairs = ", ".join(
+                                    f"{key}={resolved['base_values'][key]} [{resolved['base_sources'][key]}]"
+                                    for key in setup_recipe_overrides
+                                )
+                                print(
+                                    f"Recipe '{resolved['recipe']}' overrides apply to this meeting only ({override_pairs})."
+                                )
+                                print(f"Inherited defaults for future plain meetings: {base_pairs}.")
+                            print(
+                                "Warning: Saving settings to .roundtable.toml applies to all future plain meetings "
+                                "in this repository."
+                            )
                             if not resolved["state_dir"]["writable"]:
                                 print(
                                     f"Warning: State directory {resolved['state_dir']['path']} is not writable "

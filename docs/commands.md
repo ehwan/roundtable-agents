@@ -195,7 +195,7 @@ repo: /path/to/repo/.roundtable.toml (missing)
 
 Show explicit overrides or the full resolved effective configuration with source labels (`default`, `profile`, `user`, `repo`, `env`, `recipe`, `flag`).
 
-Use `--setup` for a read-only preview of profile, mode, language, and isolation. It defaults to the current project's root and prints sources for the displayed settings. Pass `--recipe review|plan|brainstorm` to preview the exact settings resolved for that recipe. With `--json`, the response also includes `recipe`, `state_dir` (`path`, `source`, `project_local`, `writable`, `error`), each option's choices, and a `first_run` boolean based on the absence of saved meeting metadata for the project under the active state root. The preview uses the same repo config trust rules as `meeting.sh init`. Pass `--no-repo-config` to skip the repo layer; `--trust-repo-config` opts into allowed trusted overrides.
+Use `--setup` for a read-only preview of profile, mode, language, and isolation. It defaults to the current project's root and prints sources for the displayed settings. Pass `--recipe review|plan|brainstorm` to preview the exact settings resolved for that recipe. When a recipe is active, text output flags the recipe overrides as this-meeting-only alongside the inherited defaults for future plain meetings, and every `--setup` text preview prints a warning that saving to `.roundtable.toml` applies to all future plain meetings in the repository. With `--json`, the response includes `recipe`, `recipe_overrides` (setup keys overridden by the recipe), `durable_setup_keys` (`["defaults.profile", "defaults.language"]`), `persistence_note`, `settings` (effective values for this meeting with choices), `base_settings` (recipe-free inherited defaults for future plain meetings), `state_dir` (`path`, `source`, `project_local`, `writable`, `error`), and a `first_run` boolean based on the absence of saved meeting metadata for the project under the active state root. The preview uses the same repo config trust rules as `meeting.sh init`. Pass `--no-repo-config` to skip the repo layer; `--trust-repo-config` opts into allowed trusted overrides.
 
 ```bash
 ./scripts/config.sh show --effective --sources --repo /path/to/repo
@@ -240,7 +240,7 @@ Sample output:
 
 ### `config set`
 
-Validate and update one key in place while preserving all comments and formatting.
+Validate and update one key in place while preserving all comments and formatting. Writing to `<repo>/.roundtable.toml` via `--repo` sets defaults for **all future plain meetings** in that repository (not just the current session). Recipes (`review`, `plan`, `brainstorm`) are invocation-only and are never stored as config keys; during first-meeting setup, only persist `defaults.mode` or `defaults.isolation` when explicitly requested for future plain meetings.
 
 ```bash
 ./scripts/config.sh set models.codex gpt-5.4
