@@ -24,6 +24,28 @@ Built-in Tier 1 recipes bundle common read-only workflows for `meeting.sh init -
 | `plan` | `defaults.mode = "plan"` | Read-only design and architecture alignment ending in a `DECISION` with proposed `allowed_paths`. |
 | `brainstorm` | `defaults.mode = "discuss"`, `defaults.profile = "fast"` | Fast read-only discussion reusing the `fast` 8-call discussion cap for exploring options and trade-offs. |
 
+### Recipe closing guidance
+
+During the `discuss` phase of a recipe meeting, `meeting.sh step` adds a read-only `closing_recommendation` object (otherwise `null`). It never changes the session; the host decides whether to run the suggested commands.
+
+| `stage` | Trigger | `should_close` |
+| --- | --- | --- |
+| `deferred` | A trigger below fired, but an unresolved `BLOCK`, an unanswered targeted `QUESTION`, or an in-flight call remains, or the session changed while it was being read (step again). `deferred_reason`, `unresolved_blocks`, and `unresolved_questions` list what to settle first. | `false` |
+| `ready_to_close` | All active participants signalled `AGREE`/`PASS`/`CONSENSUS` since the last substantive entry, the stall limit was reached, or a discussion/call/time budget is exhausted. | `true` |
+| `wrap_up_soon` | Any discussion/call/time budget reached 80%. | `false` |
+
+Priority is `deferred > ready_to_close > wrap_up_soon`. A `QUESTION` counts as answered only when its addressee records an entry after the question whose `reply_to` is the question's `#seq`. Entries recorded before the question and a `PASS` without `reply_to` do not answer it. A question addressed to the user is answered only by a later `USER_INPUT`, so a user `PASS` leaves it open. Record the answer with `meeting.sh record <ID> --speaker user --role user --type USER_INPUT --reply-to <QUESTION_SEQ> ...`. Clear a `BLOCK` with `meeting.sh unblock`.
+
+The object also carries `template_sections` (the closing summary or decision outline), `suggested_closing_commands`, and `handoff_hint`:
+
+| Recipe | `template_sections` | Closing commands |
+| --- | --- | --- |
+| `brainstorm` | `options`, `trade_offs`, `priorities`, `validation_questions` | `meeting.sh summary`, then `meeting.sh phase <ID> complete` |
+| `plan` | `chosen_option`, `rationale`, `scope`, `allowed_paths`, `acceptance_criteria` | `meeting.sh decide` with `--by`, `--decision-id`, `--chosen`, `--rationale`, `--scope`, `--allowed-path`, `--criteria`, then `meeting.sh phase <ID> complete` |
+| `review` | `verdict`, `snapshot_id`, `findings`, `unverified_scope` | Metadata only. No closing recommendation is produced, even when `--mode discuss` overrides the recipe mode. Review sessions close through `record-review` outside the `discuss` phase. |
+
+If `--mode full` overrides the recipe mode, the commands follow the full workflow instead: `decide` with `--implementer`/`--reviewer`, then `phase <ID> implement --user-approved`. Follow `handoff_hint` to carry the result into the next meeting.
+
 ---
 
 ## 1. Environment & Installation Wrappers
@@ -59,6 +81,19 @@ Kernel          : Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
   [OK]   codex login status: logged in
   [OK]   claude auth status: logged in
 ```
+
+#### Real-host smoke checklist
+
+`verify_env.sh --smoke` sends one schema-checked call to each sub-CLI in a temporary Git repository. Before relying on a new host, sandbox, or CLI version, also run this checklist on a disposable meeting in the real host:
+
+1. **Environment**: `./scripts/verify_env.sh --host <HOST> --participants <LIST> --repo <REPO> --smoke` reports `[OK]` for every tool, auth check, and smoke call.
+2. **First call**: `init` a throwaway `brainstorm` meeting and run `meeting.sh step <ID>` without `--execute`. If `next_turn` names the host (common when AGY hosts), `step --execute` returns `executed: false`. Record the host turn with the `suggested_command` (`record ... --count-call`) first, then step again. Once a sub-CLI is next, run `meeting.sh step <ID> --execute` and confirm `executed: true`, `invocation.ok: true`, and that `status.sh <ID>` shows the recorded statement.
+3. **Resume**: Keep alternating between host turns (recorded from `suggested_command`) and `step --execute` until the same sub-CLI speaks again. Confirm the second call resumes that participant's native CLI session instead of starting a new one, and that no `SESSION_NOT_FOUND` or `needs_recovery` is reported.
+4. **Launch failure**: Wait until `next_turn` names the sub-CLI under test, then point it at a missing binary (for example `ROUNDTABLE_CODEX_BIN=/nonexistent` when Codex is next) and run `step --execute`. Confirm exit 2, `invocation.error_type: CLI_UNAVAILABLE`, a `remediation_hint`, and unchanged call counters. Restore the binary, run `meeting.sh resume <ID>`, and step again. Confirm the turn is recorded exactly once.
+5. **Interrupted call**: These are two separate checks.
+   - **Clean interrupt**: Press Ctrl-C once during a running `step --execute`. The engine handles the interrupt itself. Confirm `status.sh <ID>` shows no current call and the next `step` suggests the normal next action, not `recover`.
+   - **Stale call**: Terminate both the host command and the child CLI abruptly (for example `kill -9` both PIDs, or close the terminal) so the `active_call` record is left behind. Confirm `step` reports `executed: false` and suggests `meeting.sh recover <ID>` only after both the child `pid` and the `host_pid` are gone. Before that, it suggests `status.sh <ID>`. Run `recover` and confirm `active_call` is cleared without a duplicate transcript entry.
+6. **Cleanup**: `meeting.sh phase <ID> complete` (or `delete <ID> --user-approved`) the throwaway meeting.
 
 ### `sync_skill.sh`
 
@@ -496,6 +531,12 @@ Use `--task` for a short instruction written by the host and cite transcript ent
 
 A failed invocation returns exit 2 and an `invocation.error_type` in stdout JSON. A command exception returns exit 1 and an error in stderr JSON. A paused session suggests `status.sh`. Use `status.sh <ID> --watch` from another terminal to follow a long call.
 
+When a CLI fails before its process starts (missing binary, bad interpreter, sandbox denial), the attempt is refunded. `invocation.error_message` and `halt_reason` keep the raw error, and `invocation.remediation_hint` explains what to check. A child that started and then failed is counted and has `remediation_hint: null`.
+
+While a call is recorded in `active_call`, `step --execute` never starts a second call and reports `executed: false`. If the call's process or owning host is still alive, `suggested_command` is `status.sh <ID>`. If the child pid is dead and its `host_pid` is missing, dead, or the current process, the call is stale and `suggested_command` is `meeting.sh recover <ID>`.
+
+For recipe meetings in `discuss`, `closing_recommendation` reports wrap-up guidance; see [Recipe closing guidance](#recipe-closing-guidance). To check these boundaries on a real host, follow the [real-host smoke checklist](#real-host-smoke-checklist).
+
 An inspection can include the following fields.
 
 ```json
@@ -505,7 +546,8 @@ An inspection can include the following fields.
   "status": "active",
   "suggested_command": "./scripts/invoke.sh RT-20261130-101012-a8c4 --participant claude --role participant --mode read-only",
   "executed": false,
-  "executed_turn": null
+  "executed_turn": null,
+  "closing_recommendation": null
 }
 ```
 

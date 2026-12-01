@@ -2354,6 +2354,14 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 self.assertEqual(invocation["error_type"], "CLI_UNAVAILABLE")
                 self.assertIn(expected_message, invocation["error_message"])
                 self.assertTrue(Path(invocation["log_file"]).is_file())
+                # Pre-launch remediation lives only in remediation_hint, never in the raw error/halt/log message.
+                self.assertIn("CLI installation", invocation["remediation_hint"])
+                self.assertNotIn("CLI installation", invocation["error_message"])
+                self.assertNotIn("CLI installation", invocation["halt_reason"])
+                log = json.loads(Path(invocation["log_file"]).read_text(encoding="utf-8"))
+                self.assertNotIn("CLI installation", log["error_message"])
+                self.assertEqual(log["remediation_hint"], invocation["remediation_hint"])
+                self.assertFalse(log["spawned"])
                 self.assertEqual(step["status"], "paused")
                 self.assertEqual(step["next_turn"]["next_speaker"], "user")
                 self.assertEqual(step["suggested_command"], f"./scripts/status.sh {sid}")
@@ -2375,6 +2383,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertEqual((rc, err), (2, ""))
         invocation = json.loads(out)["invocation"]
         self.assertEqual(invocation["error_type"], "CLI_UNAVAILABLE")
+        self.assertIsNone(invocation["remediation_hint"])
         self.assertEqual(len(invocation["warnings"]), 2)
         self.assertEqual(len(self._get_calls("codex")), 1)
         after = json.loads(state_path.read_text(encoding="utf-8"))

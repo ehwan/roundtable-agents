@@ -11,7 +11,9 @@ from unittest import mock
 from tests._support import HermeticUnitTestCase, init_hermetic_git_repo
 
 from lib.engine import (  # noqa: E402
+    _build_closing_recommendation,
     _enqueue_item,
+    _unresolved_questions,
     _validate_approval_ref,
     add_knowledge,
     compute_next_turn,
@@ -239,6 +241,234 @@ class EngineUnitTests(HermeticUnitTestCase):
         step_impl = step_session(sid, execute=False)
         self.assertIn("snapshot", step_impl["suggested_command"])
         self.assertIn("post_impl", step_impl["suggested_command"])
+
+    def _converge(self, sid: str, reply_to: dict[str, int] | None = None) -> None:
+        for speaker in ("agy", "codex", "claude"):
+            record_entry(
+                sid, speaker, "participant", "AGREE", f"{speaker} agrees", "ok",
+                reply_to=(reply_to or {}).get(speaker),
+            )
+
+    def _step_readonly(self, sid: str) -> dict:
+        before = state_path(sid).read_bytes()
+        res = step_session(sid, execute=False)
+        self.assertEqual(state_path(sid).read_bytes(), before, "step_session must not mutate state.json")
+        return res
+
+    def test_brainstorm_closing_recommendation_protects_unresolved_question_and_block(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "close-repo")
+        sid = init_session(repo=str(repo), title="Ideas", agenda="Brainstorm", recipe="brainstorm")["session_id"]
+        self.assertIsNone(self._step_readonly(sid)["closing_recommendation"])
+
+        q_part = record_entry(sid, "codex", "participant", "QUESTION", "Ask claude", "?", target="claude")["entry"]["seq"]
+        q_user = record_entry(sid, "codex", "participant", "QUESTION", "Ask user", "?", target="user")["entry"]["seq"]
+        # Everyone converges, but claude only AGREEs without reply_to and the user has not answered.
+        self._converge(sid)
+        rec = self._step_readonly(sid)["closing_recommendation"]
+        self.assertEqual(rec["stage"], "deferred")
+        self.assertFalse(rec["should_close"])
+        self.assertIn("all_participants_converged", rec["reasons"])
+        self.assertEqual(rec["unresolved_questions"], [q_part, q_user])
+
+        # Answering one of two questions keeps the other protected.
+        record_entry(sid, "claude", "participant", "AGREE", "Answer", "yes", reply_to=q_part)
+        rec = self._step_readonly(sid)["closing_recommendation"]
+        self.assertEqual((rec["stage"], rec["unresolved_questions"]), ("deferred", [q_user]))
+
+        # A user-targeted QUESTION resolves via USER_INPUT --reply-to; USER_INPUT resets convergence.
+        record_entry(sid, "user", "user", "USER_INPUT", "Answer", "Option A", reply_to=q_user)
+        self.assertIsNone(self._step_readonly(sid)["closing_recommendation"])
+        self._converge(sid)
+        rec = self._step_readonly(sid)["closing_recommendation"]
+        self.assertEqual(rec["stage"], "ready_to_close")
+        self.assertTrue(rec["should_close"])
+        self.assertIsNone(rec["deferred_reason"])
+        self.assertEqual(rec["template_sections"], ["options", "trade_offs", "priorities", "validation_questions"])
+        self.assertEqual(len(rec["suggested_closing_commands"]), 2)
+        self.assertIn(f"meeting.sh summary {sid}", rec["suggested_closing_commands"][0])
+        self.assertIn(f"meeting.sh phase {sid} complete", rec["suggested_closing_commands"][1])
+        self.assertIn("--recipe plan", rec["handoff_hint"])
+
+        # A BLOCK defers closing until unblocked, after which the recommendation returns.
+        blk = record_entry(
+            sid, "claude", "participant", "BLOCK", "Stop", "risk", block_reason="unsafe", unblock_condition="fix",
+        )["entry"]["seq"]
+        self._converge(sid)
+        rec = self._step_readonly(sid)["closing_recommendation"]
+        self.assertEqual((rec["stage"], rec["unresolved_blocks"]), ("deferred", [blk]))
+        self.assertIn(f"#{blk}", rec["deferred_reason"])
+        unblock_issue(sid, blk, "agy", "fixed")
+        rec = self._step_readonly(sid)["closing_recommendation"]
+        self.assertEqual((rec["stage"], rec["unresolved_blocks"]), ("ready_to_close", []))
+
+    def test_closing_recommendation_budget_stages_modes_and_active_call(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "budget-repo")
+        sid = init_session(repo=str(repo), title="Ideas", agenda="Brainstorm", recipe="brainstorm")["session_id"]
+        state = read_json(state_path(sid))
+        cap = int(state["limits"]["max_discussion_calls"])
+        state["usage"]["discussion_calls_attempted"] = -(-cap * 8 // 10)  # ceil(80%)
+        atomic_write_json(state_path(sid), state)
+        rec = self._step_readonly(sid)["closing_recommendation"]
+        self.assertEqual(rec["stage"], "wrap_up_soon")
+        self.assertFalse(rec["should_close"])
+        self.assertIn("discussion_calls_budget_80pct", rec["reasons"])
+
+        # deferred outranks both wrap_up_soon and an exhausted budget.
+        q_user = record_entry(sid, "agy", "participant", "QUESTION", "Ask user", "?", target="user")["entry"]["seq"]
+        state = read_json(state_path(sid))
+        state["usage"]["discussion_calls_attempted"] = cap
+        atomic_write_json(state_path(sid), state)
+        rec = self._step_readonly(sid)["closing_recommendation"]
+        self.assertEqual((rec["stage"], rec["unresolved_questions"]), ("deferred", [q_user]))
+        self.assertIn("discussion_calls_budget_reached", rec["reasons"])
+
+        record_entry(sid, "user", "user", "USER_INPUT", "Answer", "A", reply_to=q_user)
+        self.assertEqual(self._step_readonly(sid)["closing_recommendation"]["stage"], "ready_to_close")
+
+        # An in-flight (or stale) call defers closing and the step suggests status/recover instead.
+        state = read_json(state_path(sid))
+        state["active_call"] = {"invocation_id": "inv-x", "participant": "codex", "pid": None, "host_pid": None}
+        atomic_write_json(state_path(sid), state)
+        res = self._step_readonly(sid)
+        self.assertEqual(res["closing_recommendation"]["stage"], "deferred")
+        self.assertIn("in flight", res["closing_recommendation"]["deferred_reason"])
+        self.assertEqual(res["suggested_command"], f"./scripts/meeting.sh recover {sid}")
+
+        # Non-recipe sessions never get a closing recommendation.
+        plain_repo = init_hermetic_git_repo(self.tmp / "plain-repo")
+        plain = init_session(repo=str(plain_repo), title="Plain", agenda="No recipe")["session_id"]
+        state = read_json(state_path(plain))
+        state["usage"]["discussion_calls_attempted"] = int(state["limits"]["max_discussion_calls"])
+        atomic_write_json(state_path(plain), state)
+        self.assertIsNone(self._step_readonly(plain)["closing_recommendation"])
+
+        # plan recipe closes with a fully-specified DECISION; --mode full keeps implement/review gates.
+        for mode, expected in ((None, "complete"), ("full", "implement --user-approved")):
+            with self.subTest(mode=mode):
+                plan_repo = init_hermetic_git_repo(self.tmp / f"plan-repo-{mode}")
+                psid = init_session(
+                    repo=str(plan_repo), title="Plan", agenda="Plan it", recipe="plan", mode=mode,
+                )["session_id"]
+                self._converge(psid)
+                rec = self._step_readonly(psid)["closing_recommendation"]
+                self.assertEqual(rec["stage"], "ready_to_close")
+                self.assertEqual(rec["mode"], mode or "plan")
+                decide = rec["suggested_closing_commands"][0]
+                for flag in ("--by", "--decision-id", "--chosen", "--rationale", "--scope", "--allowed-path", "--criteria"):
+                    self.assertIn(flag, decide)
+                self.assertEqual("--implementer" in decide, mode == "full")
+                self.assertIn(expected, rec["suggested_closing_commands"][-1])
+
+    def test_unresolved_questions_require_later_reply_from_addressee_and_user_input_for_user(self) -> None:
+        state = {
+            "moderator": "agy",
+            "configured_participants": ["agy", "codex", "claude"],
+            "participants": {p: {"degraded": False} for p in ("agy", "codex", "claude")},
+        }
+        def q(seq, target):
+            return {"seq": seq, "speaker": "codex", "type": "QUESTION", "target": target, "reply_to": None}
+        def e(seq, speaker, etype, reply_to):
+            return {"seq": seq, "speaker": speaker, "type": etype, "target": None, "reply_to": reply_to}
+
+        # Forward references recorded before the question never resolve it.
+        tr = [e(2, "user", "USER_INPUT", 4), e(3, "claude", "AGREE", 5), q(4, "user"), q(5, "claude")]
+        self.assertEqual(_unresolved_questions(state, tr), [4, 5])
+        # A user PASS (or any non-USER_INPUT) does not answer a user-addressed question; a wrong speaker neither.
+        tr += [e(6, "user", "PASS", 4), e(7, "codex", "AGREE", 5), e(8, "user", "USER_INPUT", 5)]
+        self.assertEqual(_unresolved_questions(state, tr), [4, 5])
+        # Valid later answers resolve each question; moderator-targeted questions resolve via the moderator.
+        tr += [e(9, "user", "USER_INPUT", 4), e(10, "claude", "PASS", 5), q(11, "moderator"), e(12, "agy", "AGREE", 11)]
+        self.assertEqual(_unresolved_questions(state, tr), [])
+        # Questions to degraded participants are ignored.
+        degraded = dict(state, participants=dict(state["participants"], claude={"degraded": True}))
+        self.assertEqual(_unresolved_questions(degraded, [q(13, "claude")]), [])
+
+    def test_closing_recommendation_uses_one_consistent_read(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "race-repo")
+        sid = init_session(repo=str(repo), title="Ideas", agenda="Race", recipe="brainstorm")["session_id"]
+        state = read_json(state_path(sid))
+        state["usage"]["discussion_calls_attempted"] = int(state["limits"]["max_discussion_calls"])
+        atomic_write_json(state_path(sid), state)
+        self.assertEqual(self._step_readonly(sid)["closing_recommendation"]["stage"], "ready_to_close")
+
+        import lib.engine as engine_mod
+        real_get_status = engine_mod.get_status
+
+        # A BLOCK recorded right after get_status must still defer the recommendation.
+        def status_then_block(session_id):
+            st = real_get_status(session_id)
+            record_entry(session_id, "claude", "participant", "BLOCK", "Stop", "risk", block_reason="unsafe")
+            return st
+        with mock.patch("lib.engine.get_status", side_effect=status_then_block):
+            rec = step_session(sid, execute=False)["closing_recommendation"]
+        blk = read_json(state_path(sid))["last_seq"]
+        self.assertEqual((rec["stage"], rec["unresolved_blocks"]), ("deferred", [blk]))
+        unblock_issue(sid, blk, "agy", "fixed")
+
+        # An active_call reserved right after get_status must also defer.
+        def status_then_reserve(session_id):
+            st = real_get_status(session_id)
+            cur = read_json(state_path(session_id))
+            cur["active_call"] = {"invocation_id": "inv-race", "participant": "codex", "pid": None, "host_pid": os.getpid()}
+            atomic_write_json(state_path(session_id), cur)
+            return st
+        with mock.patch("lib.engine.get_status", side_effect=status_then_reserve):
+            rec = step_session(sid, execute=False)["closing_recommendation"]
+        self.assertEqual(rec["stage"], "deferred")
+        self.assertIn("in flight", rec["deferred_reason"])
+        cur = read_json(state_path(sid))
+        cur["active_call"] = None
+        atomic_write_json(state_path(sid), cur)
+        self.assertEqual(self._step_readonly(sid)["closing_recommendation"]["stage"], "ready_to_close")
+
+        # A transcript entry not yet reflected in state (append before save) defers instead of trusting either side.
+        append_transcript_entry(sid, {
+            "speaker": "claude", "role": "participant", "type": "BLOCK", "summary": "late", "content": "x",
+            "target": None, "reply_to": None, "evidence": [], "effects": True,
+        })
+        rec = self._step_readonly(sid)["closing_recommendation"]
+        self.assertEqual(rec["stage"], "deferred")
+        self.assertIn("changed while it was being read", rec["deferred_reason"])
+
+    def test_review_recipe_never_surfaces_closing_recommendation(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "review-close-repo")
+        sid = init_session(repo=str(repo), title="Ideas", agenda="Review", recipe="brainstorm")["session_id"]
+        state = read_json(state_path(sid))
+        state["usage"]["discussion_calls_attempted"] = int(state["limits"]["max_discussion_calls"])
+        self.assertEqual(_build_closing_recommendation(sid, state, [])["stage"], "ready_to_close")
+        # Same discuss-phase, budget-exhausted state under the review recipe (default review mode or --mode discuss).
+        for mode in ("review", "discuss"):
+            with self.subTest(mode=mode):
+                self.assertIsNone(_build_closing_recommendation(sid, dict(state, recipe="review", mode=mode), []))
+
+    def test_step_duplicate_call_guard_and_stale_active_call_recover_suggestion(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "stale-repo")
+        sid = init_session(repo=str(repo), title="Stale", agenda="Stale call")["session_id"]
+        live_other = os.getppid()
+        dead = 99999999
+        cases = (
+            ({"pid": live_other, "host_pid": None}, "status"),
+            ({"pid": None, "host_pid": live_other}, "status"),
+            ({"pid": None, "host_pid": None}, "recover"),
+            ({"pid": dead, "host_pid": dead}, "recover"),
+            ({"pid": None, "host_pid": os.getpid()}, "recover"),
+        )
+        for pids, expected in cases:
+            with self.subTest(pids=pids):
+                state = read_json(state_path(sid))
+                state["active_call"] = {"invocation_id": "inv-dup", "participant": "codex", "mode": "read-only", **pids}
+                atomic_write_json(state_path(sid), state)
+                with mock.patch("lib.engine.run_sub_cli") as runner:
+                    res = step_session(sid, execute=True)
+                runner.assert_not_called()
+                self.assertFalse(res["executed"])
+                self.assertIsNone(res["executed_turn"])
+                self.assertIsNone(res["invocation"])
+                want = (
+                    f"./scripts/meeting.sh recover {sid}" if expected == "recover" else f"./scripts/status.sh {sid}"
+                )
+                self.assertEqual(res["suggested_command"], want)
+                self.assertEqual(read_json(state_path(sid))["active_call"]["invocation_id"], "inv-dup")
 
     def test_completion_gates_reject_stale_review_manual_test_and_mutating_test(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "gate-repo")

@@ -144,6 +144,19 @@ class RoundtableDocumentationTests(unittest.TestCase):
                          "invocation.error_type", "exit 2", "stderr JSON", "--watch", "REQUEST_TOOL"):
                 self.assertIn(term, document)
 
+    def test_recipe_closing_and_real_host_smoke_checklist_are_documented(self) -> None:
+        skill_md = (WORKSPACE_ROOT / "roundtable" / "SKILL.md").read_text(encoding="utf-8")
+        commands_md = (WORKSPACE_ROOT / "docs" / "commands.md").read_text(encoding="utf-8")
+        for document in (skill_md, commands_md):
+            for term in ("closing_recommendation", "wrap_up_soon", "ready_to_close", "deferred",
+                         "--reply-to <QUESTION_SEQ>", "handoff_hint", "remediation_hint",
+                         "meeting.sh recover <ID>", "real-host-smoke-checklist"):
+                self.assertIn(term, document)
+        self.assertIn("#### Real-host smoke checklist", commands_md)
+        step_reference = commands_md.split("### `meeting.sh step`", 1)[1].split("\n### ", 1)[0]
+        for term in ("closing_recommendation", "remediation_hint", "meeting.sh recover <ID>", "executed: false"):
+            self.assertIn(term, step_reference)
+
 
 if __name__ == "__main__":
     unittest.main()

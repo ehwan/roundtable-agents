@@ -178,6 +178,14 @@ RECIPE_DEFINITIONS: dict[str, dict[str, Any]] = {
             "RECIPE=REVIEW: Inspect the target diff and surrounding repository files read-only, "
             "report concrete severity-ranked findings bound to snapshot_id, and note any unverified scope."
         ),
+        "closing": {
+            "template_sections": ["verdict", "snapshot_id", "findings", "unverified_scope"],
+            "close_actions": ["record-review", "complete"],
+            # Metadata only: record-review cannot run in discuss, so no closing recommendation is surfaced
+            # even when --mode discuss overrides the recipe mode.
+            "recommend_in_discuss": False,
+            "handoff_hint": "Start a full-mode meeting with the findings as agenda to implement the requested changes.",
+        },
     },
     "plan": {
         "overrides": {
@@ -189,6 +197,11 @@ RECIPE_DEFINITIONS: dict[str, dict[str, Any]] = {
             "clarification before locking the decision, and finish with a DECISION naming scope, rationale, "
             "proposed allowed_paths, and acceptance criteria without editing project code."
         ),
+        "closing": {
+            "template_sections": ["chosen_option", "rationale", "scope", "allowed_paths", "acceptance_criteria"],
+            "close_actions": ["decide", "complete"],
+            "handoff_hint": "Start a full-mode meeting seeded with the recorded DECISION to implement and review it.",
+        },
     },
     "brainstorm": {
         "overrides": {
@@ -200,8 +213,16 @@ RECIPE_DEFINITIONS: dict[str, dict[str, Any]] = {
             "RECIPE=BRAINSTORM: Explore distinct options concisely under the fast discussion budget, "
             "highlight key trade-offs, and converge on prioritized recommendations or next validation questions."
         ),
+        "closing": {
+            "template_sections": ["options", "trade_offs", "priorities", "validation_questions"],
+            "close_actions": ["summary", "complete"],
+            "handoff_hint": "Use --recipe plan to lock a DECISION, or a full-mode meeting to implement the top priority.",
+        },
     },
 }
+
+# Fraction of a discussion/call/time budget that triggers a wrap_up_soon closing recommendation.
+CLOSING_WRAP_UP_RATIO = 0.8
 
 # Destructive command patterns that require explicit user approval
 DESTRUCTIVE_PATTERNS = [
