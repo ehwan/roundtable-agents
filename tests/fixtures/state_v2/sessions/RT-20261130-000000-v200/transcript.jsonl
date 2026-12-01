@@ -1,0 +1,2 @@
+{"seq":1,"ts":"2026-11-30T00:00:00Z","speaker":"user","role":"user","type":"USER_INPUT","summary":"Session started: Legacy v2 Golden Session","content":"Verify backward compatibility for state.json schema_version 2","evidence":[],"effects":true}
+{"seq":2,"ts":"2026-11-30T00:01:00Z","speaker":"agy","role":"participant","type":"PROPOSE","summary":"Golden v2 proposal","content":"Confirm v2 sessions remain readable and steppable across runtime updates.","target":null,"reply_to":null,"evidence":[],"effects":true,"invocation_id":"host-v2golden0001","session_generation":1}

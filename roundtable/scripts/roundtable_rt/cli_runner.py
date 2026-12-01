@@ -13,11 +13,14 @@ import tempfile
 import threading
 import time
 import unicodedata
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable
 
 from .config import get_configured_cli_setting, validate_effort_level, validate_model_name
-from .constants import get_skill_dir, redact_secrets, validate_speech_act
+from .constants import redact_secrets, validate_speech_act
+from .resources import load_schema_text, materialize_schema_file
+from .security import resolve_safe_executable
 from .usage import parse_agy_usage, parse_claude_usage, parse_codex_usage
 
 MAX_STDOUT_BYTES = 16 * 1024 * 1024
@@ -70,23 +73,18 @@ TRANSIENT_ERROR_MARKERS = (
 )
 
 
-def resolve_cli_binary(participant: str) -> str | None:
-    if participant == "agy":
-        override = get_configured_cli_setting("cli.agy_bin")
-        if override:
-            return override if Path(override).exists() else shutil.which(override)
-        return shutil.which("agy")
-    if participant == "codex":
-        override = get_configured_cli_setting("cli.codex_bin")
-        if override:
-            return override if Path(override).exists() else shutil.which(override)
-        return shutil.which("codex")
-    if participant == "claude":
-        override = get_configured_cli_setting("cli.claude_bin")
-        if override:
-            return override if Path(override).exists() else shutil.which(override)
-        return shutil.which("claude")
-    raise ValueError(f"Unsupported sub-CLI participant: {participant}")
+def resolve_cli_binary(participant: str, *, repo_root: str | Path | None = None) -> str | None:
+    key_map = {
+        "agy": "cli.agy_bin",
+        "codex": "cli.codex_bin",
+        "claude": "cli.claude_bin",
+    }
+    if participant not in key_map:
+        raise ValueError(f"Unsupported sub-CLI participant: {participant}")
+    override = get_configured_cli_setting(key_map[participant])
+    if override:
+        return resolve_safe_executable(override, repo_root=repo_root)
+    return resolve_safe_executable(participant, repo_root=repo_root)
 
 
 def classify_cli_error(returncode: int, stderr: str, stdout: str) -> str:
@@ -369,10 +367,11 @@ def build_cli_command(
     repo_root: str,
     mode: str,
     native_session_id: str | None,
-    schema_path: Path,
+    schema_path: Path | None = None,
     last_message_path: Path | None = None,
     model: str | None = None,
     effort: str | None = None,
+    schema_text: str | None = None,
 ) -> tuple[list[str], str]:
     """Build verified non-interactive command line for Antigravity, Codex, or Claude Code."""
     if mode not in ("read-only", "write"):
@@ -457,7 +456,10 @@ def build_cli_command(
         return cmd, repo_root
 
     if participant == "claude":
-        schema_compact = json.dumps(json.loads(schema_path.read_text(encoding="utf-8")), separators=(",", ":"))
+        raw_schema = schema_text if schema_text is not None else (
+            schema_path.read_text(encoding="utf-8") if schema_path is not None else load_schema_text()
+        )
+        schema_compact = json.dumps(json.loads(raw_schema), separators=(",", ":"))
         cmd = [
             binary,
             "-p",
@@ -744,6 +746,7 @@ def run_sub_cli(
     effort: str | None = None,
     on_spawn: Callable[[int], None] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
+    verified_binary: str | None = None,
 ) -> dict[str, Any]:
     """Execute Antigravity, Codex, or Claude CLI cleanly with timeout, process-group cleanup, and strict validation."""
     def unavailable(message: str) -> dict[str, Any]:
@@ -759,14 +762,28 @@ def run_sub_cli(
             "usage": None,
         }
 
-    binary = resolve_cli_binary(participant)
+    try:
+        binary = (
+            resolve_cli_binary(participant, repo_root=repo_root)
+            if verified_binary is None
+            else resolve_safe_executable(verified_binary, repo_root=repo_root)
+        )
+    except (PermissionError, ValueError) as exc:
+        return unavailable(redact_secrets(str(exc)))
     if not binary:
         return unavailable(f"{participant} binary not found on PATH")
 
-    schema_path = get_skill_dir() / "schemas" / "speech_act.schema.json"
     tmp_last_msg: Path | None = None
     started = time.monotonic()
+    stack = ExitStack()
     try:
+        schema_path: Path | None = None
+        schema_text: str | None = None
+        if participant in ("agy", "codex"):
+            schema_path = stack.enter_context(materialize_schema_file())
+        else:
+            schema_text = load_schema_text()
+
         if participant == "codex":
             fd, name = tempfile.mkstemp(prefix="rt-codex-last-", suffix=".json")
             tmp_last_msg = Path(name)
@@ -783,6 +800,7 @@ def run_sub_cli(
             last_message_path=tmp_last_msg,
             model=model,
             effort=effort,
+            schema_text=schema_text,
         )
 
         # Drop inherited host markers while retaining the CLI's regular login environment.
@@ -949,6 +967,7 @@ def run_sub_cli(
             "usage": usage,
         }
     finally:
+        stack.close()
         if tmp_last_msg is not None:
             try:
                 tmp_last_msg.unlink(missing_ok=True)

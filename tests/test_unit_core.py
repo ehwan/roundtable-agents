@@ -12,7 +12,7 @@ from pathlib import Path
 
 from tests._support import HermeticUnitTestCase, WORKSPACE_ROOT, git_porcelain_status
 
-from lib.constants import (  # noqa: E402
+from roundtable_rt.constants import (  # noqa: E402
     DEFAULT_LIMITS,
     PROFILE_PRESETS,
     active_participants,
@@ -22,7 +22,7 @@ from lib.constants import (  # noqa: E402
     resolve_participants,
     validate_speech_act,
 )
-from lib.storage import (  # noqa: E402
+from roundtable_rt.storage import (  # noqa: E402
     acquire_worktree_write_lock,
     append_live_event,
     append_transcript_entry,
@@ -43,7 +43,7 @@ from lib.storage import (  # noqa: E402
     update_worktree_lock_pid,
     write_diagnostic_log,
 )
-from lib.usage import (  # noqa: E402
+from roundtable_rt.usage import (  # noqa: E402
     build_readonly_status,
     check_80pct_warnings,
     check_preflight_budgets,
@@ -107,6 +107,7 @@ class ConstantsUnitTests(HermeticUnitTestCase):
             require_participant("claude", ("agy", "codex"), "reviewer")
 
         st = {
+            "schema_version": 2,
             "configured_participants": ["agy", "codex", "claude"],
             "participants": {"agy": {"degraded": False}, "codex": {"degraded": True}, "claude": {"degraded": False}},
         }
@@ -308,7 +309,7 @@ class StorageUnitTests(HermeticUnitTestCase):
                 (
                     "import sys, time; "
                     f"sys.path.insert(0, {str(WORKSPACE_ROOT / 'roundtable' / 'scripts')!r}); "
-                    "from lib.storage import session_lock; "
+                    "from roundtable_rt.storage import session_lock; "
                     f"cm = session_lock({sid!r}, timeout_sec=2.0); "
                     "cm.__enter__(); print('LOCKED', flush=True); time.sleep(0.5); cm.__exit__(None, None, None)"
                 ),
@@ -377,6 +378,7 @@ class UsageUnitTests(HermeticUnitTestCase):
             "id": "RT-USAGE-1",
             "title": "Usage Test",
             "host": "agy",
+            "schema_version": 2,
             "configured_participants": ["agy", "codex", "claude"],
             "participants": {
                 p: {"degraded": False} for p in ("agy", "codex", "claude")

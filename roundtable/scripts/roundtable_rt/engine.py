@@ -36,6 +36,7 @@ from .constants import (
     RECIPE_DEFINITIONS,
     REVIEW_VERDICTS,
     ROLES,
+    RUNTIME_VERSION,
     SEVERITIES,
     SPEECH_ACT_TYPES,
     SUB_CLIS,
@@ -81,12 +82,14 @@ from .git_ops import (
     is_allowed_paths_subset,
     is_git_repo,
     remove_isolated_worktree,
+    require_git_executable,
     resolve_git_ref,
     resolve_repo_root,
     save_pre_impl_file_copies,
     validate_allowed_paths,
 )
 from .prompts import build_participant_prompt
+from .security import assert_safe_runtime_location
 from .storage import (
     acquire_worktree_write_lock,
     append_live_event,
@@ -383,6 +386,7 @@ def init_session(
         cli_overrides[f"limits.{lim_k}"] = int(lim_v)
 
     validated_recipe = validate_recipe_name(recipe)
+    assert_safe_runtime_location(repo_root)
     resolved_cfg = resolve_effective_config(
         repo_root=repo_root,
         cli_overrides=cli_overrides,
@@ -438,6 +442,9 @@ def init_session(
             raise ValueError("WORKTREE_REQUIRES_GIT: --isolation worktree requires a Git repository")
         eff_isolation = str(eff_isolation_cfg)
 
+    if not git_available and eff_mode in ("full", "review"):
+        require_git_executable(repo_root)
+
     if project_storage and eff_mode == "full" and eff_isolation == "inplace":
         raise ValueError("PROJECT_STATE_REQUIRES_WORKTREE: use worktree isolation or an external state directory")
 
@@ -486,6 +493,7 @@ def init_session(
 
         state: dict[str, Any] = {
             "schema_version": 2,
+            "created_by_runtime": RUNTIME_VERSION,
             "id": sid,
             "title": title,
             "agenda": agenda,
@@ -1566,7 +1574,7 @@ def transition_phase(
                     )
                 if not last_test.get("observed") or last_test.get("exit_code") != 0:
                     raise RuntimeError(
-                        "TESTS_NOT_OBSERVED: full-mode completion requires host-executed `meeting.sh run-test` with exit_code=0"
+                        "TESTS_NOT_OBSERVED: full-mode completion requires host-executed `roundtable run-test` with exit_code=0"
                     )
                 if last_test.get("snapshot_id") != cur_snap["snapshot_id"]:
                     raise RuntimeError(
@@ -2244,7 +2252,7 @@ def invoke_participant(
                 ac = state["active_call"]
                 if is_pid_alive(ac.get("pid")) or is_pid_alive(ac.get("host_pid")):
                     raise RuntimeError(f"CALL_IN_PROGRESS: {ac.get('participant')} pid={ac.get('pid')} is running")
-                raise RuntimeError("RECOVERY_REQUIRED: run `meeting.sh recover` before starting a new call")
+                raise RuntimeError("RECOVERY_REQUIRED: run `roundtable recover` before starting a new call")
 
             if state["status"] != "active":
                 raise RuntimeError(
@@ -2724,7 +2732,7 @@ def invoke_participant(
                 "can_degrade": can_degrade,
                 "degrade_hint": (
                     f"Report this error to the user first; only if the user approves 2-way continuation, run: "
-                    f"meeting.sh degrade {session_id} --drop {participant} --reason \"{err_type}\" --user-approved"
+                    f"roundtable degrade {session_id} --drop {participant} --reason \"{err_type}\" --user-approved"
                     if can_degrade
                     else None
                 ),
@@ -2882,7 +2890,7 @@ def apply_worktree(
             raise RuntimeError(f"NOT_COMPLETED: complete independent review and phase complete before applying (phase={state.get('phase')})")
         if impl.get("apply_intent"):
             raise RuntimeError(
-                "APPLY_RECOVERY_REQUIRED: an interrupted apply_intent exists; run `meeting.sh recover` first to reconcile"
+                "APPLY_RECOVERY_REQUIRED: an interrupted apply_intent exists; run `roundtable recover` first to reconcile"
             )
 
         rev_hist = (state.get("review") or {}).get("history") or []
@@ -3040,10 +3048,9 @@ def step_session(
 
 def get_status(session_id: str) -> dict[str, Any]:
     """Pure read-only status query (safe mid-call, zero writes, zero locks)."""
-    sp = state_path(session_id)
-    if not sp.exists():
-        raise FileNotFoundError(f"Roundtable session not found: {session_id}")
-    state = read_json(sp)
+    state = _load_state(session_id)
     transcript = read_transcript(session_id, ignore_corrupt_tail=True)
     nxt = compute_next_turn(state, transcript)
-    return build_readonly_status(session_id, next_turn_info=nxt)
+    status = build_readonly_status(session_id, next_turn_info=nxt, state=state, transcript=transcript)
+    status["target_snapshot_id"] = (state.get("review") or {}).get("target_snapshot_id")
+    return status

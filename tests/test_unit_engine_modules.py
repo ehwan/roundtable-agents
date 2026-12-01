@@ -10,12 +10,12 @@ import unittest
 
 from tests._support import SCRIPTS_DIR, HermeticUnitTestCase
 
-import lib.engine as engine  # noqa: E402
-import lib.engine_state as engine_state  # noqa: E402
-import lib.engine_step as engine_step  # noqa: E402
-import lib.engine_views as engine_views  # noqa: E402
+import roundtable_rt.engine as engine  # noqa: E402
+import roundtable_rt.engine_state as engine_state  # noqa: E402
+import roundtable_rt.engine_step as engine_step  # noqa: E402
+import roundtable_rt.engine_views as engine_views  # noqa: E402
 
-LIB_DIR = SCRIPTS_DIR / "lib"
+PKG_DIR = SCRIPTS_DIR / "roundtable_rt"
 
 STATE_SYMBOLS = ("_load_state", "_save_state", "work_root")
 VIEW_SYMBOLS = (
@@ -52,21 +52,21 @@ ENGINE_OWNED = (
 
 # Modules each submodule must NOT pull in when imported alone in a fresh interpreter.
 FORBIDDEN_LOADS = {
-    "engine_state": ("lib.engine", "lib.engine_views", "lib.engine_step"),
-    "engine_views": ("lib.engine", "lib.engine_step"),
-    "engine_step": ("lib.engine", "lib.engine_views", "lib.engine_state"),
+    "engine_state": ("roundtable_rt.engine", "roundtable_rt.engine_views", "roundtable_rt.engine_step"),
+    "engine_views": ("roundtable_rt.engine", "roundtable_rt.engine_step"),
+    "engine_step": ("roundtable_rt.engine", "roundtable_rt.engine_views", "roundtable_rt.engine_state"),
 }
 
 PROBE = (
     "import importlib, sys\n"
     "sys.path.insert(0, sys.argv[1])\n"
-    "importlib.import_module('lib.' + sys.argv[2])\n"
-    "print('\\n'.join(sorted(m for m in sys.modules if m.startswith('lib.'))))\n"
+    "importlib.import_module('roundtable_rt.' + sys.argv[2])\n"
+    "print('\\n'.join(sorted(m for m in sys.modules if m.startswith('roundtable_rt.'))))\n"
 )
 
 
 def _relative_imports(module_name: str) -> set[str]:
-    tree = ast.parse((LIB_DIR / f"{module_name}.py").read_text(encoding="utf-8"))
+    tree = ast.parse((PKG_DIR / f"{module_name}.py").read_text(encoding="utf-8"))
     return {
         node.module or ""
         for node in ast.walk(tree)
@@ -88,11 +88,11 @@ class EngineModuleBoundaryTests(HermeticUnitTestCase):
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 loaded = set(proc.stdout.split())
-                self.assertIn(f"lib.{name}", loaded)
+                self.assertIn(f"roundtable_rt.{name}", loaded)
                 self.assertFalse(loaded & set(forbidden), f"{name} pulled in {sorted(loaded & set(forbidden))}")
 
     def test_submodules_never_import_engine_and_follow_dag(self) -> None:
-        self.assertEqual(_relative_imports("engine_state"), {"storage"})
+        self.assertEqual(_relative_imports("engine_state"), {"constants", "security", "storage"})
         for name in ("engine_views", "engine_step"):
             with self.subTest(module=name):
                 self.assertNotIn("engine", _relative_imports(name))
@@ -113,7 +113,7 @@ class EngineModuleBoundaryTests(HermeticUnitTestCase):
     def test_orchestration_and_write_renderers_stay_in_engine(self) -> None:
         for name in ENGINE_OWNED:
             with self.subTest(symbol=name):
-                self.assertEqual(getattr(engine, name).__module__, "lib.engine")
+                self.assertEqual(getattr(engine, name).__module__, "roundtable_rt.engine")
         for module in (engine_state, engine_views, engine_step):
             for name in ENGINE_OWNED:
                 self.assertFalse(hasattr(module, name), f"{module.__name__} must not define {name}")

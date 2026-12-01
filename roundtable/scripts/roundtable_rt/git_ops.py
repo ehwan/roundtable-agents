@@ -13,16 +13,103 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .security import resolve_safe_executable
 from .storage import atomic_write_json, ensure_private_dir, read_json, session_dir, utc_now
+
+_SAFE_GIT_CONFIG_FLAGS: tuple[str, ...] = (
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "diff.external=",
+    "-c",
+    "core.pager=cat",
+)
+
+
+class GitUnavailableError(RuntimeError):
+    """Git could not be resolved as a safe executable."""
+
+
+def _is_git_marker(marker: Path) -> bool:
+    if marker.is_symlink():
+        return True
+    try:
+        with os.scandir(marker) as entries:
+            # Some sandboxes create empty, read-only .git placeholders.
+            return next(entries, None) is not None
+    except FileNotFoundError:
+        return False
+    except OSError:
+        # Linked worktree files and inaccessible metadata still mark a boundary.
+        return True
+
+
+def _git_boundary(path: str) -> tuple[str, bool]:
+    """Find a Git marker without using Git, including linked worktree markers."""
+    cur = Path(os.path.realpath(path))
+    if cur.is_file():
+        cur = cur.parent
+    for candidate in (cur, *cur.parents):
+        if _is_git_marker(candidate / ".git"):
+            return str(candidate), True
+    return str(cur), False
+
+
+def _nearest_git_boundary(path: str) -> str:
+    """Return the enclosing Git boundary or the canonical starting directory."""
+    return _git_boundary(path)[0]
+
+
+def require_git_executable(repo_root: str, git_binary: str = "git") -> str:
+    boundary = _nearest_git_boundary(repo_root)
+    git_bin = resolve_safe_executable(git_binary, repo_root=boundary)
+    if not git_bin:
+        raise GitUnavailableError("GIT_UNAVAILABLE: git binary not found on PATH")
+    return git_bin
+
+
+def _safe_git_argv(
+    repo_root: str,
+    args: list[str],
+    *,
+    no_optional_locks: bool = True,
+    git_binary: str = "git",
+) -> list[str]:
+    """Build a hardened git argv with absolute binary path and untrusted-repo config guards."""
+    git_bin = require_git_executable(repo_root, git_binary)
+    argv = [git_bin]
+    if no_optional_locks:
+        argv.append("--no-optional-locks")
+    argv.extend(_SAFE_GIT_CONFIG_FLAGS)
+    argv.extend(["-C", repo_root])
+    if args and args[0] == "diff":
+        argv.append("diff")
+        argv.extend(["--no-ext-diff", "--no-textconv"])
+        argv.extend(args[1:])
+    else:
+        argv.extend(args)
+    return argv
 
 
 def _run_git(repo_root: str, args: list[str], check: bool = False) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
-        ["git", "--no-optional-locks", "-C", repo_root, *args],
+        _safe_git_argv(repo_root, args, no_optional_locks=True),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=check,
     )
+
+
+def _probe_git_repo(path: str, arg: str) -> subprocess.CompletedProcess[bytes] | None:
+    try:
+        return _run_git(path, ["rev-parse", arg])
+    except GitUnavailableError:
+        _, has_git_marker = _git_boundary(path)
+        if has_git_marker or any(name in os.environ for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")):
+            raise
+        return None
 
 
 def _open_safe_worktree_fd(root: Path, rel: str) -> tuple[int | None, str | None]:
@@ -116,8 +203,8 @@ def _read_safe_worktree_bytes(root: Path, rel: str, max_bytes: int | None = None
 def resolve_repo_root(path: str) -> str:
     """Resolve canonical Git repository root (or realpath if non-git)."""
     real = os.path.realpath(path)
-    proc = _run_git(real, ["rev-parse", "--show-toplevel"])
-    if proc.returncode == 0:
+    proc = _probe_git_repo(real, "--show-toplevel")
+    if proc is not None and proc.returncode == 0:
         out = proc.stdout.decode("utf-8", errors="replace").strip()
         if out:
             return os.path.realpath(out)
@@ -125,8 +212,8 @@ def resolve_repo_root(path: str) -> str:
 
 
 def is_git_repo(repo_root: str) -> bool:
-    proc = _run_git(repo_root, ["rev-parse", "--is-inside-work-tree"])
-    return proc.returncode == 0 and proc.stdout.decode("utf-8", errors="replace").strip() == "true"
+    proc = _probe_git_repo(repo_root, "--is-inside-work-tree")
+    return proc is not None and proc.returncode == 0 and proc.stdout.decode("utf-8", errors="replace").strip() == "true"
 
 
 def resolve_main_git_root(path: str) -> Path | None:
@@ -626,7 +713,7 @@ def create_isolated_worktree(repo_root: str, worktree_path: Path, base_ref: str 
     if worktree_path.exists():
         raise RuntimeError(f"WORKTREE_EXISTS: isolated worktree path already exists: {worktree_path}")
     proc = subprocess.run(
-        ["git", "-C", root, "worktree", "add", "--detach", str(worktree_path), base_commit],
+        _safe_git_argv(root, ["worktree", "add", "--detach", str(worktree_path), base_commit], no_optional_locks=False),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
@@ -652,7 +739,7 @@ def remove_isolated_worktree(repo_root: str, worktree_path: Path) -> dict[str, A
     removed_via_git = False
     if is_git_repo(root):
         proc = subprocess.run(
-            ["git", "-C", root, "worktree", "remove", "--force", wt_str],
+            _safe_git_argv(root, ["worktree", "remove", "--force", wt_str], no_optional_locks=False),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
@@ -698,7 +785,7 @@ def export_worktree_patch(worktree_path: str, base_commit: str) -> dict[str, Any
         env["GIT_INDEX_FILE"] = str(tmp_index)
 
         p_read = subprocess.run(
-            ["git", "--no-optional-locks", "-C", wt, "read-tree", base_commit],
+            _safe_git_argv(wt, ["read-tree", base_commit], no_optional_locks=True),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
@@ -710,7 +797,7 @@ def export_worktree_patch(worktree_path: str, base_commit: str) -> dict[str, Any
             )
 
         p_add = subprocess.run(
-            ["git", "--no-optional-locks", "-C", wt, "add", "-A"],
+            _safe_git_argv(wt, ["add", "-A"], no_optional_locks=True),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
@@ -722,7 +809,7 @@ def export_worktree_patch(worktree_path: str, base_commit: str) -> dict[str, Any
             )
 
         p_names = subprocess.run(
-            ["git", "--no-optional-locks", "-C", wt, "diff", "--cached", "--name-status", "-z", base_commit],
+            _safe_git_argv(wt, ["diff", "--cached", "--name-status", "-z", base_commit], no_optional_locks=True),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
@@ -755,7 +842,7 @@ def export_worktree_patch(worktree_path: str, base_commit: str) -> dict[str, Any
                     i += 1
 
         p_diff = subprocess.run(
-            ["git", "--no-optional-locks", "-C", wt, "diff", "--binary", "--cached", base_commit],
+            _safe_git_argv(wt, ["diff", "--binary", "--cached", base_commit], no_optional_locks=True),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
@@ -813,7 +900,7 @@ def apply_worktree_patch(
     # Check if any newly added path already exists on disk (e.g., ignored file)
     # Plain `git apply --check` catches this and preserves staged index (NO --3way!).
     p_check = subprocess.run(
-        ["git", "--no-optional-locks", "-C", root, "apply", "--check", "-"],
+        _safe_git_argv(root, ["apply", "--check", "-"], no_optional_locks=True),
         input=patch_bytes,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -824,7 +911,7 @@ def apply_worktree_patch(
         raise RuntimeError(f"APPLY_CONFLICT: git apply --check failed: {err}")
 
     p_apply = subprocess.run(
-        ["git", "-C", root, "apply", "-"],
+        _safe_git_argv(root, ["apply", "-"], no_optional_locks=False),
         input=patch_bytes,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -843,7 +930,7 @@ def check_patch_apply_state(repo_root: str, patch_bytes: bytes) -> str:
         return "already_applied"
     root = resolve_repo_root(repo_root)
     p_rev = subprocess.run(
-        ["git", "--no-optional-locks", "-C", root, "apply", "--reverse", "--check", "-"],
+        _safe_git_argv(root, ["apply", "--reverse", "--check", "-"], no_optional_locks=True),
         input=patch_bytes,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -852,7 +939,7 @@ def check_patch_apply_state(repo_root: str, patch_bytes: bytes) -> str:
     if p_rev.returncode == 0:
         return "already_applied"
     p_fwd = subprocess.run(
-        ["git", "--no-optional-locks", "-C", root, "apply", "--check", "-"],
+        _safe_git_argv(root, ["apply", "--check", "-"], no_optional_locks=True),
         input=patch_bytes,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

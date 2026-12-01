@@ -22,8 +22,8 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from _support import HermeticUnitTestCase, init_hermetic_git_repo, make_executable_script  # noqa: E402
-from lib.cli_runner import build_cli_command  # noqa: E402
-from lib.config import (  # noqa: E402
+from roundtable_rt.cli_runner import build_cli_command  # noqa: E402
+from roundtable_rt.config import (  # noqa: E402
     CONFIG_SCHEMA,
     SCHEMA_BY_KEY,
     parse_toml_subset,
@@ -33,7 +33,7 @@ from lib.config import (  # noqa: E402
     unset_config_value,
     validate_state_root,
 )
-from lib.git_ops import capture_git_snapshot  # noqa: E402
+from roundtable_rt.git_ops import capture_git_snapshot  # noqa: E402
 
 
 def _init_git_repo(repo_dir: Path) -> Path:
@@ -273,9 +273,8 @@ class RoundtableConfigTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("STATE_DIR_INSIDE_REPO", err)
 
-        # verify_env.sh and sync_skill.sh also enforce external state_dir outside the repository
+        # Environment verification and the source installer enforce storage scope.
         verify_sh = str(SCRIPTS_DIR / "verify_env.sh")
-        sync_sh = str(SCRIPTS_DIR / "sync_skill.sh")
         rc, _, err = self._run(
             verify_sh,
             ["--host", "agy", "--repo", str(repo), "--no-auth"],
@@ -285,9 +284,10 @@ class RoundtableConfigTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("STATE_DIR_INSIDE_REPO", err)
 
+        shutil.copytree(SCRIPTS_DIR.parent, repo / "roundtable")
         rc, _, err = self._run(
-            sync_sh,
-            ["--check", "local", str(repo)],
+            sys.executable,
+            ["-I", "-B", str(repo / "roundtable/scripts/roundtable_main.py"), "install", "--check"],
             expect_ok=False,
             env=bad_env,
         )
@@ -481,7 +481,7 @@ class RoundtableConfigTests(unittest.TestCase):
         self.assertEqual((repo / ".roundtable" / ".gitignore").read_text(encoding="utf-8"), "*\n")
 
     def test_direct_config_trust_policy_matrix_and_edge_cases(self) -> None:
-        from lib.config import (
+        from roundtable_rt.config import (
             load_config_file,
             validate_config_dict,
             validate_export_dir,
@@ -1034,7 +1034,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
             readonly_parent.chmod(0o700)
 
     def test_verify_env_rejects_old_python_before_loading_config(self) -> None:
-        make_executable_script(
+        old_python = make_executable_script(
             self.fake_bin / "python3",
             "#!/bin/sh\n"
             f"exec {shlex.quote(sys.executable)} -IB - \"$@\" <<'PY'\n"
@@ -1046,9 +1046,19 @@ class RoundtableSetupTests(HermeticUnitTestCase):
             "exec(args[args.index('-c') + 1])\n"
             "PY\n",
         )
+        original = (SCRIPTS_DIR / "verify_env.sh").read_text(encoding="utf-8")
+        system_candidates = "/usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3"
+        self.assertIn(system_candidates, original)
+        # Substitute the trusted install candidates in a disposable copy.
+        verify = make_executable_script(
+            self.tmp / "verify-with-old-system-python.sh",
+            original.replace(system_candidates, shlex.quote(str(old_python)), 1),
+        )
+        cwd = self.tmp / "target"
+        cwd.mkdir()
         result = subprocess.run(
-            [str(SCRIPTS_DIR / "verify_env.sh"), "--no-auth"],
-            cwd=self.tmp,
+            [str(verify), "--no-auth"],
+            cwd=cwd,
             capture_output=True,
             text=True,
             check=False,

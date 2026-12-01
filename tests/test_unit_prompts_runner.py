@@ -18,13 +18,13 @@ from tests._support import (
     make_executable_script,
 )
 
-from lib.cli import (  # noqa: E402
+from roundtable_rt.cli import (  # noqa: E402
     _parse_participant_efforts,
     _parse_participant_models,
     _parse_token_budgets,
     main as cli_main,
 )
-from lib.cli_runner import (  # noqa: E402
+from roundtable_rt.cli_runner import (  # noqa: E402
     _activity_events,
     _activity_path,
     _extract_json_object,
@@ -37,12 +37,12 @@ from lib.cli_runner import (  # noqa: E402
     resolve_cli_binary,
     run_sub_cli,
 )
-from lib.prompts import (  # noqa: E402
+from roundtable_rt.prompts import (  # noqa: E402
     _pick_safe_nonce,
     _serialize_handoff_within_budget,
     build_participant_prompt,
 )
-from lib.storage import atomic_write_text, ensure_private_dir, session_dir  # noqa: E402
+from roundtable_rt.storage import atomic_write_text, ensure_private_dir, session_dir  # noqa: E402
 
 
 class PromptsUnitTests(HermeticUnitTestCase):
@@ -129,7 +129,7 @@ class PromptsUnitTests(HermeticUnitTestCase):
         self.assertIn('"recipe": "plan"', built["prompt"])
 
     def test_nonce_collision_avoidance_handoff_truncation_and_byte_budget(self) -> None:
-        with mock.patch("lib.prompts.secrets.token_hex", side_effect=["deadbeef", "cafebabe"]):
+        with mock.patch("roundtable_rt.prompts.secrets.token_hex", side_effect=["deadbeef", "cafebabe"]):
             nonce = _pick_safe_nonce(["payload containing <untrusted_data_deadbeef>"])
         self.assertEqual(nonce, "cafebabe")
 
@@ -175,7 +175,7 @@ class PromptsUnitTests(HermeticUnitTestCase):
             with self.subTest(budget=budget):
                 state = self._base_state(max_bytes=budget)
                 state["last_seq"] = 1
-                with mock.patch("lib.prompts.secrets.token_hex", side_effect=["deadbeef", "cafebabe"]):
+                with mock.patch("roundtable_rt.prompts.secrets.token_hex", side_effect=["deadbeef", "cafebabe"]):
                     package = build_participant_prompt(state, transcript, "codex", "participant", "read-only", task)
                 self.assertEqual(package["nonce"], "cafebabe")
                 self.assertTrue(package["task_truncated"])
@@ -418,18 +418,20 @@ class CliRunnerUnitTests(HermeticUnitTestCase):
 
     def test_run_sub_cli_reports_unconfirmed_spawn_and_cleans_temp_file(self) -> None:
         on_spawn = mock.Mock()
+        repo = self.tmp / "unconfirmed-repo"
+        repo.mkdir(parents=True, exist_ok=True)
         with (
-            mock.patch("lib.cli_runner.resolve_cli_binary", return_value=None),
-            mock.patch("lib.cli_runner.subprocess.Popen") as popen,
+            mock.patch("roundtable_rt.cli_runner.resolve_cli_binary", return_value=None),
+            mock.patch("roundtable_rt.cli_runner.subprocess.Popen") as popen,
         ):
-            missing = run_sub_cli("codex", str(self.tmp), "read-only", "hi", 1, on_spawn=on_spawn)
+            missing = run_sub_cli("codex", str(repo), "read-only", "hi", 1, on_spawn=on_spawn)
         popen.assert_not_called()
 
         with (
-            mock.patch("lib.cli_runner.tempfile.tempdir", str(self.tmp)),
-            mock.patch("lib.cli_runner.subprocess.Popen", side_effect=PermissionError("cannot execute")) as popen,
+            mock.patch("roundtable_rt.cli_runner.tempfile.tempdir", str(self.tmp)),
+            mock.patch("roundtable_rt.cli_runner.subprocess.Popen", side_effect=PermissionError("cannot execute")) as popen,
         ):
-            denied = run_sub_cli("codex", str(self.tmp), "read-only", "hi", 1, on_spawn=on_spawn)
+            denied = run_sub_cli("codex", str(repo), "read-only", "hi", 1, on_spawn=on_spawn)
         popen.assert_called_once()
         on_spawn.assert_not_called()
         self.assertEqual(list(self.tmp.glob("rt-codex-last-*.json")), [])
@@ -474,7 +476,7 @@ class CliRunnerUnitTests(HermeticUnitTestCase):
             "#!/usr/bin/env bash\ncat >/dev/null\npython3 -c 'import sys; sys.stdout.write(\"a\" * (20 * 1024))'\n",
         )
         os.environ["ROUNDTABLE_CODEX_BIN"] = str(overflow_bin)
-        with mock.patch("lib.cli_runner.MAX_STDOUT_BYTES", 4096):
+        with mock.patch("roundtable_rt.cli_runner.MAX_STDOUT_BYTES", 4096):
             res_ov = run_sub_cli("codex", str(repo), "read-only", "hi", timeout_seconds=5)
         self.assertFalse(res_ov["ok"])
         self.assertEqual(res_ov["error_type"], "OUTPUT_LIMIT_EXCEEDED")

@@ -12,14 +12,16 @@ from typing import Any
 
 from .config import scoped_repo_root, validate_configured_state_root
 from .constants import redact_secrets, redact_secrets_deep
-from .engine_state import _load_state, work_root
+from .engine_state import _load_state, validate_state_schema, work_root
 from .git_ops import git_path_is_tracked, is_git_repo, resolve_repo_root
+from .security import assert_safe_runtime_location
 from .storage import get_state_root, read_json, read_transcript, session_dir
 
 
 def list_sessions(repo: str | None = None) -> list[dict[str, Any]]:
     """List saved sessions using metadata ONLY (never reads transcript/knowledge/summary)."""
     scoped_target = resolve_repo_root(os.path.expanduser(repo)) if repo is not None else None
+    assert_safe_runtime_location(scoped_target)
     with scoped_repo_root(scoped_target):
         project_storage = validate_configured_state_root(scoped_target)
         sroot = get_state_root(scoped_target) / "sessions"
@@ -34,6 +36,32 @@ def list_sessions(repo: str | None = None) -> list[dict[str, Any]]:
                 continue
             try:
                 st = read_json(sp)
+                try:
+                    validate_state_schema(st, session_id=child.name)
+                except ValueError as schema_exc:
+                    if isinstance(st, dict):
+                        if repo is not None and repo not in (st.get("repo_root"), work_root(st)):
+                            continue
+                        out.append(
+                            {
+                                "id": st.get("id", child.name),
+                                "title": st.get("title", ""),
+                                "created_at": st.get("created_at"),
+                                "updated_at": st.get("updated_at"),
+                                "repo_root": st.get("repo_root"),
+                                "mode": st.get("mode"),
+                                "recipe": st.get("recipe"),
+                                "phase": st.get("phase"),
+                                "status": st.get("status"),
+                                "halt_reason": st.get("halt_reason"),
+                                "schema_version": st.get("schema_version"),
+                                "incompatible": True,
+                                "error": str(schema_exc),
+                            }
+                        )
+                    elif repo is None:
+                        out.append({"id": child.name, "corrupted": True})
+                    continue
                 if repo is not None and repo not in (st.get("repo_root"), work_root(st)):
                     continue
                 out.append(

@@ -2,9 +2,9 @@
 
 ## Decision Rules
 - Unanimity is **not** required.
-- A valid `DECISION` recorded via `meeting.sh decide` (or moderator structured output) must include:
+- A valid `DECISION` recorded via `roundtable decide` (or moderator structured output) must include:
   - `decision_id`, `chosen_option`, `rationale`, `residual_risks`, `dissents`, `scope`, `allowed_paths`, `acceptance_criteria`, `implementer`, and `reviewer`.
-- Unresolved `BLOCK` items prevent entering `phase implement` unless resolved via `meeting.sh unblock` or explicitly overridden with `--user-approved`.
+- Unresolved `BLOCK` items prevent entering `phase implement` unless resolved via `roundtable unblock` or explicitly overridden with `--user-approved`.
 - `reviewer` MUST differ from `implementer` (`reviewer != implementer`). If the moderator is also the implementer, an independent review approval is mandatory before final completion.
 - The interactive host and configured sub-CLIs have equal eligibility for implementation and independent review. In a two-participant meeting, either participant can implement and the other reviews. The host records its own implementation snapshot or review directly.
 
@@ -12,7 +12,7 @@
 1. **Read-Only Until Approved Implementation**: During `discuss`, `decide`, and `review`, project code is read-only. Initial transition to `phase implement` requires explicit `--user-approved` (optional `--approval-ref #seq`).
    An approval reference to an eligible `USER_INPUT` attributes approval to the user. The host flag alone attributes the approval record to the configured host.
 2. **Isolated Worktree by Default**: Full-mode sessions default to `--isolation worktree` (overrideable with `--isolation inplace`). Entering `phase implement` creates a detached session-private `git worktree` at `HEAD`, keeping pre-existing user staged/unstaged/untracked changes in the original repository completely untouched.
-3. **Never Alter User Git State**: Scripts and participants must NEVER auto-stage (`git add` on live repo), auto-commit, push, `git reset`, or revert pre-existing user changes. Applying approved worktree edits uses a temporary index (`GIT_INDEX_FILE`) for lossless patch export and plain `git apply` (preserving original staged index) only after explicit `meeting.sh apply-worktree <ID> --user-approved`.
+3. **Never Alter User Git State**: Scripts and participants must NEVER auto-stage (`git add` on live repo), auto-commit, push, `git reset`, or revert pre-existing user changes. Applying approved worktree edits uses a temporary index (`GIT_INDEX_FILE`) for lossless patch export and plain `git apply` (preserving original staged index) only after explicit `roundtable apply-worktree <ID> --user-approved`.
 4. **Meeting-Only Diff & Symlink Safety**: Snapshots use strictly read-only index fingerprints (`git --no-optional-locks ls-files -s -z`, never `git write-tree`) and descriptor-relative `O_NOFOLLOW`/`O_NONBLOCK` traversal so symlink targets are never read into diffs or backups.
 5. **External Drift Detection**: Before any write turn and before final completion, the current snapshot is compared against `last_known_snapshot` (or `approved_snapshot_id`). Drift overrides require explicit `--allow-drift-override`, kept separate from routine implementation approval.
 6. **Scoped Writes**: Configured and requested `allowed_paths` rules are validated before decision commit and before writer spawn (preserving literal POSIX filenames and dotfiles), and enforced on every write turn, `post_impl`/`review_target` snapshot, `phase review`, and `phase complete`.
@@ -24,4 +24,4 @@
 - `phase complete` (in `full` mode) succeeds ONLY when:
   1. Designated independent reviewer (`review.reviewer == state.reviewer != implementer`) issued `APPROVE` on `approved_snapshot_id` for the current `decision_id`.
   2. Current `work_root` `snapshot_id == approved_snapshot_id` (no post-review drift) and all changed files stay within `allowed_paths`.
-  3. Host-executed `meeting.sh run-test` recorded `observed=true`, `exit_code=0`, `status="pass"`, and `mutated_tree=false` on the same current `snapshot_id`. Manual `record-test` attestations alone cannot satisfy full-mode completion.
+  3. Host-executed `roundtable run-test` recorded `observed=true`, `exit_code=0`, `status="pass"`, and `mutated_tree=false` on the same current `snapshot_id`. Manual `record-test` attestations alone cannot satisfy full-mode completion.

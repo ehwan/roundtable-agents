@@ -15,7 +15,7 @@
 | `BLOCK` · `DECISION` | Critical hold (requires `block_reason` & `unblock_condition`), or moderator ruling. |
 
 ## Dynamic Priority Queue
-After each completed turn, `meeting.sh next-turn <ID>` selects the next speaker in priority order:
+After each completed turn, `roundtable next-turn <ID>` selects the next speaker in priority order:
 1. Pending `USER_INPUT` directives targeting a participant.
 2. Unresolved `BLOCK` items (routed to the moderator/user).
 3. `INTERRUPT` requests (always handled at the next safe turn boundary — NEVER terminates an in-flight call or injects mid-stream text).
@@ -30,11 +30,11 @@ Duplicate queue items are deduplicated by `(speaker, kind, ref_seq)`. The queue 
 - First call sends agenda, scope, acceptance criteria, role instructions, profile exploration guidance, and session knowledge entries.
 - Resume calls send ONLY messages with `cursor < seq <= upper_seq` (excluding self messages in the same `session_generation`) PLUS new `knowledge_delta` entries (`k_seq > knowledge_cursor`). Both cursors advance ONLY after a successful invocation.
 - Prompts are strictly bounded to `<= max_input_bytes` (default `32768`) after rendering, using a per-prompt collision-free random nonce `<untrusted_data_XXXX>` tag.
-- If a native session is lost (`SESSION_NOT_FOUND`), `meeting.sh replace-session` increments `session_generation` and rehydrates from agenda + `summary.md` + `decision.md` + `knowledge_entries` + post-summary delta while preserving the roundtable ID.
+- If a native session is lost (`SESSION_NOT_FOUND`), `roundtable replace-session` increments `session_generation` and rehydrates from agenda + `summary.md` + `decision.md` + `knowledge_entries` + post-summary delta while preserving the roundtable ID.
 
 ## Profiles, Approval-Based Degrade & Operational Limits
 - Session profiles (`--profile fast|balanced|deep`) persist resolved call/time/revision budgets and exploration guidance in `state.json` (overrideable by explicit flags).
-- Report the exact sub-CLI failure to the user first. With explicit user approval, `meeting.sh degrade <ID> --drop <cli> --reason "<ERR>" --user-approved` can drop a sub-CLI if two active participants, the host, and the moderator all remain. `meeting.sh restore` re-enables a degraded participant. In a two-participant meeting, restore CLI access and use `meeting.sh resume <ID>` after an auth, quota, or CLI availability pause.
+- Report the exact sub-CLI failure to the user first. With explicit user approval, `roundtable degrade <ID> --drop <cli> --reason "<ERR>" --user-approved` can drop a sub-CLI if two active participants, the host, and the moderator all remain. `roundtable restore` re-enables a degraded participant. In a two-participant meeting, restore CLI access and use `roundtable resume <ID>` after an auth, quota, or CLI availability pause.
 - Default (`balanced`) limits: total calls `36` (discussion `18`), moderator checks `10`, stall threshold `3`, session active time `45 min` (`2700s`), per-call timeout `8 min` (`480s`), read-only transient retry `1`.
 - An 80% warning is emitted once per numeric limit. When total budget/time is exhausted, no further model calls are started; host reports saved state directly.
 - `--count-call` counts a recorded host turn toward call limits. Token budgets apply to reported sub-CLI usage before the next call. `strict` blocks subsequent calls after any unmeasured call. Host conversation tokens are unmeasured.

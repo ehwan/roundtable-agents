@@ -16,7 +16,39 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .config import validate_configured_state_root
-from .constants import get_state_root, redact_secrets
+from .constants import MAX_STATE_SCHEMA_VERSION, MIN_STATE_SCHEMA_VERSION, get_state_root, redact_secrets
+
+
+def validate_state_schema(
+    state: Any,
+    *,
+    session_id: str | None = None,
+    min_version: int | None = None,
+    max_version: int | None = None,
+    known_migrations: set[int] | None = None,
+) -> int:
+    """Validate that a loaded session state dict has a supported ``schema_version`` (fail closed)."""
+    eff_min = MIN_STATE_SCHEMA_VERSION if min_version is None else min_version
+    eff_max = MAX_STATE_SCHEMA_VERSION if max_version is None else max_version
+    label = session_id or (state.get("id") if isinstance(state, dict) else None) or "<unknown>"
+    if not isinstance(state, dict):
+        raise ValueError(f"INVALID_STATE_SCHEMA: session {label} state must be a JSON object")
+    version = state.get("schema_version")
+    if type(version) is not int:
+        raise ValueError(
+            f"INVALID_STATE_SCHEMA: session {label} is missing an integer schema_version"
+        )
+    if version > eff_max:
+        raise ValueError(
+            f"UNSUPPORTED_STATE_SCHEMA: session {label} uses schema_version={version}, "
+            f"but this runtime supports up to {eff_max}. Upgrade roundtable to open it."
+        )
+    if version < eff_min and (known_migrations is None or version not in known_migrations):
+        raise ValueError(
+            f"UNSUPPORTED_STATE_SCHEMA: session {label} uses schema_version={version}, "
+            f"below minimum supported {eff_min} with no migration available."
+        )
+    return version
 
 
 def utc_now() -> str:

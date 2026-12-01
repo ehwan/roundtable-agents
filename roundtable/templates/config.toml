@@ -5,7 +5,7 @@
 # Supported TOML subset: [section] / [a.b] tables, # comments, quoted strings, integers, floats, booleans (true/false), and single-line string arrays.
 #
 # Every option below is commented out by default so built-in defaults and profile presets apply.
-# Uncomment and edit any setting you want to configure explicitly, or use `meeting.sh config set <key> <value>`.
+# Uncomment and edit any setting you want to configure explicitly, or use `roundtable config set <key> <value>`.
 # Never store API keys, tokens, or credentials in this file.
 
 # Live session storage (trusted user config only)
@@ -24,7 +24,7 @@
 # (type: str; default: unset)
 # dir = ".roundtable/sessions"
 
-# Default session options (overridden by CLI flags on `meeting.sh init`)
+# Default session options (overridden by CLI flags on `roundtable init`)
 [defaults]
 # Default interactive host CLI (agy, codex, or claude).
 # (type: str; allowed: agy | codex | claude; default: "agy")
@@ -58,7 +58,7 @@
 # (type: str; default: unset)
 # review_base = "HEAD"
 
-# Default timeout in seconds for host-executed `meeting.sh run-test` commands.
+# Default timeout in seconds for host-executed `roundtable run-test` commands.
 # (type: int; min: 1; default: 300)
 # test_timeout = 300
 

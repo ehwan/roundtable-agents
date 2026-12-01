@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1288,60 +1289,56 @@ class RoundtableAcceptanceTests(unittest.TestCase):
 
     def test_skill_sync_stages_replacements_and_guards_active_sessions(self) -> None:
         dev = self.tmp / "development"
+        fake_home = self.tmp / "dev-sync-home"
+        fake_home.mkdir()
+        sync_env = dict(self.env, HOME=str(fake_home))
         shutil.copytree(SKILL_SRC, dev / "roundtable")
         (dev / "scripts").mkdir()
         dev_sync = dev / "scripts" / "dev_sync.sh"
         shutil.copy2(WORKSPACE_ROOT / "scripts" / "dev_sync.sh", dev_sync)
-        sync = str(dev / "roundtable" / "scripts" / "sync_skill.sh")
-        destination = dev / ".agents" / "skills" / "roundtable"
-        self.assertNotEqual(self._run(str(dev_sync), ["--check"], expect_ok=False)[0], 0)
+        destination = fake_home / ".agents" / "skills" / "roundtable"
+        self.assertNotEqual(self._run(str(dev_sync), ["--check"], expect_ok=False, env=sync_env)[0], 0)
         self.assertFalse(destination.exists())
-        _, output, _ = self._run(str(dev_sync), [])
+        _, output, _ = self._run(str(dev_sync), [], env=sync_env)
         self.assertIn("/skills reload", output)
-        self.assertTrue((dev / ".claude/skills/roundtable/SKILL.md").is_file())
+        self.assertTrue((fake_home / ".claude/skills/roundtable/SKILL.md").is_file())
+        self.assertTrue((fake_home / ".local/bin/roundtable").is_file())
+        self.assertFalse((destination / "scripts").exists())
         metadata = json.loads((destination / ".skill_meta.json").read_text())
         self.assertRegex(metadata["version"], r"^\d+\.\d+\.\d+$")
         self.assertRegex(metadata["content_sha256"], r"^[a-f0-9]{64}$")
         self.assertFalse(list(destination.rglob("*.pyc")))
-        self._run(str(dev_sync), ["--check"])
+        self._run(str(dev_sync), ["--check"], env=sync_env)
         stale = destination / "old-only"
         stale.touch()
-        self.assertNotEqual(self._run(str(dev_sync), ["--check"], expect_ok=False)[0], 0)
+        self.assertNotEqual(self._run(str(dev_sync), ["--check"], expect_ok=False, env=sync_env)[0], 0)
 
         repo = _init_git_repo(self.tmp / "sync-repo")
         sid = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "Sync Guard", "--agenda", "Guard"])["session_id"]
-        rc, _, error = self._run(sync, [str(destination)], expect_ok=False)
+        rc, _, error = self._run(str(dev_sync), [], expect_ok=False, env=sync_env)
         self.assertNotEqual(rc, 0)
         self.assertIn(sid, error)
         self.assertTrue(stale.exists())
-
-        guarded_project = self.tmp / "guarded-project"
-        claude_copy = guarded_project / ".claude/skills/roundtable"
-        claude_copy.mkdir(parents=True)
-        rc, _, error = self._run(sync, ["local", str(guarded_project)], expect_ok=False)
-        self.assertNotEqual(rc, 0)
-        self.assertIn(sid, error)
-        self.assertFalse((guarded_project / ".agents").exists())
 
         self._json(self.meeting_sh, ["pause", sid])
         state_path = self.state_dir / "sessions" / sid / "state.json"
         state = json.loads(state_path.read_text())
         state["active_call"] = {"pid": os.getpid()}
         state_path.write_text(json.dumps(state))
-        self.assertNotEqual(self._run(sync, [str(destination)], expect_ok=False)[0], 0)
+        self.assertNotEqual(self._run(str(dev_sync), [], expect_ok=False, env=sync_env)[0], 0)
         self.assertTrue(stale.exists())
 
         inode = destination.stat().st_ino
-        self._run(sync, [str(destination), "--force"])
+        self._run(str(dev_sync), ["--force"], env=sync_env)
         self.assertNotEqual(destination.stat().st_ino, inode)
         self.assertFalse(stale.exists())
-        self._run(str(dev_sync), ["--check"])
+        self._run(str(dev_sync), ["--check"], env=sync_env)
         self.assertEqual(list(destination.parent.glob(".roundtable-sync-*")), [])
 
-        fifo = dev / "roundtable" / "copy-failure"
+        fifo = dev / "roundtable" / "rules" / "copy-failure.md"
         os.mkfifo(fifo)
         inode = destination.stat().st_ino
-        self.assertNotEqual(self._run(sync, ["--force", str(destination)], expect_ok=False)[0], 0)
+        self.assertNotEqual(self._run(str(dev_sync), ["--force"], expect_ok=False, env=sync_env)[0], 0)
         self.assertEqual(destination.stat().st_ino, inode)
         self.assertEqual(json.loads((destination / ".skill_meta.json").read_text()), metadata)
         self.assertEqual(list(destination.parent.glob(".roundtable-sync-*")), [])
@@ -1506,9 +1503,9 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertNotIn("2020-12", schema_obj.get("$schema", ""))
 
         sys.path.insert(0, str(SKILL_SRC / "scripts"))
-        from lib.constants import validate_speech_act
-        from lib.git_ops import check_allowed_paths, is_allowed_paths_subset
-        from lib.usage import parse_codex_usage
+        from roundtable_rt.constants import validate_speech_act
+        from roundtable_rt.git_ops import check_allowed_paths, is_allowed_paths_subset
+        from roundtable_rt.usage import parse_codex_usage
 
         ok_incomplete, errs_incomplete = validate_speech_act({"type": "PASS", "summary": "x", "content": "y"})
         self.assertFalse(ok_incomplete)
@@ -2121,7 +2118,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self._set_script("claude", [{"exit_code": 1, "stderr": "429 quota exceeded"}])
         r_fail = self._json(self.invoke_sh, [sid, "--participant", "claude"], expect_ok=False)
         self.assertTrue(r_fail["can_degrade"])
-        self.assertIn("meeting.sh degrade", r_fail["degrade_hint"])
+        self.assertIn("roundtable degrade", r_fail["degrade_hint"])
 
         # Degrade without --user-approved MUST fail
         rc_no, _, _ = self._run(self.meeting_sh, ["degrade", sid, "--drop", "claude", "--reason", "quota"], expect_ok=False)
@@ -2370,7 +2367,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 self.assertFalse(log["spawned"])
                 self.assertEqual(step["status"], "paused")
                 self.assertEqual(step["next_turn"]["next_speaker"], "user")
-                self.assertEqual(step["suggested_command"], f"./scripts/status.sh {sid}")
+                self.assertEqual(step["suggested_command"], f"roundtable status {sid}")
 
                 next_step = self._json(self.meeting_sh, ["step", sid, "--execute"])
                 self.assertFalse(next_step["executed"])
@@ -2488,7 +2485,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                     if host_implements:
                         step = self._json(self.meeting_sh, ["step", sid, "--execute"])
                         self.assertFalse(step["executed"])
-                        self.assertEqual(step["suggested_command"], f"./scripts/meeting.sh snapshot {sid} --kind post_impl")
+                        self.assertEqual(step["suggested_command"], f"roundtable snapshot {sid} --kind post_impl")
                         (work_root / "src/app.py").write_text(changed)
                         self._json(self.meeting_sh, ["snapshot", sid, "--kind", "post_impl"])
                     else:
@@ -2697,7 +2694,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
 
     def test_run_sub_cli_drops_host_markers_and_preserves_login_environment(self) -> None:
         with mock.patch.object(sys, "path", [str(SKILL_SRC / "scripts"), *sys.path]):
-            from lib import cli_runner
+            from roundtable_rt import cli_runner
 
         host_env = {
             "CLAUDECODE": "1",
@@ -2729,9 +2726,8 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             **login_env, "ROUNDTABLE_SUBCLI": "1", "ROUNDTABLE_PARTICIPANT": "claude",
         })
 
-    def test_sync_skill_installs_all_hosts_for_each_scope_without_agent_clis(self) -> None:
+    def test_install_installs_all_hosts_without_agent_clis(self) -> None:
         home = self.tmp / "fixture-home"
-        project = self.tmp / "project with spaces"
         tools_dir = self.tmp / "installation-tools"
         tools_dir.mkdir()
         for tool in ("bash", "dirname", "git", "python3"):
@@ -2739,99 +2735,93 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             self.assertIsNotNone(binary)
             (tools_dir / tool).symlink_to(binary)
         env = dict(self.env, HOME=str(home), PATH=str(tools_dir))
-        sync = str(SKILL_SRC / "scripts/sync_skill.sh")
-        for flags, destinations in (
-            (["global"], [
-                home / ".gemini/config/skills/roundtable",
-                home / ".agents/skills/roundtable",
-                home / ".claude/skills/roundtable",
-            ]),
-            (["local", str(project)], [
-                project / ".agents/skills/roundtable",
-                project / ".claude/skills/roundtable",
-            ]),
-        ):
-            with self.subTest(target=flags):
-                check_flags = ["--check", *flags]
-                rc, _, error = self._run(sync, check_flags, expect_ok=False, env=env)
-                self.assertEqual(rc, 1)
-                for destination in destinations:
-                    self.assertIn(str(destination), error)
-                    self.assertFalse(destination.exists())
+        installer = ["-I", "-B", str(SKILL_SRC / "scripts/roundtable_main.py"), "install"]
+        destinations = [
+            home / ".gemini/config/skills/roundtable",
+            home / ".agents/skills/roundtable",
+            home / ".claude/skills/roundtable",
+        ]
+        rc, _, error = self._run(sys.executable, [*installer, "--check"], expect_ok=False, env=env)
+        self.assertEqual(rc, 1)
+        for destination in destinations:
+            self.assertIn(str(destination), error)
+            self.assertFalse(destination.exists())
 
-                self._run(sync, flags, env=env)
-                _, output, _ = self._run(sync, check_flags, env=env)
-                for destination in destinations:
-                    self.assertTrue((destination / "SKILL.md").is_file())
-                    self.assertIn(f"Skill in sync: {destination}", output)
+        self._run(sys.executable, installer, env=env)
+        _, output, _ = self._run(sys.executable, [*installer, "--check"], env=env)
+        for destination in destinations:
+            self.assertTrue((destination / "SKILL.md").is_file())
+            self.assertIn(f"Skill in sync: {destination}", output)
 
-                stale = destinations[0] / "old-only"
-                stale.touch()
-                rc, output, error = self._run(sync, check_flags, expect_ok=False, env=env)
-                self.assertEqual(rc, 1)
-                self.assertIn(str(destinations[0]), error)
-                self.assertIn(f"Skill in sync: {destinations[-1]}", output)
-                self._run(sync, flags, env=env)
-                self.assertFalse(stale.exists())
-                self._run(sync, check_flags, env=env)
+        stale = destinations[0] / "old-only"
+        stale.touch()
+        rc, output, error = self._run(sys.executable, [*installer, "--check"], expect_ok=False, env=env)
+        self.assertEqual(rc, 1)
+        self.assertIn(str(destinations[0]), error)
+        self.assertIn(f"Skill in sync: {destinations[-1]}", output)
+        self._run(sys.executable, installer, env=env)
+        self.assertFalse(stale.exists())
+        self._run(sys.executable, [*installer, "--check"], env=env)
 
-    def test_sync_skill_validates_all_project_targets_before_installing(self) -> None:
-        project = self.tmp / "project"
-        agents_skills = project / ".agents/skills"
-        claude_skills = project / ".claude/skills"
+    def test_install_validates_all_home_targets_before_installing(self) -> None:
+        home = self.tmp / "fixture-home"
+        claude_skills = home / ".claude/skills"
         claude_skills.mkdir(parents=True)
         claude_copy = claude_skills / "roundtable"
         claude_copy.symlink_to(self.tmp / "outside", target_is_directory=True)
-        sync = str(SKILL_SRC / "scripts/sync_skill.sh")
-        flags = ["local", str(project)]
+        installer = ["-I", "-B", str(SKILL_SRC / "scripts/roundtable_main.py"), "install"]
+        env = dict(self.env, HOME=str(home))
 
-        rc, _, error = self._run(sync, flags, expect_ok=False)
+        rc, _, error = self._run(sys.executable, installer, expect_ok=False, env=env)
         self.assertNotEqual(rc, 0)
         self.assertIn(f"Install target is a symlink: {claude_copy}", error)
-        self.assertFalse(agents_skills.exists())
+        for path in (home / ".agents", home / ".gemini", home / ".local"):
+            self.assertFalse(path.exists())
 
-        claude_copy.unlink()
-        claude_skills.rmdir()
-        claude_skills.symlink_to(agents_skills, target_is_directory=True)
-        _, output, _ = self._run(sync, flags)
-        self.assertEqual(output.count("Synced "), 1)
-        self.assertTrue((claude_copy / "SKILL.md").is_file())
-
-    def test_sync_skill_rejects_removed_host_targets_without_writing(self) -> None:
+    def test_install_rejects_positional_targets_without_writing(self) -> None:
         home = self.tmp / "fixture-home"
         project = self.tmp / "project"
         project.mkdir()
         env = dict(self.env, HOME=str(home))
-        sync = str(SKILL_SRC / "scripts/sync_skill.sh")
+        installer = ["-I", "-B", str(SKILL_SRC / "scripts/roundtable_main.py"), "install"]
         for flags in (
+            ["global"],
             ["agy-global"],
             ["codex-global"],
             ["claude-global"],
             ["claude-local"],
             ["claude-local", str(project)],
+            ["local"],
+            ["local", str(project)],
+            [str(project)],
         ):
             with self.subTest(target=flags):
                 proc = subprocess.run(
-                    [sync, *flags], cwd=project, env=env, capture_output=True, text=True,
+                    [sys.executable, *installer, *flags], cwd=project, env=env, capture_output=True, text=True,
                 )
                 self.assertEqual(proc.returncode, 2)
-                self.assertIn(f"Unknown install target {flags[0]!r}", proc.stderr)
+                self.assertIn("unrecognized arguments", proc.stderr)
                 self.assertFalse(home.exists())
                 self.assertEqual(list(project.iterdir()), [])
 
     def test_verify_env_checks_only_selected_clis_and_smokes_only_sub_clis(self) -> None:
         probe_log = self.log_dir / "verify-probes.txt"
+        env = self.env.copy()
         for cli in ("agy", "codex", "claude"):
             stub = self.bin_dir / cli
+            key = f"ROUNDTABLE_{cli.upper()}_BIN"
+            wrapped = shlex.quote(env[key])
             stub.write_text(
                 '#!/usr/bin/env bash\n'
+                f'if [[ "${{ROUNDTABLE_SUBCLI:-0}}" == 1 ]]; then exec {wrapped} "$@"; fi\n'
                 'printf "%s %s\\n" "${0##*/}" "$*" >> "$RT_VERIFY_PROBES"\n'
                 'printf "mock %s\\n" "${0##*/}"\n'
             )
             stub.chmod(0o755)
+            env[key] = str(stub)
         verify = str(SKILL_SRC / "scripts/verify_env.sh")
         env = dict(
-            self.env,
+            env,
             HOME=str(self.tmp / "verify-home"),
             PATH=f"{self.bin_dir}{os.pathsep}{self.env.get('PATH', os.defpath)}",
             RT_VERIFY_PROBES=str(probe_log),

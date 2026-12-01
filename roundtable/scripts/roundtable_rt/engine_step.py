@@ -8,7 +8,8 @@ import time
 from typing import Any
 
 from .constants import CLOSING_WRAP_UP_RATIO, RECIPE_DEFINITIONS, SUB_CLIS, active_participants
-from .storage import is_pid_alive, read_json, read_transcript, state_path
+from .security import assert_safe_runtime_location
+from .storage import is_pid_alive, read_json, read_transcript, state_path, validate_state_schema
 from .usage import current_active_seconds
 
 
@@ -162,10 +163,10 @@ def _active_call_is_stale(active_call: dict[str, Any] | None) -> bool:
 
 
 def _suggest_command(session_id: str, status: dict[str, Any]) -> str | None:
-    status_command = f"./scripts/status.sh {session_id}"
+    status_command = f"roundtable status {session_id}"
     if status.get("active_call"):
         if _active_call_is_stale(status["active_call"]):
-            return f"./scripts/meeting.sh recover {session_id}"
+            return f"roundtable recover {session_id}"
         return status_command
     if status["status"] == "paused":
         return status_command
@@ -179,25 +180,22 @@ def _suggest_command(session_id: str, status: dict[str, Any]) -> str | None:
     host = status["host"]
     if speaker == host:
         if phase == "implement" and role == "implementer":
-            return f"./scripts/meeting.sh snapshot {session_id} --kind post_impl"
+            return f"roundtable snapshot {session_id} --kind post_impl"
         if phase == "review" and role == "reviewer":
-            target_snap = (
-                (read_json(state_path(session_id)).get("review") or {}).get("target_snapshot_id")
-                or "<SNAPSHOT_ID>"
-            )
+            target_snap = status.get("target_snapshot_id") or "<SNAPSHOT_ID>"
             return (
-                f"./scripts/meeting.sh record-review {session_id} --reviewer {host} "
+                f"roundtable record-review {session_id} --reviewer {host} "
                 f"--verdict <VERDICT> --snapshot-id {target_snap} --summary '...' --content '...'"
             )
         return (
-            f"./scripts/meeting.sh record {session_id} --speaker {host} --role {role} "
+            f"roundtable record {session_id} --speaker {host} --role {role} "
             "--type PROPOSE --summary '...' --content '...' --count-call"
         )
 
     sub_cli_turn = _step_sub_cli_turn(status)
     if sub_cli_turn:
         return (
-            f"./scripts/invoke.sh {session_id} --participant {speaker} --role {role} "
+            f"roundtable invoke {session_id} --participant {speaker} --role {role} "
             f"--mode {sub_cli_turn['mode']}"
         )
     return status_command if speaker == "user" else None
@@ -238,10 +236,10 @@ def _unresolved_questions(state: dict[str, Any], transcript: list[dict[str, Any]
 
 def _closing_commands(session_id: str, state: dict[str, Any], recipe: str) -> list[str]:
     moderator = state.get("moderator") or "<MODERATOR>"
-    summary_cmd = f"./scripts/meeting.sh summary {session_id} --content '<SUMMARY>'"
-    complete_cmd = f"./scripts/meeting.sh phase {session_id} complete --reason '<REASON>'"
+    summary_cmd = f"roundtable summary {session_id} --content '<SUMMARY>'"
+    complete_cmd = f"roundtable phase {session_id} complete --reason '<REASON>'"
     decide_base = (
-        f"./scripts/meeting.sh decide {session_id} --by {moderator} --decision-id <DECISION_ID> "
+        f"roundtable decide {session_id} --by {moderator} --decision-id <DECISION_ID> "
         "--chosen '<CHOSEN_OPTION>' --rationale '<RATIONALE>' --scope '<SCOPE>'"
     )
     decide_tail = " --allowed-path <PATH> --criteria '<ACCEPTANCE_CRITERION>'"
@@ -250,7 +248,7 @@ def _closing_commands(session_id: str, state: dict[str, Any], recipe: str) -> li
         # Full mode keeps the decide -> implement -> review gates instead of a direct completion.
         return [
             decide_base + " --implementer <IMPLEMENTER> --reviewer <REVIEWER>" + decide_tail,
-            f"./scripts/meeting.sh phase {session_id} implement --user-approved --approval-ref <USER_INPUT_SEQ>",
+            f"roundtable phase {session_id} implement --user-approved --approval-ref <USER_INPUT_SEQ>",
         ]
     actions = (RECIPE_DEFINITIONS.get(recipe, {}).get("closing") or {}).get("close_actions") or []
     by_action = {"summary": summary_cmd, "decide": decide_cmd, "complete": complete_cmd}
@@ -274,9 +272,13 @@ def _read_consistent_view(
         transcript = read_transcript(session_id, ignore_corrupt_tail=True)
         after = sp.read_bytes()
         state = json.loads(after.decode("utf-8"))
+        validate_state_schema(state, session_id=session_id)
+        assert_safe_runtime_location(state.get("repo_root"))
         last_tr_seq = int(transcript[-1].get("seq", 0)) if transcript else 0
         if before == after and last_tr_seq <= int(state.get("last_seq", 0)):
             return state, transcript, True
+    validate_state_schema(state, session_id=session_id)
+    assert_safe_runtime_location(state.get("repo_root"))
     return state, transcript, False
 
 
@@ -333,12 +335,12 @@ def _build_closing_recommendation(
     deferred: list[str] = []
     if not consistent:
         deferred.append(
-            "the session changed while it was being read; step again (run meeting.sh recover if this persists)"
+            "the session changed while it was being read; step again (run roundtable recover if this persists)"
         )
     if state.get("active_call"):
         deferred.append("a participant call is in flight; wait for it or recover before closing")
     if open_blocks:
-        deferred.append("unresolved BLOCK " + ", ".join(f"#{s}" for s in open_blocks) + " (use meeting.sh unblock)")
+        deferred.append("unresolved BLOCK " + ", ".join(f"#{s}" for s in open_blocks) + " (use roundtable unblock)")
     if open_questions:
         deferred.append(
             "unanswered QUESTION " + ", ".join(f"#{s}" for s in open_questions)

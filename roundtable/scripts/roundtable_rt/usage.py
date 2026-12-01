@@ -7,7 +7,8 @@ import time
 from typing import Any
 
 from .constants import DEFAULT_HOST, PARTICIPANTS, PARTICIPANT_LABELS, active_participants, session_host, session_participants
-from .storage import read_json, read_recent_live_events, read_transcript, state_path, utc_now
+from .security import assert_safe_runtime_location
+from .storage import read_json, read_recent_live_events, read_transcript, state_path, validate_state_schema, utc_now
 
 
 def init_usage_state(host: str = DEFAULT_HOST, participants: tuple[str, ...] = PARTICIPANTS) -> dict[str, Any]:
@@ -452,13 +453,23 @@ def _format_participant_usage_line(name: str, p_usage: dict[str, Any], is_inflig
     return f"{label} {in_part} / {out_part}{extra_in} · {scope}{inflight_suffix}"
 
 
-def build_readonly_status(session_id: str, next_turn_info: dict[str, Any] | None = None) -> dict[str, Any]:
+def build_readonly_status(
+    session_id: str,
+    next_turn_info: dict[str, Any] | None = None,
+    *,
+    state: dict[str, Any] | None = None,
+    transcript: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Pure read-only status snapshot (never acquires exclusive lock, never mutates files)."""
-    spath = state_path(session_id)
-    if not spath.exists():
-        raise FileNotFoundError(f"Session not found: {session_id}")
-    state = read_json(spath)
-    transcript = read_transcript(session_id, ignore_corrupt_tail=True)
+    if state is None:
+        spath = state_path(session_id)
+        if not spath.exists():
+            raise FileNotFoundError(f"Session not found: {session_id}")
+        state = read_json(spath)
+    validate_state_schema(state, session_id=session_id)
+    assert_safe_runtime_location(state.get("repo_root"))
+    if transcript is None:
+        transcript = read_transcript(session_id, ignore_corrupt_tail=True)
 
     now = time.time()
     elapsed_sec = current_active_seconds(state, now)

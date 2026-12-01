@@ -12,23 +12,25 @@ This project started after seeing [Gemini Neon's Chain-of-Thought](https://www.r
 
 ## Quick Start
 
-To run a roundtable, install and sign in to **at least two** of Antigravity (`agy`), Codex (`codex`), and Claude Code (`claude`). [Hosts and roles](#hosts-and-roles)
+**Prerequisites**
 
-Run the installer from the checkout to set up the Roundtable skill for Antigravity, Codex, and Claude Code in one step.
+- **Python 3.10+**.
+- **At least two** installed and signed-in CLIs from Antigravity (`agy`), Codex (`codex`), and Claude Code (`claude`). [Hosts and roles](#hosts-and-roles)
+
+Clone this repository or extract its source ZIP. From the source directory, install the CLI and all three host skills.
 
 ```bash
-# Available across your projects
-./roundtable/scripts/sync_skill.sh global
-
-# Or install for one project
-./roundtable/scripts/sync_skill.sh local /path/to/your/project
+python3 -I -B ./roundtable/scripts/roundtable_main.py install
+roundtable verify --self
 ```
 
-Installation copies local files using Bash, Git, and Python 3.10+. The example below uses `codex` and `claude`.
+Add `~/.local/bin` to your `PATH` to use the CLI across projects. Run the installer again after updating the source. [Install from a release](docs/commands.md#install-from-a-release) offers a packaged download.
+
+Git is required for Git repository meetings, worktrees, diff-based review, and patch application. Discussion and planning in ordinary folders work without Git. Git repositories store meeting data in `.roundtable-tmp/` by default.
 
 ### Example in Action
 
-With the skill installed globally or for this checkout, open Codex here to try a discussion-only roundtable.
+With the skill installed globally, open Codex in any project to try a discussion-only roundtable.
 
 **Prompt**
 
@@ -61,7 +63,7 @@ Use `$roundtable` in Codex and `/roundtable` in Claude Code and Antigravity.
 
 For `plan` and `brainstorm`, `step` reports `closing_recommendation` to help you decide when to wrap up. [Recipe closing guidance](docs/commands.md#recipe-closing-guidance)
 
-At a project's first meeting, the skill previews the profile, mode, language, and isolation defaults. [First-meeting setup](roundtable/SKILL.md#0-first-meeting-setup) · [Workflow recipes](roundtable/SKILL.md#workflow-recipes) · [Install and invoke](roundtable/SKILL.md#install-and-invoke)
+At a project's first meeting, the skill checks `roundtable capabilities --json` and previews the profile, mode, language, and isolation defaults. [First-meeting setup](roundtable/SKILL.md#0-capability-check--first-meeting-setup) · [Workflow recipes](roundtable/SKILL.md#workflow-recipes) · [Install and invoke](roundtable/SKILL.md#install-and-invoke)
 
 ## Hosts and Roles
 
@@ -89,7 +91,7 @@ flowchart LR
     Complete -. "User approves apply-worktree" .-> Apply["Apply to project"]
 ```
 
-Full mode defaults to an isolated Git worktree. The host records the test result and the reviewer binds their verdict to the tested snapshot. Use `status.sh --watch` to follow turns in a separate terminal or `view.sh` to inspect the saved discussion and verdict. [Command reference](docs/commands.md)
+Full mode defaults to an isolated Git worktree. The host records the test result and the reviewer binds their verdict to the tested snapshot. Use `roundtable status --watch` to follow turns in a separate terminal, `roundtable view` to inspect the saved discussion and verdict, or `roundtable self rollback` to revert a runtime upgrade. [Command reference](docs/commands.md)
 
 ## Three-Agent Example
 

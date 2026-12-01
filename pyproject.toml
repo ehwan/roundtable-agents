@@ -1,0 +1,16 @@
+[build-system]
+requires = []
+build-backend = "pep517_backend"
+backend-path = ["packaging"]
+
+[project]
+name = "roundtable-agents"
+version = "0.3.0"
+description = "Local multi-agent roundtable orchestrator for Antigravity, Codex CLI, and Claude Code."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+roundtable = "roundtable_rt.cli:main"

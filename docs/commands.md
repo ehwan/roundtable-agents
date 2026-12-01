@@ -1,6 +1,6 @@
 # Command Reference
 
-Every wrapper script lives under `roundtable/scripts/` (or `./scripts/` inside an installed skill directory), except `scripts/dev_sync.sh` which is development-only in this repository.
+Roundtable runs from the user-space CLI (`roundtable`, installed at `~/.local/bin/roundtable` -> `~/.local/bin/.roundtable/roundtable-<ver>-<sha>.pyz`). Installed skill directories contain only Markdown documentation (zero executable scripts). The checkout provides bootstrap and development wrappers under `roundtable/scripts/` and `scripts/dev_sync.sh`.
 
 Runtime transcript summaries and formatted status lines follow the session's active language behavior. The examples below show realistic CLI inputs and outputs matching the actual command parsers.
 
@@ -16,7 +16,7 @@ Warnings emit once at 80% of each numeric budget. Optional per-sub-CLI token cap
 
 ## Workflow Recipes (`--recipe`)
 
-Built-in Tier 1 recipes bundle common read-only workflows for `meeting.sh init --recipe <name>` and `config.sh show --recipe <name>`. Precedence is `CLI flags > --recipe > environment variables > repo .roundtable.toml > user config.toml > profile/defaults`, while preserving all repository trust and budget clamping rules.
+Built-in Tier 1 recipes bundle common read-only workflows for `roundtable init --recipe <name>` and `roundtable config show --recipe <name>`. Precedence is `CLI flags > --recipe > environment variables > repo .roundtable.toml > user config.toml > profile/defaults`, while preserving all repository trust and budget clamping rules.
 
 | Recipe | Overrides | Summary |
 | --- | --- | --- |
@@ -26,7 +26,7 @@ Built-in Tier 1 recipes bundle common read-only workflows for `meeting.sh init -
 
 ### Recipe closing guidance
 
-During the `discuss` phase of a recipe meeting, `meeting.sh step` adds a read-only `closing_recommendation` object (otherwise `null`). It never changes the session; the host decides whether to run the suggested commands.
+During the `discuss` phase of a recipe meeting, `roundtable step` adds a read-only `closing_recommendation` object (otherwise `null`). It never changes the session; the host decides whether to run the suggested commands.
 
 | `stage` | Trigger | `should_close` |
 | --- | --- | --- |
@@ -34,14 +34,14 @@ During the `discuss` phase of a recipe meeting, `meeting.sh step` adds a read-on
 | `ready_to_close` | All active participants signalled `AGREE`/`PASS`/`CONSENSUS` since the last substantive entry, the stall limit was reached, or a discussion/call/time budget is exhausted. | `true` |
 | `wrap_up_soon` | Any discussion/call/time budget reached 80%. | `false` |
 
-Priority is `deferred > ready_to_close > wrap_up_soon`. A `QUESTION` counts as answered only when its addressee records an entry after the question whose `reply_to` is the question's `#seq`. Entries recorded before the question and a `PASS` without `reply_to` do not answer it. A question addressed to the user is answered only by a later `USER_INPUT`, so a user `PASS` leaves it open. Record the answer with `meeting.sh record <ID> --speaker user --role user --type USER_INPUT --reply-to <QUESTION_SEQ> ...`. Clear a `BLOCK` with `meeting.sh unblock`.
+Priority is `deferred > ready_to_close > wrap_up_soon`. A `QUESTION` counts as answered only when its addressee records an entry after the question whose `reply_to` is the question's `#seq`. Entries recorded before the question and a `PASS` without `reply_to` do not answer it. A question addressed to the user is answered only by a later `USER_INPUT`, so a user `PASS` leaves it open. Record the answer with `roundtable record <ID> --speaker user --role user --type USER_INPUT --reply-to <QUESTION_SEQ> ...`. Clear a `BLOCK` with `roundtable unblock`.
 
 The object also carries `template_sections` (the closing summary or decision outline), `suggested_closing_commands`, and `handoff_hint`:
 
 | Recipe | `template_sections` | Closing commands |
 | --- | --- | --- |
-| `brainstorm` | `options`, `trade_offs`, `priorities`, `validation_questions` | `meeting.sh summary`, then `meeting.sh phase <ID> complete` |
-| `plan` | `chosen_option`, `rationale`, `scope`, `allowed_paths`, `acceptance_criteria` | `meeting.sh decide` with `--by`, `--decision-id`, `--chosen`, `--rationale`, `--scope`, `--allowed-path`, `--criteria`, then `meeting.sh phase <ID> complete` |
+| `brainstorm` | `options`, `trade_offs`, `priorities`, `validation_questions` | `roundtable summary`, then `roundtable phase <ID> complete` |
+| `plan` | `chosen_option`, `rationale`, `scope`, `allowed_paths`, `acceptance_criteria` | `roundtable decide` with `--by`, `--decision-id`, `--chosen`, `--rationale`, `--scope`, `--allowed-path`, `--criteria`, then `roundtable phase <ID> complete` |
 | `review` | `verdict`, `snapshot_id`, `findings`, `unverified_scope` | Metadata only. No closing recommendation is produced, even when `--mode discuss` overrides the recipe mode. Review sessions close through `record-review` outside the `discuss` phase. |
 
 If `--mode full` overrides the recipe mode, the commands follow the full workflow instead: `decide` with `--implementer`/`--reviewer`, then `phase <ID> implement --user-approved`. Follow `handoff_hint` to carry the result into the next meeting.
@@ -52,12 +52,12 @@ If `--mode full` overrides the recipe mode, the commands follow the full workflo
 
 ### `verify_env.sh`
 
-Check local tools, CLI capability flags, state directory validity, write access, auth status, and optional live `--smoke` checks for sub-CLIs. The check exits early if `python3` on `PATH` is missing or cannot run Python 3.10 or later.
+Check local tools, CLI capability flags, state directory validity, write access, auth status, and optional live `--smoke` checks for sub-CLIs. The source diagnostic starts Python 3.10+ from `/usr/bin`, `/usr/local/bin`, or `/opt/homebrew/bin` after resolving its path against the repository boundary. Live smoke checks reuse the Git and CLI executable paths approved for the target repository.
 
 ```bash
-./scripts/verify_env.sh --host agy --participants agy,codex,claude --repo /path/to/repo
-./scripts/verify_env.sh --host codex --no-auth
-./scripts/verify_env.sh --host agy --smoke
+./roundtable/scripts/verify_env.sh --host agy --participants agy,codex,claude --repo /path/to/repo
+./roundtable/scripts/verify_env.sh --host codex --no-auth
+./roundtable/scripts/verify_env.sh --host agy --smoke
 ```
 
 Sample output:
@@ -80,44 +80,82 @@ Kernel          : Linux 6.12.15 x86_64
   [OK]   claude auth status: logged in
 ```
 
+#### Check access from the host sandbox
+
+Install or update the runtime in a user terminal. In each actual host session, run these commands using its sandboxed shell tool:
+
+```bash
+roundtable capabilities --json
+roundtable verify --self --repo "$PWD"
+```
+
+Use `"$HOME/.local/bin/roundtable"` when the shell's `PATH` omits the launcher. For a disposable test installation, confirm the host can execute the launcher and write to the project state directory, and that it rejects writes to the launcher and its archive directory. Separately check worktree creation in a disposable repository and one sub-CLI call with the relevant login, state access, and network permissions.
+
+| Host | Sandbox settings to check |
+| --- | --- |
+| Antigravity CLI | Enable the terminal sandbox and confirm read access to the launcher, archive, and pinned Python. The preset and path grants determine whether a shell command asks for approval. [Antigravity terminal sandbox](https://antigravity.google/docs/sandbox?tab=cli) |
+| Codex | Check the active permission profile. The built-in `:workspace` profile protects `.git`, so worktree operations can require a separate approval. [Codex permissions](https://learn.chatgpt.com/docs/permissions) |
+| Claude Code | Enable the Bash sandbox. On Linux, check for `bubblewrap` and `socat`. Auto-allow controls approvals for sandboxed commands. `failIfUnavailable` and `allowUnsandboxedCommands` control what happens when sandboxing is unavailable or a command fails. [Claude Code sandboxing](https://code.claude.com/docs/en/sandboxing) |
+
 #### Real-host smoke checklist
 
 `verify_env.sh --smoke` sends one schema-checked call to each sub-CLI in a temporary Git repository. Before relying on a new host, sandbox, or CLI version, also run this checklist on a disposable meeting in the real host:
 
-1. **Environment**: `./scripts/verify_env.sh --host <HOST> --participants <LIST> --repo <REPO> --smoke` reports `[OK]` for every tool, auth check, and smoke call.
-2. **First call**: `init` a throwaway `brainstorm` meeting and run `meeting.sh step <ID>` without `--execute`. If `next_turn` names the host, `step --execute` returns `executed: false`. Record the host turn with the `suggested_command` (`record ... --count-call`) first, then step again. Once a sub-CLI is next, run `meeting.sh step <ID> --execute` and confirm `executed: true`, `invocation.ok: true`, and that `status.sh <ID>` shows the recorded statement.
+1. **Environment**: `./roundtable/scripts/verify_env.sh --host <HOST> --participants <LIST> --repo <REPO> --smoke` reports `[OK]` for every tool, auth check, and smoke call.
+2. **First call**: `init` a throwaway `brainstorm` meeting and run `roundtable step <ID>` without `--execute`. If `next_turn` names the host, `step --execute` returns `executed: false`. Record the host turn with the `suggested_command` (`record ... --count-call`) first, then step again. Once a sub-CLI is next, run `roundtable step <ID> --execute` and confirm `executed: true`, `invocation.ok: true`, and that `roundtable status <ID>` shows the recorded statement.
 3. **Resume**: Keep alternating between host turns (recorded from `suggested_command`) and `step --execute` until the same sub-CLI speaks again. Confirm the second call resumes that participant's native CLI session instead of starting a new one, and that no `SESSION_NOT_FOUND` or `needs_recovery` is reported.
-4. **Launch failure**: Wait until `next_turn` names the sub-CLI under test, then point it at a missing binary (for example `ROUNDTABLE_CODEX_BIN=/nonexistent` when Codex is next) and run `step --execute`. Confirm exit 2, `invocation.error_type: CLI_UNAVAILABLE`, a `remediation_hint`, and unchanged call counters. Restore the binary, run `meeting.sh resume <ID>`, and step again. Confirm the turn is recorded exactly once.
+4. **Launch failure**: Wait until `next_turn` names the sub-CLI under test, then point it at a missing binary (for example `ROUNDTABLE_CODEX_BIN=/nonexistent` when Codex is next) and run `step --execute`. Confirm exit 2, `invocation.error_type: CLI_UNAVAILABLE`, a `remediation_hint`, and unchanged call counters. Restore the binary, run `roundtable resume <ID>`, and step again. Confirm the turn is recorded exactly once.
 5. **Interrupted call**: Use a fresh disposable meeting or make sure the current meeting has enough calls left for both checks and any intervening turns.
-   - **Clean interrupt**: Press Ctrl-C once during a running `step --execute`. The engine handles the interrupt itself. Confirm `status.sh <ID>` shows no current call and the next `step` suggests the normal next action, not `recover`.
-   - **Stale call**: Terminate both the host command and the child CLI abruptly (for example `kill -9` both PIDs, or close the terminal) so the `active_call` record is left behind. Confirm `step` reports `executed: false` and suggests `meeting.sh recover <ID>` only after both the child `pid` and the `host_pid` are gone. Before that, it suggests `status.sh <ID>`. Run `recover` and confirm `active_call` is cleared without a duplicate transcript entry.
-6. **Cleanup**: `meeting.sh phase <ID> complete` (or `delete <ID> --user-approved`) the throwaway meeting.
+   - **Clean interrupt**: Press Ctrl-C once during a running `step --execute`. The engine handles the interrupt itself. Confirm `roundtable status <ID>` shows no current call and the next `step` suggests the normal next action, not `recover`.
+   - **Stale call**: Terminate both the host command and the child CLI abruptly (for example `kill -9` both PIDs, or close the terminal) so the `active_call` record is left behind. Confirm `step` reports `executed: false` and suggests `roundtable recover <ID>` only after both the child `pid` and the `host_pid` are gone. Before that, it suggests `roundtable status <ID>`. Run `recover` and confirm `active_call` is cleared without a duplicate transcript entry.
+6. **Cleanup**: `roundtable phase <ID> complete` (or `delete <ID> --user-approved`) the throwaway meeting.
 
-### `sync_skill.sh`
+### Install from source
 
-Install or update the local `roundtable/` package for AGY, Codex, and Claude Code. Use `global` for the three home directories or `local [REPO_ROOT]` for the two project directories. With no arguments, the installer uses the current directory as the project.
-
-`--check` reports whether each copy matches the source and exits with status 1 if any copy is missing or differs. Replacing a copy requires inactive sessions or `--force`.
+Clone the Roundtable Agents repository or extract its source ZIP. Run the installer from that directory to build the runtime and install the three host skills.
 
 ```bash
-./roundtable/scripts/sync_skill.sh global
-./roundtable/scripts/sync_skill.sh local /path/to/repo
-./roundtable/scripts/sync_skill.sh --check local /path/to/repo
-./roundtable/scripts/sync_skill.sh --force local /path/to/repo
+python3 -I -B ./roundtable/scripts/roundtable_main.py install
+roundtable verify --self
 ```
 
-Pass a directory path as `TARGET_DIR` to copy the package to a custom location.
+Run the same command after updating the source. Installation from an extracted source ZIP works without Git when the source is in a plain folder.
 
-Sample output:
+### Install from a release
 
-```text
-Synced /path/to/roundtable-agents/roundtable -> /path/to/repo/.agents/skills/roundtable
-Synced /path/to/roundtable-agents/roundtable -> /path/to/repo/.claude/skills/roundtable
+Download the release assets `roundtable.pyz` and `roundtable.pyz.sha256` into a directory outside the target repository. Compare the archive with the published SHA-256 before executing it.
+
+```bash
+python3 -I -B - <<'PY'
+from hashlib import sha256
+from pathlib import Path
+
+archive = Path("roundtable.pyz")
+expected = Path("roundtable.pyz.sha256").read_text(encoding="utf-8").split()[0]
+if sha256(archive.read_bytes()).hexdigest() != expected:
+    raise SystemExit("SHA-256 mismatch")
+print("SHA-256 verified")
+PY
 ```
+
+After the comparison succeeds, install the release.
+
+```bash
+python3 -I -B ./roundtable.pyz install
+roundtable verify --self
+```
+
+Use the same procedure with the new assets to update. Release builders can create both files from the source checkout.
+
+```bash
+python3 -I -B packaging/build_zipapp.py --out-dir dist
+```
+
+Installation and self-verification in a plain folder work without Git. Discussion and planning in plain folders also work without it. Git is required for meetings in Git repositories, worktree isolation, diff-based review, and applying approved Git patches.
 
 ### `scripts/dev_sync.sh` (Repository Development Only)
 
-Check or refresh the local `.agents/skills/roundtable` and `.claude/skills/roundtable` mirrors inside this repository.
+Refresh the development install directly from the source checkout. The Bash helper runs the Python installer against the checkout. Use `--check` to compare the installed host skills with the source or `--force` to replace an installation while a session is active.
 
 ```bash
 ./scripts/dev_sync.sh --check
@@ -127,16 +165,73 @@ Check or refresh the local `.agents/skills/roundtable` and `.claude/skills/round
 Sample output:
 
 ```text
-Synced /path/to/roundtable-agents/roundtable -> /path/to/roundtable-agents/.agents/skills/roundtable
-Synced /path/to/roundtable-agents/roundtable -> /path/to/roundtable-agents/.claude/skills/roundtable
+Installed runtime 0.3.0 -> /home/user/.local/bin/roundtable (archive: /home/user/.local/bin/.roundtable/roundtable-0.3.0-0123456789ab.pyz)
+Synced thin skill -> /home/user/.gemini/config/skills/roundtable
+Synced thin skill -> /home/user/.agents/skills/roundtable
+Synced thin skill -> /home/user/.claude/skills/roundtable
 Open a new session in your host, or run /skills reload in AGY.
 ```
 
 ---
 
-## 2. Configuration Commands (`config.sh` / `meeting.sh config`)
+### `roundtable capabilities`
 
-`./scripts/config.sh <subcommand>` and `./scripts/meeting.sh config <subcommand>` invoke the exact same parser. Both are refused when `ROUNDTABLE_SUBCLI=1`.
+Report the installed runtime version, `cli_api` contract version, supported `state_schema` range, `speech_act_schema` version, and feature flags. Thin skills run this first and fail closed if `cli_api` major does not match.
+
+```bash
+roundtable capabilities --json
+```
+
+Sample output:
+
+```json
+{
+  "runtime_version": "0.3.0",
+  "cli_api": 1,
+  "state_schema": { "min": 2, "max": 2 },
+  "speech_act_schema": 1,
+  "features": ["thin-skill", "immutable-zipapp", "capabilities-v1", "runtime-driven-step", "state-schema-gate", "self-verify", "self-rollback", "recipes-tier1", "agy-subcli-parity"],
+  "is_zipapp": true
+}
+```
+
+### `roundtable verify`
+
+Verify the installed user-space runtime archive manifest, pinned Python 3.10+ interpreter, Markdown-only global skill directories, and warn if project-local `.agents/skills/roundtable` or `.claude/skills/roundtable` copies exist in the target repository.
+
+```bash
+roundtable verify --self
+roundtable verify --self --repo /path/to/repo --json
+```
+
+### `roundtable install`
+
+Install the current runtime as an immutable versioned zipapp (`~/.local/bin/.roundtable/roundtable-<ver>-<sha>.pyz`), atomically replace `~/.local/bin/roundtable`, and install Markdown-only thin skills (zero executable scripts). Install paths are shared across projects for the current user. With an installed runtime, this command reinstalls its bundled archive and skills. Install a new release from its downloaded archive.
+
+```bash
+roundtable install
+roundtable install --expected-sha256 <64-hex-sha256>
+roundtable install --check
+```
+
+### `roundtable self`
+
+Inspect retained immutable runtime archives (`status`) or atomically roll `~/.local/bin/roundtable` back to the previous retained archive (`rollback`). At least two immutable archives are kept so upgrades never disrupt in-flight `invoke` or `status --watch` processes.
+
+```bash
+roundtable self status --json
+roundtable self rollback
+```
+
+### Source Checkout Wrappers (`roundtable/scripts/*.sh`)
+
+For source checkout workflows, `meeting.sh`, `config.sh`, `invoke.sh`, `status.sh`, `view.sh`, and `verify_env.sh` remain in `roundtable/scripts/` as isolated `python3 -I -B` shims. They are never copied into installed skill directories, and executing a runtime located inside the target repository is refused unless `ROUNDTABLE_DEV=1` is set.
+
+---
+
+## 2. Configuration Commands (`roundtable config`)
+
+`roundtable config <subcommand>` manages user and repository configuration. It is refused when `ROUNDTABLE_SUBCLI=1`.
 
 ### Project-local state (default in Git repositories)
 
@@ -145,7 +240,7 @@ Inside a Git repository, Roundtable defaults to `<repo>/.roundtable-tmp` for liv
 To override back to global/external storage, configure `storage.state_dir` in `~/.config/roundtable/config.toml` or export `ROUNDTABLE_STATE_DIR`:
 
 ```bash
-./scripts/config.sh set storage.state_dir ~/.local/state/roundtable
+roundtable config set storage.state_dir ~/.local/state/roundtable
 # Or per-shell:
 export ROUNDTABLE_STATE_DIR="$HOME/.local/state/roundtable"
 ```
@@ -159,8 +254,8 @@ Project-local state supports discussion, planning, review, and full meetings wit
 Create a commented TOML template at `~/.config/roundtable/config.toml` (or `<repo>/.roundtable.toml` with `--repo`). Untouched files contribute zero overrides.
 
 ```bash
-./scripts/config.sh init
-./scripts/meeting.sh config init --repo /path/to/repo --force
+roundtable config init
+roundtable config init --repo /path/to/repo --force
 ```
 
 Sample output:
@@ -178,8 +273,8 @@ Sample output:
 Print resolved user and optional repository config file paths.
 
 ```bash
-./scripts/config.sh path --repo /path/to/repo
-./scripts/config.sh path --repo /path/to/repo --json
+roundtable config path --repo /path/to/repo
+roundtable config path --repo /path/to/repo --json
 ```
 
 Sample output:
@@ -193,14 +288,14 @@ repo: /path/to/repo/.roundtable.toml (missing)
 
 Show explicit overrides or the full resolved effective configuration with source labels (`default`, `profile`, `user`, `repo`, `env`, `recipe`, `flag`).
 
-Use `--setup` for a read-only preview of profile, mode, language, and isolation. It defaults to the current project's root and prints sources for the displayed settings. Pass `--recipe review|plan|brainstorm` to preview the exact settings resolved for that recipe. When a recipe is active, text output flags the recipe overrides as this-meeting-only alongside the inherited defaults for future plain meetings, and every `--setup` text preview prints a warning that saving to `.roundtable.toml` applies to all future plain meetings in the repository. With `--json`, the response includes `recipe`, `recipe_overrides` (setup keys overridden by the recipe), `durable_setup_keys` (`["defaults.profile", "defaults.language"]`), `persistence_note`, `settings` (effective values for this meeting with choices), `base_settings` (recipe-free inherited defaults for future plain meetings), `state_dir` (`path`, `source`, `project_local`, `writable`, `error`), and a `first_run` boolean based on the absence of saved meeting metadata for the project under the active state root. The preview uses the same repo config trust rules as `meeting.sh init`. Pass `--no-repo-config` to skip the repo layer; `--trust-repo-config` opts into allowed trusted overrides.
+Use `--setup` for a read-only preview of profile, mode, language, and isolation. It defaults to the current project's root and prints sources for the displayed settings. Pass `--recipe review|plan|brainstorm` to preview the exact settings resolved for that recipe. When a recipe is active, text output flags the recipe overrides as this-meeting-only alongside the inherited defaults for future plain meetings, and every `--setup` text preview prints a warning that saving to `.roundtable.toml` applies to all future plain meetings in the repository. With `--json`, the response includes `recipe`, `recipe_overrides` (setup keys overridden by the recipe), `durable_setup_keys` (`["defaults.profile", "defaults.language"]`), `persistence_note`, `settings` (effective values for this meeting with choices), `base_settings` (recipe-free inherited defaults for future plain meetings), `state_dir` (`path`, `source`, `project_local`, `writable`, `error`), and a `first_run` boolean based on the absence of saved meeting metadata for the project under the active state root. The preview uses the same repo config trust rules as `roundtable init`. Pass `--no-repo-config` to skip the repo layer; `--trust-repo-config` opts into allowed trusted overrides.
 
 ```bash
-./scripts/config.sh show --effective --sources --repo /path/to/repo
-./scripts/config.sh show --effective --json
-./scripts/config.sh show --setup --repo /path/to/repo
-./scripts/config.sh show --setup --repo /path/to/repo --recipe brainstorm --json
-./scripts/config.sh show --setup --repo /path/to/repo --no-repo-config --json
+roundtable config show --effective --sources --repo /path/to/repo
+roundtable config show --effective --json
+roundtable config show --setup --repo /path/to/repo
+roundtable config show --setup --repo /path/to/repo --recipe brainstorm --json
+roundtable config show --setup --repo /path/to/repo --no-repo-config --json
 ```
 
 Sample output:
@@ -222,8 +317,8 @@ effort.claude                      = "high"                       [user]
 Read one configuration key by dotted name. Pass `--no-repo-config` to resolve it without the repo layer.
 
 ```bash
-./scripts/config.sh get models.codex
-./scripts/config.sh get limits.max_total_calls --effective --json
+roundtable config get models.codex
+roundtable config get limits.max_total_calls --effective --json
 ```
 
 Sample output:
@@ -241,9 +336,9 @@ Sample output:
 Validate and update one key in place while preserving all comments and formatting. Writing to `<repo>/.roundtable.toml` via `--repo` sets defaults for **all future plain meetings** in that repository (not just the current session). Recipes (`review`, `plan`, `brainstorm`) are invocation-only and are never stored as config keys; during first-meeting setup, only persist `defaults.mode` or `defaults.isolation` when explicitly requested for future plain meetings.
 
 ```bash
-./scripts/config.sh set models.codex gpt-5.4
-./scripts/config.sh set effort.claude high
-./scripts/config.sh set defaults.language en --repo /path/to/repo
+roundtable config set models.codex gpt-5.4
+roundtable config set effort.claude high
+roundtable config set defaults.language en --repo /path/to/repo
 ```
 
 Sample output:
@@ -263,8 +358,8 @@ Sample output:
 Comment out an active key in place without deleting surrounding documentation comments.
 
 ```bash
-./scripts/config.sh unset models.codex
-./scripts/meeting.sh config unset defaults.language --repo /path/to/repo
+roundtable config unset models.codex
+roundtable config unset defaults.language --repo /path/to/repo
 ```
 
 Sample output:
@@ -283,8 +378,8 @@ Sample output:
 Validate user/repo config files or an explicit `--file`. Exits non-zero with `KEY: reason` errors on failure.
 
 ```bash
-./scripts/config.sh validate --repo /path/to/repo
-./scripts/config.sh validate --file /path/to/custom.toml --json
+roundtable config validate --repo /path/to/repo
+roundtable config validate --file /path/to/custom.toml --json
 ```
 
 Sample output:
@@ -295,14 +390,14 @@ Configuration valid.
 
 ---
 
-## 3. Session Lifecycle (`meeting.sh`)
+## 3. Session Lifecycle (`roundtable`)
 
-### `meeting.sh init`
+### `roundtable init`
 
 Start a new isolated roundtable session with fresh native CLI session IDs.
 
 ```bash
-./scripts/meeting.sh init \
+roundtable init \
   --repo /path/to/repo \
   --title "Add rate limiter" \
   --agenda "Design and implement token-bucket middleware" \
@@ -342,12 +437,12 @@ Sample output:
 }
 ```
 
-### `meeting.sh list`
+### `roundtable list`
 
 List saved sessions using metadata only (never reads transcript bodies).
 
 ```bash
-./scripts/meeting.sh list
+roundtable list
 ```
 
 Sample output:
@@ -367,13 +462,13 @@ Sample output:
 }
 ```
 
-### `meeting.sh pause` & `meeting.sh resume`
+### `roundtable pause` & `roundtable resume`
 
 Pause a session (stopping its active runtime clock) or resume a paused session with the same host.
 
 ```bash
-./scripts/meeting.sh pause RT-20261130-101012-a8c4 --reason "Waiting for user input"
-./scripts/meeting.sh resume RT-20261130-101012-a8c4 --host agy --host-conversation "<CONV_ID>"
+roundtable pause RT-20261130-101012-a8c4 --reason "Waiting for user input"
+roundtable resume RT-20261130-101012-a8c4 --host agy --host-conversation "<CONV_ID>"
 ```
 
 Sample output (`pause`, excerpt):
@@ -400,12 +495,12 @@ Sample output (`resume`, excerpt):
 }
 ```
 
-### `meeting.sh delete`
+### `roundtable delete`
 
 Permanently delete one session directory (requires `--user-approved`).
 
 ```bash
-./scripts/meeting.sh delete RT-20261130-101012-a8c4 --user-approved
+roundtable delete RT-20261130-101012-a8c4 --user-approved
 ```
 
 Sample output:
@@ -421,12 +516,12 @@ Sample output:
 
 ## 4. Discussion, Moderation & Sub-CLI Invocation
 
-### `meeting.sh knowledge`
+### `roundtable knowledge`
 
 Append a verified repository fact to session-local `knowledge.md` (delivered automatically as `knowledge_delta` on subsequent sub-CLI calls).
 
 ```bash
-./scripts/meeting.sh knowledge RT-20261130-101012-a8c4 \
+roundtable knowledge RT-20261130-101012-a8c4 \
   --add "Router entry point: src/app.py:L10-L45" --source agy
 ```
 
@@ -440,12 +535,12 @@ Sample output:
 }
 ```
 
-### `meeting.sh next-turn`
+### `roundtable next-turn`
 
 Compute the next speaker using the dynamic priority queue (user directives -> blocks -> interrupts -> direct questions/challenges -> tool requests -> follow-up).
 
 ```bash
-./scripts/meeting.sh next-turn RT-20261130-101012-a8c4
+roundtable next-turn RT-20261130-101012-a8c4
 ```
 
 Sample output:
@@ -458,12 +553,12 @@ Sample output:
 }
 ```
 
-### `meeting.sh record`
+### `roundtable record`
 
 Record a validated transcript entry from the interactive host, user, or system. Pass `--count-call` for host turns.
 
 ```bash
-./scripts/meeting.sh record RT-20261130-101012-a8c4 \
+roundtable record RT-20261130-101012-a8c4 \
   --speaker agy --role participant --type PROPOSE \
   --summary "Use token bucket in middleware" \
   --content "Place limiter in src/middleware/rate_limit.py with per-IP keys." \
@@ -485,16 +580,16 @@ Sample output:
 }
 ```
 
-### `invoke.sh` / `meeting.sh invoke`
+### `roundtable invoke`
 
 Invoke a configured AGY, Codex, or Claude sub-CLI with nonce framing, delta delivery, least-privilege flags, and budget enforcement. Host-only (`ROUNDTABLE_SUBCLI=1` is rejected).
 
 ```bash
-./scripts/invoke.sh RT-20261130-101012-a8c4 \
+roundtable invoke RT-20261130-101012-a8c4 \
   --participant codex --role participant --mode read-only \
   --task "Review #2 and propose alternatives"
 # Optional single-call overrides and dry-run:
-./scripts/meeting.sh invoke RT-20261130-101012-a8c4 \
+roundtable invoke RT-20261130-101012-a8c4 \
   --participant claude --role reviewer --mode read-only \
   --snapshot-id 460e87d350d49a4e --model claude-sonnet-4-6 --effort high --dry-run
 ```
@@ -514,24 +609,24 @@ Sample output (`--dry-run`):
 }
 ```
 
-### `meeting.sh step`
+### `roundtable step`
 
 Use `step --execute` for one turn of the host's discussion loop. It runs the next sub-CLI turn or suggests an action for the host. Without `--execute` it only inspects the session.
 
 ```bash
-./scripts/meeting.sh step RT-20261130-101012-a8c4
-./scripts/meeting.sh step RT-20261130-101012-a8c4 --execute --task "Respond to #2"
+roundtable step RT-20261130-101012-a8c4
+roundtable step RT-20261130-101012-a8c4 --execute --task "Respond to #2"
 ```
 
 `executed_turn` describes the turn that step attempted. `next_turn` and `suggested_command` describe the resulting state. The host handles any `REQUEST_TOOL` and executes host actions before stepping again. In a review suggestion, replace `<VERDICT>` with `APPROVE`, `REQUEST_CHANGES`, or `REDESIGN` before running the command.
 
 Use `--task` for a short instruction written by the host and cite transcript entries by `#seq` when referring to external or participant text. Long tasks may be truncated to make room for transcript updates. A response from an invocation reports this in `task_truncated`.
 
-A failed invocation returns exit 2 and an `invocation.error_type` in stdout JSON. A command exception returns exit 1 and an error in stderr JSON. A paused session suggests `status.sh`. Use `status.sh <ID> --watch` from another terminal to follow a long call.
+A failed invocation returns exit 2 and an `invocation.error_type` in stdout JSON. A command exception returns exit 1 and an error in stderr JSON. A paused session suggests `roundtable status`. Use `roundtable status <ID> --watch` from another terminal to follow a long call.
 
 When a CLI fails before its process starts (missing binary, bad interpreter, sandbox denial), the attempt is refunded. `invocation.error_message` and `halt_reason` keep the raw error, and `invocation.remediation_hint` explains what to check. A child that started and then failed is counted and has `remediation_hint: null`.
 
-While a call is recorded in `active_call`, `step --execute` never starts a second call and reports `executed: false`. If the call's process or owning host is still alive, `suggested_command` is `status.sh <ID>`. If the child pid is dead and its `host_pid` is missing, dead, or the current process, the call is stale and `suggested_command` is `meeting.sh recover <ID>`.
+While a call is recorded in `active_call`, `step --execute` never starts a second call and reports `executed: false`. If the call's process or owning host is still alive, `suggested_command` is `roundtable status <ID>`. If the child pid is dead and its `host_pid` is missing, dead, or the current process, the call is stale and `suggested_command` is `roundtable recover <ID>`.
 
 For recipe meetings in `discuss`, `closing_recommendation` reports wrap-up guidance; see [Recipe closing guidance](#recipe-closing-guidance). To check these boundaries on a real host, follow the [real-host smoke checklist](#real-host-smoke-checklist).
 
@@ -542,21 +637,21 @@ An inspection can include the following fields.
   "session_id": "RT-20261130-101012-a8c4",
   "phase": "discuss",
   "status": "active",
-  "suggested_command": "./scripts/invoke.sh RT-20261130-101012-a8c4 --participant claude --role participant --mode read-only",
+  "suggested_command": "roundtable invoke RT-20261130-101012-a8c4 --participant claude --role participant --mode read-only",
   "executed": false,
   "executed_turn": null,
   "closing_recommendation": null
 }
 ```
 
-### `meeting.sh moderator-check` & `meeting.sh summary`
+### `roundtable moderator-check` & `roundtable summary`
 
 Evaluate discussion progress/stalls and update `summary.md` with a `#seq` watermark.
 
 ```bash
-./scripts/meeting.sh moderator-check RT-20261130-101012-a8c4 \
+roundtable moderator-check RT-20261130-101012-a8c4 \
   --by agy --made-progress true --evidence "Agreed on middleware interface (#4)"
-./scripts/meeting.sh summary RT-20261130-101012-a8c4 \
+roundtable summary RT-20261130-101012-a8c4 \
   --content "Summary through #4: agreed on token-bucket middleware." --watermark-seq 4
 ```
 
@@ -580,15 +675,15 @@ Sample output (`summary`):
 }
 ```
 
-### `meeting.sh unblock` & `meeting.sh decide`
+### `roundtable unblock` & `roundtable decide`
 
 Resolve an active `BLOCK` and record the moderator's `DECISION` with `implementer`, `reviewer` (`reviewer != implementer`), and `allowed_paths`.
 
 ```bash
-./scripts/meeting.sh unblock RT-20261130-101012-a8c4 \
+roundtable unblock RT-20261130-101012-a8c4 \
   --block-seq 3 --by agy --reason "Added memory cap to design (#4)"
 
-./scripts/meeting.sh decide RT-20261130-101012-a8c4 \
+roundtable decide RT-20261130-101012-a8c4 \
   --by agy --decision-id D-1 \
   --chosen "Token-bucket middleware with bounded LRU map" \
   --rationale "Prevents unbounded memory growth while meeting latency target" \
@@ -628,14 +723,14 @@ Sample output (`decide`, excerpt):
 
 ## 5. Implementation, Testing, Independent Review & Worktree Apply
 
-### `meeting.sh phase`
+### `roundtable phase`
 
 Transition between `discuss`, `decide`, `implement`, `review`, `complete`, `paused`, and `aborted` with full safety guards.
 
 ```bash
-./scripts/meeting.sh phase RT-20261130-101012-a8c4 implement --user-approved
-./scripts/meeting.sh phase RT-20261130-101012-a8c4 review
-./scripts/meeting.sh phase RT-20261130-101012-a8c4 complete
+roundtable phase RT-20261130-101012-a8c4 implement --user-approved
+roundtable phase RT-20261130-101012-a8c4 review
+roundtable phase RT-20261130-101012-a8c4 complete
 ```
 
 Sample output (`implement`):
@@ -650,12 +745,12 @@ Sample output (`implement`):
 }
 ```
 
-### `meeting.sh snapshot`
+### `roundtable snapshot`
 
 Capture or verify a Git snapshot and meeting-only diff (`baseline`, `pre_impl`, `post_impl`, `review_target`, `check`). Host implementers call `--kind post_impl` after editing files.
 
 ```bash
-./scripts/meeting.sh snapshot RT-20261130-101012-a8c4 --kind post_impl
+roundtable snapshot RT-20261130-101012-a8c4 --kind post_impl
 ```
 
 Sample output:
@@ -671,12 +766,12 @@ Sample output:
 }
 ```
 
-### `meeting.sh run-test` & `meeting.sh record-test`
+### `roundtable run-test` & `roundtable record-test`
 
 `run-test` executes the test command directly on the host (no shell by default; pass `--shell` only when needed), checks for tree mutation, and binds observed `exit_code=0` to the exact `snapshot_id` (required for `full`-mode completion).
 
 ```bash
-./scripts/meeting.sh run-test RT-20261130-101012-a8c4 \
+roundtable run-test RT-20261130-101012-a8c4 \
   --command "python3 -B -m unittest discover -s tests -v"
 ```
 
@@ -698,7 +793,7 @@ Sample output (`run-test`, excerpt):
 In a separate non-`full` or manual verification session (for example, `RT-20261130-110500-plan`), `record-test` records an unobserved attestation. Do not run `record-test` after a passing `run-test` on a `full`-mode session, because it replaces `last_test` with `observed: false` and blocks `full`-mode completion.
 
 ```bash
-./scripts/meeting.sh record-test RT-20261130-110500-plan \
+roundtable record-test RT-20261130-110500-plan \
   --command "manual check" --status pass --output "Verified locally"
 ```
 
@@ -715,12 +810,12 @@ Sample output (`record-test`, excerpt):
 }
 ```
 
-### `meeting.sh record-review`
+### `roundtable record-review`
 
-For the session above where `claude` is the designated reviewer, run the independent reviewer via `invoke.sh`:
+For the session above where `claude` is the designated reviewer, run the independent reviewer via `roundtable invoke`:
 
 ```bash
-./scripts/invoke.sh RT-20261130-101012-a8c4 \
+roundtable invoke RT-20261130-101012-a8c4 \
   --participant claude --role reviewer --mode read-only \
   --snapshot-id 460e87d350d49a4e --task "Review snapshot 460e87d350d49a4e"
 ```
@@ -728,7 +823,7 @@ For the session above where `claude` is the designated reviewer, run the indepen
 When the interactive host (`agy`, `codex`, or `claude`) is the designated reviewer in a session (for example, `RT-20261130-110000-host` where `implementer=codex` and `reviewer=agy`), record its verdict directly with `record-review`:
 
 ```bash
-./scripts/meeting.sh record-review RT-20261130-110000-host \
+roundtable record-review RT-20261130-110000-host \
   --reviewer agy --verdict APPROVE --snapshot-id 460e87d350d49a4e \
   --severity none --summary "All acceptance criteria met" \
   --content "Verified diff, scope, and observed test results."
@@ -754,12 +849,12 @@ Sample output (`record-review`, excerpt):
 }
 ```
 
-### `meeting.sh apply-worktree` & `meeting.sh cleanup-worktree`
+### `roundtable apply-worktree` & `roundtable cleanup-worktree`
 
 Apply approved isolated worktree changes onto the original repository via lossless temporary-index patch export (requires `phase complete` and explicit `--user-approved`):
 
 ```bash
-./scripts/meeting.sh apply-worktree RT-20261130-101012-a8c4 --user-approved --cleanup
+roundtable apply-worktree RT-20261130-101012-a8c4 --user-approved --cleanup
 ```
 
 Sample output (`apply-worktree`, excerpt):
@@ -777,7 +872,7 @@ Sample output (`apply-worktree`, excerpt):
 For a separate aborted or unapplied worktree session (for example, `RT-20261130-111000-aborted` after leaving `implement`), remove the isolated worktree without applying its changes:
 
 ```bash
-./scripts/meeting.sh cleanup-worktree RT-20261130-111000-aborted --user-approved --force-discard
+roundtable cleanup-worktree RT-20261130-111000-aborted --user-approved --force-discard
 ```
 
 Sample output (`cleanup-worktree`, excerpt):
@@ -794,15 +889,15 @@ Sample output (`cleanup-worktree`, excerpt):
 
 ---
 
-## 6. Monitoring, Viewing & Export (`status.sh`, `view.sh`, `meeting.sh`)
+## 6. Monitoring, Viewing & Export (`roundtable`)
 
-### `status.sh` / `meeting.sh status`
+### `roundtable status`
 
 Pure read-only status, live sub-CLI activity, budgets, and token usage. Safe to run from another terminal while a call is in flight.
 
 ```bash
-./scripts/status.sh --repo /path/to/repo --watch
-./scripts/status.sh RT-20261130-101012-a8c4 --json
+roundtable status --repo /path/to/repo --watch
+roundtable status RT-20261130-101012-a8c4 --json
 ```
 
 Sample output (`--json` excerpt):
@@ -820,17 +915,17 @@ Sample output (`--json` excerpt):
 }
 ```
 
-### `view.sh` / `meeting.sh view`
+### `roundtable view`
 
 Read-only viewer for repository session lists, transcripts, summaries, decisions, and reviews.
 
 ```bash
-./scripts/view.sh --repo /path/to/repo --list
-./scripts/view.sh RT-20261130-101012-a8c4 --transcript --tail 5
-./scripts/view.sh RT-20261130-101012-a8c4 --summary
-./scripts/view.sh RT-20261130-101012-a8c4 --decision
-./scripts/view.sh RT-20261130-101012-a8c4 --review
-./scripts/view.sh RT-20261130-101012-a8c4 --all --tail 10 --json
+roundtable view --repo /path/to/repo --list
+roundtable view RT-20261130-101012-a8c4 --transcript --tail 5
+roundtable view RT-20261130-101012-a8c4 --summary
+roundtable view RT-20261130-101012-a8c4 --decision
+roundtable view RT-20261130-101012-a8c4 --review
+roundtable view RT-20261130-101012-a8c4 --all --tail 10 --json
 ```
 
 Sample output (`--list`):
@@ -839,13 +934,13 @@ Sample output (`--list`):
 RT-20261130-101012-a8c4  active/review  Add rate limiter
 ```
 
-### `meeting.sh export`
+### `roundtable export`
 
 Write redacted Markdown copies (`transcript.md`, `summary.md`, `decision.md`, `review.md`) into `<repo>/.roundtable/` with a self-ignoring `*` `.gitignore`.
 
 ```bash
-./scripts/meeting.sh export RT-20261130-101012-a8c4 --to-repo
-./scripts/meeting.sh export RT-20261130-101012-a8c4 --to-repo --out .roundtable/archive/demo
+roundtable export RT-20261130-101012-a8c4 --to-repo
+roundtable export RT-20261130-101012-a8c4 --to-repo --out .roundtable/archive/demo
 ```
 
 Sample output:
@@ -860,16 +955,16 @@ Sample output:
 
 ---
 
-## 7. Degrade, Limit Override & Recovery (`meeting.sh`)
+## 7. Degrade, Limit Override & Recovery (`roundtable`)
 
-### `meeting.sh degrade` & `meeting.sh restore`
+### `roundtable degrade` & `roundtable restore`
 
 Drop a failed sub-CLI into 2-way mode after reporting the exact error and getting user confirmation, or restore it once access recovers.
 
 ```bash
-./scripts/meeting.sh degrade RT-20261130-101012-a8c4 \
+roundtable degrade RT-20261130-101012-a8c4 \
   --drop claude --reason "QUOTA_EXCEEDED" --user-approved
-./scripts/meeting.sh restore RT-20261130-101012-a8c4 \
+roundtable restore RT-20261130-101012-a8c4 \
   --participant claude --reason "Quota restored"
 ```
 
@@ -891,12 +986,12 @@ Sample output (`restore`, excerpt):
 }
 ```
 
-### `meeting.sh override-limit`
+### `roundtable override-limit`
 
 Adjust one numeric operational limit during a session (requires explicit `--user-approved`).
 
 ```bash
-./scripts/meeting.sh override-limit RT-20261130-101012-a8c4 \
+roundtable override-limit RT-20261130-101012-a8c4 \
   --limit max_total_calls --value 50 \
   --reason "Complex schema migration" --user-approved
 ```
@@ -914,13 +1009,13 @@ Sample output (`override-limit`, excerpt):
 }
 ```
 
-### `meeting.sh recover` & `meeting.sh replace-session`
+### `roundtable recover` & `roundtable replace-session`
 
 Repair a torn JSONL tail, reconcile an interrupted call or worktree apply, or cleanly replace a lost native sub-CLI session thread.
 
 ```bash
-./scripts/meeting.sh recover RT-20261130-101012-a8c4
-./scripts/meeting.sh replace-session RT-20261130-101012-a8c4 \
+roundtable recover RT-20261130-101012-a8c4
+roundtable replace-session RT-20261130-101012-a8c4 \
   --participant codex --reason "native thread lost"
 ```
 

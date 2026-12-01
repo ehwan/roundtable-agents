@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash -p
 set -euo pipefail
 
 # Verify the local environment, CLI availability, supported flags, and skill paths (Spec Section 9).
@@ -33,45 +33,169 @@ if [[ "${ROUNDTABLE_SUBCLI:-0}" == 1 ]]; then
   exit 1
 fi
 
-if ! python3 -IB -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
-  echo "[MISS] Python 3.10+ is required. Ensure python3 on PATH runs Python 3.10 or later." >&2
+# Resolve the first interpreter without starting a command from the target's PATH.
+canonical_tool() {
+  local path="$1" dir leaf link hop
+  for ((hop = 0; hop < 40; hop++)); do
+    dir="$(cd -P -- "${path%/*}/" && pwd -P)" || return 1
+    leaf="${path##*/}"
+    path="${dir%/}/$leaf"
+    if [[ ! -L "$path" ]]; then
+      [[ -f "$path" && -x "$path" ]] || return 1
+      printf '%s\n' "$path"
+      return 0
+    fi
+    link="$(/usr/bin/readlink "$path")" || return 1
+    case "$link" in
+      /*) path="$link" ;;
+      *) path="${dir%/}/$link" ;;
+    esac
+  done
+  return 1
+}
+
+git_boundary() {
+  local dir
+  dir="$(cd -P -- "$1" && pwd -P)" || return 1
+  local initial="$dir"
+  while [[ "$dir" != / ]]; do
+    if [[ -e "$dir/.git" || -L "$dir/.git" ]]; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+    dir="${dir%/*}"
+    dir="${dir:-/}"
+  done
+  printf '%s\n' "$initial"
+}
+
+TARGET_BOOTSTRAP_BOUNDARY="$(git_boundary "${REPO_ARG:-.}")"
+CWD_BOOTSTRAP_BOUNDARY="$(git_boundary .)"
+BOOTSTRAP_PYTHON=""
+for candidate in /usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+  if ! resolved="$(canonical_tool "$candidate" 2>/dev/null)"; then
+    continue
+  fi
+  case "$resolved/" in
+    "${TARGET_BOOTSTRAP_BOUNDARY%/}/"* | "${CWD_BOOTSTRAP_BOUNDARY%/}/"*) continue ;;
+  esac
+  if "$resolved" -I -B -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+    BOOTSTRAP_PYTHON="$resolved"
+    break
+  fi
+done
+if [[ -z "$BOOTSTRAP_PYTHON" ]]; then
+  echo "[MISS] Python 3.10+ is required. Install it in /usr/bin, /usr/local/bin, or /opt/homebrew/bin." >&2
   exit 1
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_FILE="${BASH_SOURCE[0]}"
+case "$SCRIPT_FILE" in
+  */*) SCRIPT_DIR="$(cd -P -- "${SCRIPT_FILE%/*}" && pwd -P)" ;;
+  *) SCRIPT_DIR="$(pwd -P)" ;;
+esac
 SKILL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-export PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 # Bash 3.2 with nounset treats an empty array as unset.
-CONFIG="$(python3 -B - "$HOST" "$REPO_ARG" ${SELECTION[@]+"${SELECTION[@]}"} <<'PY'
+CONFIG="$("$BOOTSTRAP_PYTHON" -I -B - "$SCRIPT_DIR" "$HOST" "$REPO_ARG" ${SELECTION[@]+"${SELECTION[@]}"} <<'PY'
 import os
 import sys
-from lib.config import get_user_config_path, validate_configured_state_root
-from lib.constants import get_state_root, resolve_participants
-from lib.git_ops import is_git_repo, resolve_repo_root
+sys.path.insert(0, os.path.realpath(sys.argv[1]))
+from roundtable_rt.cli_runner import resolve_cli_binary
+from roundtable_rt.config import get_user_config_path, validate_configured_state_root
+from roundtable_rt.constants import get_state_root, resolve_participants
+from roundtable_rt.git_ops import _nearest_git_boundary, is_git_repo, resolve_repo_root
+from roundtable_rt.security import resolve_safe_executable
 
 try:
-    host = sys.argv[1] or None
-    repo_arg = sys.argv[2] or None
-    selection = sys.argv[3:]
+    host = sys.argv[2] or None
+    repo_arg = sys.argv[3] or None
+    selection = sys.argv[4:]
     participants = resolve_participants(host, *selection)
     if repo_arg:
         resolved_repo = resolve_repo_root(repo_arg)
         validate_configured_state_root(resolved_repo)
         state_root = get_state_root(resolved_repo)
+        boundary = resolved_repo
     else:
-        cwd_root = resolve_repo_root(os.getcwd())
+        cwd_boundary = _nearest_git_boundary(os.getcwd())
+        cwd_root = resolve_repo_root(cwd_boundary)
         target_repo = cwd_root if is_git_repo(cwd_root) else None
         validate_configured_state_root(target_repo)
         state_root = get_state_root(target_repo)
+        boundary = target_repo or cwd_boundary
     print(" ".join(participants))
     print(state_root)
     print(get_user_config_path())
-except ValueError as exc:
+    print(boundary)
+    for name in ("agy", "codex", "claude", "git", "bash", "python3"):
+        try:
+            if name in ("agy", "codex", "claude"):
+                resolved = resolve_cli_binary(name, repo_root=boundary) or ""
+            elif name == "python3":
+                resolved = sys.executable
+            else:
+                resolved = resolve_safe_executable(name, repo_root=boundary) or ""
+            status = "OK" if resolved else "MISS"
+            detail = resolved
+        except (PermissionError, ValueError) as exc:
+            status = "UNSAFE"
+            detail = str(exc)
+        print(f"{name}\t{status}\t{detail}")
+except (ValueError, PermissionError) as exc:
     sys.exit(str(exc))
 PY
 )"
-IFS=$'\n' read -r -d '' SELECTED_LINE STATE_DIR USER_CONFIG_PATH <<<"${CONFIG}"$'\0' || true
+MAP_LINES=()
+while IFS= read -r line; do
+  MAP_LINES+=("$line")
+done <<<"${CONFIG}"
+SELECTED_LINE="${MAP_LINES[0]}"
+STATE_DIR="${MAP_LINES[1]}"
+USER_CONFIG_PATH="${MAP_LINES[2]}"
+TARGET_BOUNDARY="${MAP_LINES[3]}"
 read -r -a SELECTED <<< "${SELECTED_LINE}"
+
+SAFE_AGY="" SAFE_CODEX="" SAFE_CLAUDE="" SAFE_GIT="" SAFE_BASH="" SAFE_PYTHON3=""
+UNSAFE_AGY="" UNSAFE_CODEX="" UNSAFE_CLAUDE="" UNSAFE_GIT="" UNSAFE_BASH="" UNSAFE_PYTHON3=""
+for ((i = 4; i < ${#MAP_LINES[@]}; i++)); do
+  IFS=$'\t' read -r bname bstatus bdetail <<<"${MAP_LINES[$i]}"
+  case "$bname:$bstatus" in
+    agy:OK) SAFE_AGY="$bdetail" ;;
+    agy:UNSAFE) UNSAFE_AGY="$bdetail" ;;
+    codex:OK) SAFE_CODEX="$bdetail" ;;
+    codex:UNSAFE) UNSAFE_CODEX="$bdetail" ;;
+    claude:OK) SAFE_CLAUDE="$bdetail" ;;
+    claude:UNSAFE) UNSAFE_CLAUDE="$bdetail" ;;
+    git:OK) SAFE_GIT="$bdetail" ;;
+    git:UNSAFE) UNSAFE_GIT="$bdetail" ;;
+    bash:OK) SAFE_BASH="$bdetail" ;;
+    bash:UNSAFE) UNSAFE_BASH="$bdetail" ;;
+    python3:OK) SAFE_PYTHON3="$bdetail" ;;
+    python3:UNSAFE) UNSAFE_PYTHON3="$bdetail" ;;
+  esac
+done
+
+safe_bin_for() {
+  case "$1" in
+    agy) printf '%s' "$SAFE_AGY" ;;
+    codex) printf '%s' "$SAFE_CODEX" ;;
+    claude) printf '%s' "$SAFE_CLAUDE" ;;
+    git) printf '%s' "$SAFE_GIT" ;;
+    bash) printf '%s' "$SAFE_BASH" ;;
+    python3) printf '%s' "$SAFE_PYTHON3" ;;
+  esac
+}
+unsafe_reason_for() {
+  case "$1" in
+    agy) printf '%s' "$UNSAFE_AGY" ;;
+    codex) printf '%s' "$UNSAFE_CODEX" ;;
+    claude) printf '%s' "$UNSAFE_CLAUDE" ;;
+    git) printf '%s' "$UNSAFE_GIT" ;;
+    bash) printf '%s' "$UNSAFE_BASH" ;;
+    python3) printf '%s' "$UNSAFE_PYTHON3" ;;
+  esac
+}
+
 selected() {
   [[ " ${SELECTED[*]} " == *" $1 "* ]]
 }
@@ -86,7 +210,7 @@ echo "Skill directory : ${SKILL_DIR}"
 echo "State directory : ${STATE_DIR}"
 echo "User config     : ${USER_CONFIG_PATH}"
 echo "Host / participants: ${HOST:-unspecified} / ${SELECTED[*]}"
-echo "Kernel          : $(uname -srm)"
+echo "Kernel          : $(/usr/bin/uname -srm)"
 echo ""
 
 find_broken_symlink_on_path() {
@@ -94,10 +218,10 @@ find_broken_symlink_on_path() {
   local IFS=':'
   local dir candidate
   for dir in $PATH; do
-    [[ -n "$dir" ]] || continue
+    [[ -n "$dir" && "$dir" == /* ]] || continue
     candidate="${dir%/}/${name}"
     if [[ -L "$candidate" && ! -e "$candidate" ]]; then
-      printf '%s -> %s\n' "$candidate" "$(readlink "$candidate" 2>/dev/null || echo unknown)"
+      printf '%s -> %s\n' "$candidate" "$(/usr/bin/readlink "$candidate" 2>/dev/null || echo unknown)"
       return 0
     fi
   done
@@ -106,8 +230,12 @@ find_broken_symlink_on_path() {
 
 echo "--- Required Tools ---"
 for bin in "${SELECTED[@]}" git bash python3; do
-  if path="$(command -v "$bin" 2>/dev/null)"; then
+  path="$(safe_bin_for "$bin")"
+  unsafe="$(unsafe_reason_for "$bin")"
+  if [[ -n "$path" ]]; then
     printf "  [OK]   %-10s -> %s\n" "$bin" "$path"
+  elif [[ -n "$unsafe" ]]; then
+    printf "  [FAIL] %-10s -> rejected unsafe binary (%s)\n" "$bin" "$unsafe"
   elif broken="$(find_broken_symlink_on_path "$bin")"; then
     printf "  [MISS] %-10s -> broken symlink (%s; target unreachable, host sandbox may hide it)\n" "$bin" "$broken"
   else
@@ -117,21 +245,22 @@ done
 echo ""
 
 echo "--- Versions ---"
-command -v bash >/dev/null 2>&1 && echo "  bash    : $(bash --version | head -n 1)"
-command -v git >/dev/null 2>&1 && echo "  git     : $(git --version)"
-command -v python3 >/dev/null 2>&1 && echo "  python3 : $(python3 --version)"
+[[ -n "$SAFE_BASH" ]] && echo "  bash    : $("$SAFE_BASH" --version | /usr/bin/head -n 1)"
+[[ -n "$SAFE_GIT" ]] && echo "  git     : $("$SAFE_GIT" --version)"
+[[ -n "$SAFE_PYTHON3" ]] && echo "  python3 : $("$SAFE_PYTHON3" -I -B --version)"
 for cli in "${SELECTED[@]}"; do
-  if command -v "$cli" >/dev/null 2>&1; then
-    printf '  %-8s: %s\n' "$cli" "$("$cli" --version 2>/dev/null | head -n 1 || echo unknown)"
+  cbin="$(safe_bin_for "$cli")"
+  if [[ -n "$cbin" ]]; then
+    printf '  %-8s: %s\n' "$cli" "$("$cbin" --version 2>/dev/null | /usr/bin/head -n 1 || echo unknown)"
   fi
 done
 echo ""
 
 echo "--- CLI Capability Checks ---"
-if selected agy && command -v agy >/dev/null 2>&1; then
-  AGY_HELP="$(agy --help 2>&1 || true)"
+if selected agy && [[ -n "$SAFE_AGY" ]]; then
+  AGY_HELP="$("$SAFE_AGY" --help 2>&1 || true)"
   for flag in "--print" "--input-format" "--output-format" "--json-schema" "--conversation" "--mode" "--model" "--effort" "--sandbox" "--settings" "--disable-slash-commands"; do
-    if grep -q -- "$flag" <<<"$AGY_HELP"; then
+    if [[ "$AGY_HELP" == *"$flag"* ]]; then
       echo "  [OK]   agy supports $flag"
     else
       echo "  [WARN] agy missing expected flag $flag"
@@ -139,18 +268,18 @@ if selected agy && command -v agy >/dev/null 2>&1; then
   done
 fi
 
-if selected codex && command -v codex >/dev/null 2>&1; then
-  if codex exec -s read-only -C /tmp resume --help >/dev/null 2>&1; then
+if selected codex && [[ -n "$SAFE_CODEX" ]]; then
+  if "$SAFE_CODEX" exec -s read-only -C /tmp resume --help >/dev/null 2>&1; then
     echo "  [OK]   codex exec -s read-only -C <dir> resume supported"
   else
     echo "  [WARN] codex exec resume flag ordering check failed; inspect 'codex exec --help'"
   fi
 fi
 
-if selected claude && command -v claude >/dev/null 2>&1; then
-  CLAUDE_HELP="$(claude --help 2>/dev/null || true)"
+if selected claude && [[ -n "$SAFE_CLAUDE" ]]; then
+  CLAUDE_HELP="$("$SAFE_CLAUDE" --help 2>/dev/null || true)"
   for flag in "--print" "--output-format" "--resume" "--json-schema" "--restricted" "--tools" "--disallowedTools" "--permission-mode" "--permission-prompts" "--strict-mcp-config" "--disable-slash-commands"; do
-    if grep -q -- "$flag" <<<"$CLAUDE_HELP"; then
+    if [[ "$CLAUDE_HELP" == *"$flag"* ]]; then
       echo "  [OK]   claude supports $flag"
     else
       echo "  [WARN] claude missing expected flag $flag"
@@ -167,7 +296,7 @@ if selected claude; then
     echo "  [OK]   CLAUDE_CODE_SKIP_PROMPT_HISTORY is unset"
   fi
 fi
-python3 -B - "$STATE_DIR" "${SUB_CLIS[@]}" <<'PY'
+"$BOOTSTRAP_PYTHON" -I -B - "$STATE_DIR" "${SUB_CLIS[@]}" <<'PY'
 import os
 import sys
 import tempfile
@@ -221,9 +350,9 @@ SKILL_PATHS=()
 if selected agy; then
   SKILL_PATHS+=("$HOME/.gemini/config/skills" "$HOME/.gemini/antigravity-cli/skills" "$HOME/.gemini/skills")
 fi
-if selected agy || selected codex; then SKILL_PATHS+=("$PWD/.agents/skills"); fi
+if selected agy || selected codex; then SKILL_PATHS+=("$TARGET_BOUNDARY/.agents/skills"); fi
 if selected codex; then SKILL_PATHS+=("$HOME/.agents/skills"); fi
-if selected claude; then SKILL_PATHS+=("$HOME/.claude/skills" "$PWD/.claude/skills"); fi
+if selected claude; then SKILL_PATHS+=("$HOME/.claude/skills" "$TARGET_BOUNDARY/.claude/skills"); fi
 for directory in "${SKILL_PATHS[@]}"; do
   p="$directory/roundtable/SKILL.md"
   if [[ -f "$p" ]]; then
@@ -236,18 +365,18 @@ echo ""
 
 if [[ "$CHECK_AUTH" -eq 1 ]]; then
   echo "--- Auth Status (Non-Secret) ---"
-  if selected agy && command -v agy >/dev/null 2>&1; then
+  if selected agy && [[ -n "$SAFE_AGY" ]]; then
     echo "  [INFO] agy auth: uses cached local login (use --smoke to verify headless auth)"
   fi
-  if selected codex && command -v codex >/dev/null 2>&1; then
-    if codex login status >/dev/null 2>&1; then
+  if selected codex && [[ -n "$SAFE_CODEX" ]]; then
+    if "$SAFE_CODEX" login status >/dev/null 2>&1; then
       echo "  [OK]   codex login status: logged in"
     else
       echo "  [WARN] codex login status: not logged in or unavailable"
     fi
   fi
-  if selected claude && command -v claude >/dev/null 2>&1; then
-    if claude auth status >/dev/null 2>&1; then
+  if selected claude && [[ -n "$SAFE_CLAUDE" ]]; then
+    if "$SAFE_CLAUDE" auth status >/dev/null 2>&1; then
       echo "  [OK]   claude auth status: logged in"
     else
       echo "  [WARN] claude auth status: not logged in or unavailable"
@@ -258,11 +387,18 @@ fi
 if [[ "$RUN_SMOKE" -eq 1 ]]; then
   echo ""
   echo "--- Live CLI Schema Smoke Check ---"
-  python3 -B - "${SUB_CLIS[@]}" <<'PY'
+  SMOKE_ARGS=()
+  for cli in "${SUB_CLIS[@]}"; do
+    SMOKE_ARGS+=("$cli" "$(safe_bin_for "$cli")")
+  done
+  "$BOOTSTRAP_PYTHON" -I -B - "$SCRIPT_DIR" "$SAFE_GIT" ${SMOKE_ARGS[@]+"${SMOKE_ARGS[@]}"} <<'PY'
+import os
 import subprocess
 import sys
 import tempfile
-from lib.cli_runner import run_sub_cli
+sys.path.insert(0, os.path.realpath(sys.argv[1]))
+from roundtable_rt.cli_runner import run_sub_cli
+from roundtable_rt.git_ops import _safe_git_argv
 
 prompt = (
     "SMOKE CHECK: Return a minimal valid RoundtableSpeechAct JSON object with "
@@ -272,14 +408,25 @@ prompt = (
 )
 failed = 0
 with tempfile.TemporaryDirectory(prefix="rt-smoke-") as tmp:
-    subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
-    for cli in sys.argv[1:]:
+    git_binary = sys.argv[2]
+    if not git_binary:
+        sys.exit("  [FAIL] Git did not pass the target repository's tool checks")
+    subprocess.run(
+        _safe_git_argv(tmp, ["init", "-q"], no_optional_locks=False, git_binary=git_binary),
+        check=True,
+    )
+    for cli, binary in zip(sys.argv[3::2], sys.argv[4::2]):
+        if not binary:
+            failed += 1
+            print(f"  [FAIL] {cli} did not pass the target repository's tool checks")
+            continue
         res = run_sub_cli(
             participant=cli,
             repo_root=tmp,
             mode="read-only",
             prompt_text=prompt,
             timeout_seconds=60,
+            verified_binary=binary,
         )
         if res.get("ok"):
             print(f"  [OK]   {cli} smoke passed (session={res.get('native_session_id')}, elapsed={res.get('elapsed_seconds')}s)")

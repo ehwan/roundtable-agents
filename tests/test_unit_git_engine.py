@@ -10,7 +10,7 @@ from unittest import mock
 
 from tests._support import HermeticUnitTestCase, init_hermetic_git_repo
 
-from lib.engine import (  # noqa: E402
+from roundtable_rt.engine import (  # noqa: E402
     _build_closing_recommendation,
     _enqueue_item,
     _unresolved_questions,
@@ -37,7 +37,7 @@ from lib.engine import (  # noqa: E402
     transition_phase,
     unblock_issue,
 )
-from lib.git_ops import (  # noqa: E402
+from roundtable_rt.git_ops import (  # noqa: E402
     apply_worktree_patch,
     capture_git_snapshot,
     check_allowed_paths,
@@ -53,14 +53,14 @@ from lib.git_ops import (  # noqa: E402
     resolve_repo_root,
     validate_allowed_paths,
 )
-from lib.storage import (  # noqa: E402
+from roundtable_rt.storage import (  # noqa: E402
     append_transcript_entry,
     atomic_write_json,
     read_json,
     read_transcript,
     state_path,
 )
-from lib.usage import check_preflight_budgets  # noqa: E402
+from roundtable_rt.usage import check_preflight_budgets  # noqa: E402
 
 
 class GitOpsUnitTests(HermeticUnitTestCase):
@@ -285,8 +285,8 @@ class EngineUnitTests(HermeticUnitTestCase):
         self.assertIsNone(rec["deferred_reason"])
         self.assertEqual(rec["template_sections"], ["options", "trade_offs", "priorities", "validation_questions"])
         self.assertEqual(len(rec["suggested_closing_commands"]), 2)
-        self.assertIn(f"meeting.sh summary {sid}", rec["suggested_closing_commands"][0])
-        self.assertIn(f"meeting.sh phase {sid} complete", rec["suggested_closing_commands"][1])
+        self.assertIn(f"roundtable summary {sid}", rec["suggested_closing_commands"][0])
+        self.assertIn(f"roundtable phase {sid} complete", rec["suggested_closing_commands"][1])
         self.assertIn("--recipe plan", rec["handoff_hint"])
 
         # A BLOCK defers closing until unblocked, after which the recommendation returns.
@@ -332,7 +332,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         res = self._step_readonly(sid)
         self.assertEqual(res["closing_recommendation"]["stage"], "deferred")
         self.assertIn("in flight", res["closing_recommendation"]["deferred_reason"])
-        self.assertEqual(res["suggested_command"], f"./scripts/meeting.sh recover {sid}")
+        self.assertEqual(res["suggested_command"], f"roundtable recover {sid}")
 
         # Non-recipe sessions never get a closing recommendation.
         plain_repo = init_hermetic_git_repo(self.tmp / "plain-repo")
@@ -391,7 +391,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         atomic_write_json(state_path(sid), state)
         self.assertEqual(self._step_readonly(sid)["closing_recommendation"]["stage"], "ready_to_close")
 
-        import lib.engine as engine_mod
+        import roundtable_rt.engine as engine_mod
         real_get_status = engine_mod.get_status
 
         # A BLOCK recorded right after get_status must still defer the recommendation.
@@ -399,7 +399,7 @@ class EngineUnitTests(HermeticUnitTestCase):
             st = real_get_status(session_id)
             record_entry(session_id, "claude", "participant", "BLOCK", "Stop", "risk", block_reason="unsafe")
             return st
-        with mock.patch("lib.engine.get_status", side_effect=status_then_block):
+        with mock.patch("roundtable_rt.engine.get_status", side_effect=status_then_block):
             rec = step_session(sid, execute=False)["closing_recommendation"]
         blk = read_json(state_path(sid))["last_seq"]
         self.assertEqual((rec["stage"], rec["unresolved_blocks"]), ("deferred", [blk]))
@@ -412,7 +412,7 @@ class EngineUnitTests(HermeticUnitTestCase):
             cur["active_call"] = {"invocation_id": "inv-race", "participant": "codex", "pid": None, "host_pid": os.getpid()}
             atomic_write_json(state_path(session_id), cur)
             return st
-        with mock.patch("lib.engine.get_status", side_effect=status_then_reserve):
+        with mock.patch("roundtable_rt.engine.get_status", side_effect=status_then_reserve):
             rec = step_session(sid, execute=False)["closing_recommendation"]
         self.assertEqual(rec["stage"], "deferred")
         self.assertIn("in flight", rec["deferred_reason"])
@@ -458,14 +458,14 @@ class EngineUnitTests(HermeticUnitTestCase):
                 state = read_json(state_path(sid))
                 state["active_call"] = {"invocation_id": "inv-dup", "participant": "codex", "mode": "read-only", **pids}
                 atomic_write_json(state_path(sid), state)
-                with mock.patch("lib.engine.run_sub_cli") as runner:
+                with mock.patch("roundtable_rt.engine.run_sub_cli") as runner:
                     res = step_session(sid, execute=True)
                 runner.assert_not_called()
                 self.assertFalse(res["executed"])
                 self.assertIsNone(res["executed_turn"])
                 self.assertIsNone(res["invocation"])
                 want = (
-                    f"./scripts/meeting.sh recover {sid}" if expected == "recover" else f"./scripts/status.sh {sid}"
+                    f"roundtable recover {sid}" if expected == "recover" else f"roundtable status {sid}"
                 )
                 self.assertEqual(res["suggested_command"], want)
                 self.assertEqual(read_json(state_path(sid))["active_call"]["invocation_id"], "inv-dup")
@@ -523,7 +523,7 @@ class EngineUnitTests(HermeticUnitTestCase):
                         kwargs["on_spawn"](12345)
                     raise OSError("runner setup failed")
 
-                with mock.patch("lib.engine.run_sub_cli", side_effect=fail_runner):
+                with mock.patch("roundtable_rt.engine.run_sub_cli", side_effect=fail_runner):
                     with self.assertRaisesRegex(OSError, "runner setup failed"):
                         invoke_participant(sid, "codex", "participant", task=task)
                 state = read_json(state_path(sid))

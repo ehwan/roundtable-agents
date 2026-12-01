@@ -4,6 +4,5 @@ set -euo pipefail
 # Pure read-only viewer for saved roundtable sessions and reports.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PYTHONDONTWRITEBYTECODE=1
-export PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 
-exec python3 -B -m lib.cli view "$@"
+exec python3 -I -B "${SCRIPT_DIR}/roundtable_main.py" view "$@"

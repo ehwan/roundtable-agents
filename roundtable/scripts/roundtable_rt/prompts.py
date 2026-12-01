@@ -7,22 +7,13 @@ import secrets
 from pathlib import Path
 from typing import Any
 
-from .constants import active_participants, get_skill_dir, redact_secrets_deep, session_host
+from .constants import active_participants, redact_secrets_deep, session_host
+from .resources import load_role_prompt_text
 from .storage import session_dir
 
 
 def load_role_prompt(role: str) -> str:
-    prompt_map = {
-        "moderator": "moderator.md",
-        "participant": "participant.md",
-        "implementer": "implementer.md",
-        "reviewer": "reviewer.md",
-    }
-    fname = prompt_map.get(role, "participant.md")
-    path = get_skill_dir() / "prompts" / fname
-    if path.exists():
-        return path.read_text(encoding="utf-8").strip()
-    return f"You are participating in a roundtable meeting as role={role}. Respond strictly in the required JSON schema."
+    return load_role_prompt_text(role)
 
 
 def _read_optional_file(path: Path, max_bytes: int = 8192) -> tuple[str, bool]:

@@ -12,10 +12,13 @@ import math
 import os
 import re
 import stat
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
+
+from .security import assert_safe_runtime_location
 
 from .constants import (
     AGY_EFFORT_LEVELS,
@@ -215,7 +218,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         name="test_timeout",
         value_type="int",
         default=300,
-        description="Default timeout in seconds for host-executed `meeting.sh run-test` commands.",
+        description="Default timeout in seconds for host-executed `roundtable run-test` commands.",
         repo_policy="lower_only",
         min_value=1,
         example=300,
@@ -554,7 +557,7 @@ SECTION_ORDER: tuple[str, ...] = (
 SECTION_HEADERS: dict[str, str] = {
     "storage": "Live session storage (trusted user config only)",
     "export": "Redacted Markdown export to <repo>/.roundtable/",
-    "defaults": "Default session options (overridden by CLI flags on `meeting.sh init`)",
+    "defaults": "Default session options (overridden by CLI flags on `roundtable init`)",
     "models": "Default sub-CLI models",
     "effort": "Default sub-CLI thinking / reasoning effort levels",
     "limits": "Operational budget overrides (unset keys inherit from the resolved profile preset)",
@@ -1126,6 +1129,26 @@ def validate_config_entry(key: str, value: Any) -> Any:
     raise ValueError(f"{key}: unsupported type {opt.value_type}")
 
 
+# Deprecated key alias registry: old_key -> (canonical_key, removal_version).
+# Empty in cli_api=1; future key renames register here so older configs keep working with a warning.
+CONFIG_KEY_ALIASES: dict[str, tuple[str, str]] = {}
+
+
+def resolve_config_key(key: str, *, warn: bool = True) -> str:
+    """Resolve deprecated config key aliases to canonical keys, emitting a deprecation warning."""
+    alias = CONFIG_KEY_ALIASES.get(key)
+    if alias is None:
+        return key
+    canonical, removal_version = alias
+    if warn:
+        print(
+            f"Warning: config key {key!r} is deprecated and will be removed in {removal_version}; "
+            f"use {canonical!r} instead.",
+            file=sys.stderr,
+        )
+    return canonical
+
+
 def validate_config_dict(
     data: dict[str, Any],
     *,
@@ -1136,7 +1159,8 @@ def validate_config_dict(
     normalized: dict[str, Any] = {}
     errors: list[str] = []
 
-    for key, raw_val in data.items():
+    for raw_key, raw_val in data.items():
+        key = resolve_config_key(raw_key)
         opt = SCHEMA_BY_KEY.get(key)
         if opt is None:
             errors.append(f"{key}: unknown configuration key")
@@ -1255,6 +1279,7 @@ def resolve_effective_config(
     Precedence: CLI flags > --recipe > env vars > repo .roundtable.toml (allowlisted) > user config > profile/defaults.
     """
     validated_recipe = validate_recipe_name(recipe)
+    assert_safe_runtime_location(repo_root)
     user_path = get_user_config_path()
     user_cfg = load_config_file(user_path, is_repo_config=False) if user_path.exists() else {}
 
@@ -1267,7 +1292,8 @@ def resolve_effective_config(
         if not repo_path.is_file():
             raise ValueError(f"CONFIG_NOT_A_FILE: {repo_path} is not a regular file")
         raw_repo = parse_toml_subset(repo_path.read_text(encoding="utf-8"))
-        for key, raw_val in raw_repo.items():
+        for raw_key, raw_val in raw_repo.items():
+            key = resolve_config_key(raw_key)
             opt = SCHEMA_BY_KEY.get(key)
             if opt is None:
                 raise ValueError(f"Invalid config in {repo_path}: unknown configuration key {key!r}")
@@ -1461,7 +1487,7 @@ def render_config_template(scope: str = "user") -> str:
         f"# {SUPPORTED_SYNTAX_NOTE}",
         "#",
         "# Every option below is commented out by default so built-in defaults and profile presets apply.",
-        "# Uncomment and edit any setting you want to configure explicitly, or use `meeting.sh config set <key> <value>`.",
+        "# Uncomment and edit any setting you want to configure explicitly, or use `roundtable config set <key> <value>`.",
         "# Never store API keys, tokens, or credentials in this file.",
         "",
     ]
@@ -1582,9 +1608,12 @@ def set_config_value(
     is_repo_config: bool = False,
 ) -> dict[str, Any]:
     """Validate and update one key in place while preserving comments and formatting."""
+    key = resolve_config_key(key)
     opt = SCHEMA_BY_KEY.get(key)
     if opt is None:
         raise ValueError(f"Unknown configuration key: {key!r}")
+    if is_repo_config:
+        assert_safe_runtime_location(repo_root)
     if is_repo_config and opt.repo_policy == "forbidden":
         raise ValueError(
             f"REPO_CONFIG_FORBIDDEN_KEY: {key} cannot be set in {REPO_CONFIG_FILENAME}; use user config instead"

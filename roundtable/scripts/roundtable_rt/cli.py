@@ -19,6 +19,7 @@ from .config import (
     get_user_config_path,
     init_config_file,
     load_config_file,
+    resolve_config_key,
     resolve_effective_config,
     scoped_repo_root,
     set_config_value,
@@ -28,7 +29,26 @@ from .config import (
     validate_effort_level,
     validate_model_name,
 )
-from .constants import DEFAULT_HOST, PARTICIPANTS, RECIPES, redact_secrets, redact_secrets_deep
+from .constants import (
+    CLI_API_VERSION,
+    DEFAULT_HOST,
+    MAX_STATE_SCHEMA_VERSION,
+    MIN_STATE_SCHEMA_VERSION,
+    PARTICIPANTS,
+    RECIPES,
+    RUNTIME_VERSION,
+    SPEECH_ACT_SCHEMA_VERSION,
+    redact_secrets,
+    redact_secrets_deep,
+)
+from .packaging import (
+    default_bin_dir,
+    rollback_runtime,
+    run_sync_or_install,
+    runtime_status,
+    verify_self,
+)
+from .security import get_runtime_path, is_zipapp_runtime
 from .engine import (
     add_knowledge,
     apply_worktree,
@@ -63,6 +83,7 @@ from .engine import (
     update_summary,
     view_session,
 )
+from .engine_state import _load_state
 from .git_ops import resolve_repo_root
 from .storage import read_json, read_transcript, state_path
 
@@ -429,11 +450,46 @@ def main(argv: list[str] | None = None) -> int:
     p_cfg_val.add_argument("--trust-repo-config", action="store_true")
     p_cfg_val.add_argument("--json", dest="as_json", action="store_true")
 
+    # capabilities
+    p_caps = sub.add_parser("capabilities", help="Report runtime version, CLI API contract, schema bounds, and features")
+    p_caps.add_argument("--json", dest="as_json", action="store_true")
+
+    # verify
+    p_ver = sub.add_parser("verify", help="Verify Roundtable installation integrity (--self) or host environment")
+    p_ver.add_argument("--self", dest="verify_self", action="store_true", help="Verify runtime archive manifest, Python interpreter, thin skills, and repo shadowing")
+    p_ver.add_argument("--bin-dir", default=None, help="User-space bin directory containing roundtable launcher (default ~/.local/bin)")
+    p_ver.add_argument("--repo", default=None, help="Target repository path to check for project-local skill shadowing")
+    p_ver.add_argument("--json", dest="as_json", action="store_true")
+
+    # install
+    p_inst = sub.add_parser("install", help="Install immutable user-space runtime and thin declarative skills")
+    inst_op = p_inst.add_mutually_exclusive_group()
+    inst_op.add_argument("--force", action="store_true", help="Allow replacing installations while sessions are active")
+    inst_op.add_argument("--check", action="store_true", help="Check whether installed thin skills are in sync without writing")
+    p_inst.add_argument("--bin-dir", default=None, help="Target bin directory for roundtable launcher (default ~/.local/bin)")
+    p_inst.add_argument("--python", dest="python_path", default=None, help="Explicit absolute Python 3.10+ interpreter path")
+    p_inst.add_argument("--expected-sha256", default=None, help="Expected SHA-256 hex digest of the runtime archive")
+    p_inst.add_argument("--sha256-file", default=None, help="Path to a SHA-256 digest file for external verification")
+    p_inst.add_argument("--source", default=None, help="Path to Roundtable skill source directory")
+    p_inst.add_argument("--skill-only", action="store_true", help="Sync only declarative skill directories without rebuilding runtime")
+    p_inst.add_argument("--prune", action="store_true", help="Unavailable: retained runtimes may be in use by other projects")
+    p_inst.add_argument("--json", dest="as_json", action="store_true")
+
+    # self (runtime management & rollback)
+    p_self = sub.add_parser("self", help="Inspect or roll back the user-space Roundtable runtime")
+    self_sub = p_self.add_subparsers(dest="self_cmd", required=True)
+    p_self_status = self_sub.add_parser("status", help="Show installed runtime archives and launcher pointer")
+    p_self_status.add_argument("--bin-dir", default=None)
+    p_self_status.add_argument("--json", dest="as_json", action="store_true")
+    p_self_rb = self_sub.add_parser("rollback", help="Atomically switch launcher back to previous retained runtime archive")
+    p_self_rb.add_argument("--bin-dir", default=None)
+    p_self_rb.add_argument("--json", dest="as_json", action="store_true")
+
     args = parser.parse_args(argv)
 
     try:
-        if args.cmd in ("status", "view", "export", "config") and os.environ.get("ROUNDTABLE_SUBCLI") == "1":
-            raise RuntimeError("HOST_ONLY: session viewers, exports, and config commands are for the host and user")
+        if args.cmd in ("status", "view", "export", "config", "install", "self", "verify") and os.environ.get("ROUNDTABLE_SUBCLI") == "1":
+            raise RuntimeError("HOST_ONLY: session viewers, exports, config, and runtime management commands are for the host and user")
 
         if args.cmd == "init":
             excerpt = args.excerpt
@@ -566,7 +622,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "next-turn":
-            st = read_json(state_path(args.session_id))
+            st = _load_state(args.session_id)
             tr = read_transcript(args.session_id, ignore_corrupt_tail=True)
             _print_json(compute_next_turn(st, tr))
             return 0
@@ -920,7 +976,8 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
             if args.config_cmd == "get":
-                if args.key not in SCHEMA_BY_KEY:
+                canonical_key = resolve_config_key(args.key)
+                if canonical_key not in SCHEMA_BY_KEY:
                     raise ValueError(f"Unknown configuration key: {args.key!r}")
                 repo_root = str(Path(args.repo).expanduser().resolve()) if args.repo else None
                 resolved = resolve_effective_config(
@@ -928,19 +985,19 @@ def main(argv: list[str] | None = None) -> int:
                     trust_repo_config=args.trust_repo_config,
                     use_repo_config=bool(repo_root) and not args.no_repo_config,
                 )
-                if args.key == "storage.state_dir":
-                    val = resolved["resolved_state_dir"] if args.effective else resolved["values"][args.key]
-                    src = resolved["sources"][args.key]
-                elif args.key.startswith("limits."):
-                    lim_name = args.key.split(".", 1)[1]
-                    val = resolved["effective_limits"][lim_name] if args.effective else resolved["values"][args.key]
-                    src = resolved["limit_sources"][lim_name] if args.effective else resolved["sources"][args.key]
+                if canonical_key == "storage.state_dir":
+                    val = resolved["resolved_state_dir"] if args.effective else resolved["values"][canonical_key]
+                    src = resolved["sources"][canonical_key]
+                elif canonical_key.startswith("limits."):
+                    lim_name = canonical_key.split(".", 1)[1]
+                    val = resolved["effective_limits"][lim_name] if args.effective else resolved["values"][canonical_key]
+                    src = resolved["limit_sources"][lim_name] if args.effective else resolved["sources"][canonical_key]
                 else:
-                    val = resolved["values"][args.key]
-                    src = resolved["sources"][args.key]
+                    val = resolved["values"][canonical_key]
+                    src = resolved["sources"][canonical_key]
                 safe_val = redact_secrets_deep(val)
                 if args.as_json:
-                    _print_json({"key": args.key, "value": safe_val, "source": src})
+                    _print_json({"key": canonical_key, "value": safe_val, "source": src})
                 else:
                     print("" if safe_val is None else (safe_val if isinstance(safe_val, str) else format_toml_value(safe_val)))
                 return 0
@@ -984,6 +1041,110 @@ def main(argv: list[str] | None = None) -> int:
                         for err in res["errors"]:
                             print(err, file=sys.stderr)
                 return 0 if res["ok"] else 1
+
+        if args.cmd == "capabilities":
+            payload = {
+                "runtime_version": RUNTIME_VERSION,
+                "cli_api": CLI_API_VERSION,
+                "state_schema": {
+                    "min": MIN_STATE_SCHEMA_VERSION,
+                    "max": MAX_STATE_SCHEMA_VERSION,
+                },
+                "speech_act_schema": SPEECH_ACT_SCHEMA_VERSION,
+                "features": [
+                    "thin-skill",
+                    "immutable-zipapp",
+                    "capabilities-v1",
+                    "runtime-driven-step",
+                    "state-schema-gate",
+                    "self-verify",
+                    "self-rollback",
+                    "recipes-tier1",
+                    "agy-subcli-parity",
+                ],
+                "runtime_path": str(get_runtime_path()),
+                "is_zipapp": is_zipapp_runtime(),
+                "launcher_default": str(default_bin_dir() / "roundtable"),
+                "python_version": f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}",
+            }
+            if args.as_json:
+                _print_json(payload)
+            else:
+                print(
+                    f"roundtable {payload['runtime_version']} (cli_api={payload['cli_api']}, "
+                    f"state_schema={MIN_STATE_SCHEMA_VERSION}..{MAX_STATE_SCHEMA_VERSION}, "
+                    f"python={payload['python_version']})"
+                )
+            return 0
+
+        if args.cmd == "verify":
+            bin_dir = Path(args.bin_dir).expanduser() if args.bin_dir else None
+            res = verify_self(bin_dir=bin_dir, repo_root=args.repo)
+            if args.as_json:
+                _print_json(res)
+            else:
+                print(f"Runtime version : {res['runtime_version']} (cli_api={res['cli_api']})")
+                print(f"Runtime path    : {res['runtime_path']} ({'zipapp' if res['is_zipapp'] else 'source'})")
+                print(f"Python          : {res['python_executable']} ({res['python_version']})")
+                if res["manifest"]["present"]:
+                    print(f"Manifest        : {res['manifest']['verified_files']} files verified")
+                for warn in res["warnings"]:
+                    print(f"  [WARN] {warn}", file=sys.stderr)
+                for err in res["errors"]:
+                    print(f"  [FAIL] {err}", file=sys.stderr)
+                if res["ok"]:
+                    print("Self-verification passed.")
+            return 0 if res["ok"] else 1
+
+        if args.cmd == "install":
+            res = run_sync_or_install(
+                skill_source=Path(args.source).expanduser() if args.source else None,
+                bin_dir=Path(args.bin_dir).expanduser() if args.bin_dir else None,
+                python_path=args.python_path,
+                expected_sha256=args.expected_sha256,
+                sha256_file=Path(args.sha256_file).expanduser() if args.sha256_file else None,
+                force=args.force,
+                check=args.check,
+                skill_only=args.skill_only,
+                prune=args.prune,
+            )
+            if args.as_json:
+                _print_json(res)
+            else:
+                for warn in res.get("warnings") or []:
+                    print(f"Warning: {warn}", file=sys.stderr)
+                if res.get("check"):
+                    for p in res.get("in_sync") or []:
+                        print(f"Skill in sync: {p}")
+                    for p in res.get("drifted") or []:
+                        print(f"Skill drift: {p}", file=sys.stderr)
+                else:
+                    rt = res.get("runtime")
+                    if rt:
+                        print(f"Installed runtime {rt['version']} -> {rt['launcher']} (archive: {rt['archive']})")
+                    for p in res.get("synced_skills") or []:
+                        print(f"Synced thin skill -> {p}")
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "self":
+            bin_dir = Path(args.bin_dir).expanduser() if args.bin_dir else None
+            if args.self_cmd == "status":
+                res = runtime_status(bin_dir=bin_dir)
+                if args.as_json:
+                    _print_json(res)
+                else:
+                    print(f"Launcher : {res['launcher']} ({'present' if res['launcher_exists'] else 'missing'})")
+                    print(f"Current  : {res['current']} (version={res['version']})")
+                    print(f"Previous : {res['previous']}")
+                    print(f"Retained : {', '.join(res['installed_archives']) or '(none)'}")
+                return 0
+            if args.self_cmd == "rollback":
+                res = rollback_runtime(bin_dir=bin_dir)
+                if args.as_json:
+                    _print_json(res)
+                else:
+                    print(f"Rolled back {res['rolled_back_from']} -> {res['current']} ({res['launcher']})")
+                return 0
 
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
