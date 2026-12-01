@@ -24,7 +24,7 @@ python3 -I -B ./roundtable/scripts/roundtable_main.py install
 roundtable verify --self
 ```
 
-Add `~/.local/bin` to your `PATH` to use the CLI across projects. Run the installer again after updating the source. [Install from a release](docs/commands.md#install-from-a-release) offers a packaged download.
+Add `~/.local/bin` to your `PATH` to use the CLI across projects. Run the installer again after updating the source.
 
 Git is required for Git repository meetings, snapshot verification, and diff-based review. Discussion and planning in ordinary folders work without Git. Git repositories store meeting data in `.roundtable-tmp/` by default.
 
