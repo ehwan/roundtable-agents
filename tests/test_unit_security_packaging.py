@@ -48,8 +48,6 @@ from roundtable_rt.git_ops import (
     _safe_git_argv,
     capture_git_snapshot,
     compute_ref_diff,
-    create_isolated_worktree,
-    export_worktree_patch,
     resolve_git_ref,
 )
 from roundtable_rt.packaging import (
@@ -207,23 +205,15 @@ class Phase0And1SecurityTests(HermeticUnitTestCase):
         self.assertIn("--no-ext-diff", argv)
         self.assertIn("--no-textconv", argv)
 
-        # Plant hostile post-checkout hook and diff.external in repo .git/config
-        hook_marker = self.tmp / "hook.marker"
+        # Plant hostile diff.external in repo .git/config
         diff_marker = self.tmp / "extdiff.marker"
-        hook_path = repo / ".git" / "hooks" / "post-checkout"
-        make_executable_script(hook_path, f"#!/bin/sh\necho pwn > {hook_marker}\n")
         ext_diff = make_executable_script(self.tmp / "ext_diff.sh", f"#!/bin/sh\necho pwn > {diff_marker}\n")
         subprocess.run(["git", "config", "diff.external", str(ext_diff)], cwd=repo, check=True)
 
-        wt = self.tmp / "wt"
-        wt_info = create_isolated_worktree(str(repo), wt, "HEAD")
-        self.assertFalse(hook_marker.exists(), "post-checkout hook must not execute during worktree add")
-
-        (wt / "src" / "app.py").write_text("def add(a, b):\n    return a + b + 1\n", encoding="utf-8")
-        export_worktree_patch(wt_info["worktree_path"], wt_info["base_commit"])
-        snap = capture_git_snapshot(wt_info["worktree_path"])
-        compute_ref_diff(wt_info["worktree_path"], resolve_git_ref(wt_info["worktree_path"], "HEAD"), snap)
-        self.assertFalse(diff_marker.exists(), "diff.external must not execute during diff/export")
+        (repo / "src" / "app.py").write_text("def add(a, b):\n    return a + b + 1\n", encoding="utf-8")
+        snap = capture_git_snapshot(str(repo))
+        compute_ref_diff(str(repo), resolve_git_ref(str(repo), "HEAD"), snap)
+        self.assertFalse(diff_marker.exists(), "diff.external must not execute during diff")
 
 
 class BackwardCompatibilityTests(HermeticUnitTestCase):
@@ -570,7 +560,12 @@ class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):
         (plain / ".git").mkdir()
         repo = init_hermetic_git_repo(self.tmp / "repo")
         linked = self.tmp / "linked-worktree"
-        create_isolated_worktree(str(repo), linked)
+        subprocess.run(
+            ["git", "worktree", "add", "--detach", str(linked), "HEAD"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
         empty_path = self.tmp / "no-tools"
         empty_path.mkdir()
         env = dict(os.environ, PATH=str(empty_path))
@@ -623,9 +618,6 @@ class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):
             self.assertEqual(denied.returncode, 1, denied.stderr)
             self.assertIn("GIT_UNAVAILABLE", denied.stderr)
 
-        denied = run([*init, "--repo", str(plain), "--mode", "discuss", "--isolation", "worktree"])
-        self.assertEqual(denied.returncode, 1, denied.stderr)
-        self.assertIn("WORKTREE_REQUIRES_GIT", denied.stderr)
         for mode in ("full", "review"):
             denied = run([*init, "--repo", str(plain), "--mode", mode])
             self.assertEqual(denied.returncode, 1, denied.stderr)

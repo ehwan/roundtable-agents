@@ -410,8 +410,8 @@ class RoundtableAcceptanceTests(unittest.TestCase):
     # A05: Single-writer across sessions, independent review, rework cycle, no stale approval reuse
     def test_A05_single_writer_and_independent_review_rework(self) -> None:
         repo = _init_git_repo(self.tmp / "repo_a05")
-        s1 = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "S1", "--agenda", "Implement feat", "--isolation", "inplace"])
-        s2 = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "S2", "--agenda", "Concurrent feat", "--isolation", "inplace"])
+        s1 = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "S1", "--agenda", "Implement feat"])
+        s2 = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "S2", "--agenda", "Concurrent feat"])
         sid1, sid2 = s1["session_id"], s2["session_id"]
 
         for sid in (sid1, sid2):
@@ -545,7 +545,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         # Pre-existing untracked user file
         (repo / "user_notes.txt").write_text("do not touch\n", encoding="utf-8")
 
-        s = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "A06", "--agenda", "Dirty repo", "--isolation", "inplace"])
+        s = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "A06", "--agenda", "Dirty repo"])
         sid = s["session_id"]
         self._json(
             self.meeting_sh,
@@ -568,7 +568,14 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 "claude",
             ],
         )
-        self._json(self.meeting_sh, ["phase", sid, "implement", "--user-approved"])
+        # Dirty checkout is blocked by default until --allow-dirty is explicitly passed
+        rc_dirty, _, err_dirty = self._run(
+            self.meeting_sh, ["phase", sid, "implement", "--user-approved"], expect_ok=False
+        )
+        self.assertNotEqual(rc_dirty, 0)
+        self.assertIn("DIRTY_WORKING_TREE", err_dirty)
+
+        self._json(self.meeting_sh, ["phase", sid, "implement", "--user-approved", "--allow-dirty"])
 
         # Implementer edits line2 while preserving user's line1 edit
         self._set_script(
@@ -873,7 +880,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
     # A10: Prompt injection, secret redaction, allowed_paths enforcement, read-only CLI flags
     def test_A10_prompt_injection_redaction_and_scope_enforcement(self) -> None:
         repo = _init_git_repo(self.tmp / "repo_a10")
-        s = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "A10", "--agenda", "Security", "--isolation", "inplace"])
+        s = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "A10", "--agenda", "Security"])
         sid = s["session_id"]
 
         # Inject malicious prompt text + secret-like token in transcript
@@ -1455,7 +1462,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
 
         s = self._json(
             self.meeting_sh,
-            ["init", "--repo", str(repo), "--title", "한글 경로 점검", "--agenda", "공백 및 한글 파일 처리", "--isolation", "inplace"],
+            ["init", "--repo", str(repo), "--title", "한글 경로 점검", "--agenda", "공백 및 한글 파일 처리"],
         )
         sid = s["session_id"]
         self._json(
@@ -1479,7 +1486,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 "claude",
             ],
         )
-        self._json(self.meeting_sh, ["phase", sid, "implement", "--user-approved"])
+        self._json(self.meeting_sh, ["phase", sid, "implement", "--user-approved", "--allow-dirty"])
         self._set_script(
             "codex",
             [
@@ -1635,7 +1642,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         secret_outside.write_text("TOP_SECRET_OUTSIDE_CONTENT_DO_NOT_LEAK\n", encoding="utf-8")
         s_sym = self._json(
             self.meeting_sh,
-            ["init", "--repo", str(repo), "--title", "SymCheck", "--agenda", "Symlink & Review Gates", "--max-revisions", "1", "--isolation", "inplace"],
+            ["init", "--repo", str(repo), "--title", "SymCheck", "--agenda", "Symlink & Review Gates", "--max-revisions", "1"],
         )
         sid_sym = s_sym["session_id"]
         self._json(
@@ -1851,7 +1858,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         # Below-cap re-entry without unconsumed REQUEST_CHANGES MUST be rejected (REWORK_NOT_AUTHORIZED)
         s_below = self._json(
             self.meeting_sh,
-            ["init", "--repo", str(repo), "--title", "BelowCap", "--agenda", "Check rework auth", "--max-revisions", "3", "--isolation", "inplace"],
+            ["init", "--repo", str(repo), "--title", "BelowCap", "--agenda", "Check rework auth", "--max-revisions", "3"],
         )
         sid_b = s_below["session_id"]
         self._json(
@@ -1862,7 +1869,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 "--implementer", "agy", "--reviewer", "claude", "--allowed-path", "src/",
             ],
         )
-        self._json(self.meeting_sh, ["phase", sid_b, "implement", "--user-approved"])
+        self._json(self.meeting_sh, ["phase", sid_b, "implement", "--user-approved", "--allow-dirty"])
         self._json(self.meeting_sh, ["phase", sid_b, "review"])
         snap_b = self._json(self.meeting_sh, ["snapshot", sid_b])["snapshot"]["snapshot_id"]
         self._json(
@@ -1892,7 +1899,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertNotEqual(rc_bad_dec, 0)
         self.assertIn("INVALID_ALLOWED_PATH_RULE", err_bad_dec)
 
-        s_wild = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "Wild", "--agenda", "Wildcard", "--isolation", "inplace"])
+        s_wild = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "Wild", "--agenda", "Wildcard"])
         sid_w = s_wild["session_id"]
         self._json(
             self.meeting_sh,
@@ -1902,7 +1909,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 "--implementer", "codex", "--reviewer", "claude", "--allowed-path", "*",
             ],
         )
-        self._json(self.meeting_sh, ["phase", sid_w, "implement", "--user-approved"])
+        self._json(self.meeting_sh, ["phase", sid_w, "implement", "--user-approved", "--allow-dirty"])
         self._set_script("codex", [{"speech_act": {"summary": "should never run"}}])
         rc_bad_inv, _, err_bad_inv = self._run(
             self.invoke_sh,
@@ -1913,35 +1920,36 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertIn("INVALID_ALLOWED_PATH_RULE", err_bad_inv)
         self.assertEqual(len(self._get_calls("codex")), 0)
 
-    # Phase B1: Default isolated git worktree, lossless apply preserving original index & dirty files, conflict detection & cleanup
-    def test_phase_B1_worktree_isolation_apply_and_cleanup(self) -> None:
+    # Phase B1: Externally created linked git worktree runs full discuss -> implement -> run-test -> review -> complete cleanly
+    def test_phase_B1_external_linked_worktree_end_to_end(self) -> None:
         repo = _init_git_repo(
             self.tmp / "repo_wt",
             {"README.md": "# WT\n", "src/app.py": "def add(a, b):\n    return a + b\n", "staged.txt": "orig\n"},
         )
-        # Pre-existing staged change + untracked user note on original repo
+        # Pre-existing staged change + untracked user note on main checkout stay untouched when running in an external worktree
         (repo / "staged.txt").write_text("user staged\n", encoding="utf-8")
         subprocess.run(["git", "add", "staged.txt"], cwd=repo, check=True)
         (repo / "user_note.txt").write_text("keep untouched\n", encoding="utf-8")
 
-        s = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "WT Test", "--agenda", "Isolated impl"])
+        ext_wt = self.tmp / "external_wt"
+        subprocess.run(["git", "worktree", "add", "--detach", str(ext_wt), "HEAD"], cwd=repo, check=True, capture_output=True)
+
+        s = self._json(self.meeting_sh, ["init", "--repo", str(ext_wt), "--title", "WT Test", "--agenda", "External worktree impl"])
         sid = s["session_id"]
-        self.assertEqual(s["isolation"], "worktree")
 
         self._json(
             self.meeting_sh,
             [
                 "decide", sid, "--by", "agy", "--decision-id", "D-WT",
-                "--chosen", "Add sub", "--rationale", "Isolated", "--scope", "src/",
+                "--chosen", "Add sub", "--rationale", "Isolated in external worktree", "--scope", "src/",
                 "--implementer", "codex", "--reviewer", "claude", "--allowed-path", "src/",
             ],
         )
         ph_impl = self._json(self.meeting_sh, ["phase", sid, "implement", "--user-approved"])
         wt_path = Path(ph_impl["work_root"])
-        self.assertTrue(wt_path.is_dir())
-        self.assertNotEqual(wt_path.resolve(), repo.resolve())
+        self.assertEqual(wt_path.resolve(), ext_wt.resolve())
 
-        # Codex writes both modified tracked file & new untracked file inside isolated worktree
+        # Codex writes both modified tracked file & new untracked file inside external worktree
         self._set_script(
             "codex",
             [
@@ -1957,11 +1965,12 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         )
         self._json(self.invoke_sh, [sid, "--participant", "codex", "--role", "implementer", "--mode", "write"])
 
-        # Original repo MUST remain 100% untouched during implement/review!
+        # Main checkout remains untouched while external worktree holds the changes
         self.assertNotIn("def sub", (repo / "src" / "app.py").read_text(encoding="utf-8"))
         self.assertFalse((repo / "src" / "new_mod.py").exists())
+        self.assertEqual((repo / "user_note.txt").read_text(encoding="utf-8"), "keep untouched\n")
 
-        # Host runs observed test inside isolated worktree, enters review, Claude reviews isolated worktree
+        # Host runs observed test inside external worktree, enters review, Claude reviews external worktree
         self._json(self.meeting_sh, ["run-test", sid, "--command", "python3 -c 'import src.app as a; assert a.sub(5,2)==3'"])
         self._json(self.meeting_sh, ["phase", sid, "review"])
         wt_snap = self._json(self.meeting_sh, ["snapshot", sid])["snapshot"]["snapshot_id"]
@@ -1973,7 +1982,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                     "session_id": "cl-wt",
                     "speech_act": {
                         "type": "AGREE",
-                        "summary": "Approved worktree",
+                        "summary": "Approved external worktree",
                         "content": "Verified sub and new_mod",
                         "review": {
                             "verdict": "APPROVE",
@@ -1987,60 +1996,19 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             ],
         )
         self._json(self.invoke_sh, [sid, "--participant", "claude", "--role", "reviewer", "--mode", "read-only"])
-        # Verify Claude ran with cwd == isolated worktree
-        self.assertEqual(Path(self._get_calls("claude")[0]["cwd"]).resolve(), wt_path.resolve())
+        self.assertEqual(Path(self._get_calls("claude")[0]["cwd"]).resolve(), ext_wt.resolve())
 
         comp = self._json(self.meeting_sh, ["phase", sid, "complete"])
         self.assertEqual(comp["status"], "completed")
-
-        # Cleanup without applying MUST refuse unless --user-approved --force-discard
-        rc_cln, _, err_cln = self._run(self.meeting_sh, ["cleanup-worktree", sid], expect_ok=False)
-        self.assertNotEqual(rc_cln, 0)
-        self.assertIn("UNAPPLIED_WORKTREE_CHANGES", err_cln)
-
-        # Apply without --user-approved MUST fail
-        rc_noapp, _, _ = self._run(self.meeting_sh, ["apply-worktree", sid], expect_ok=False)
-        self.assertNotEqual(rc_noapp, 0)
-
-        # Session-seed #1 cannot be reused as --approval-ref for apply-worktree!
-        rc_seed, _, err_seed = self._run(
-            self.meeting_sh, ["apply-worktree", sid, "--user-approved", "--approval-ref", "1"], expect_ok=False
-        )
-        self.assertNotEqual(rc_seed, 0)
-        self.assertIn("STALE_APPROVAL_REF", err_seed)
-
-        # Apply with --user-approved (without --cleanup) -> verify host-flag attribution & interrupted apply recovery!
-        app_res = self._json(self.meeting_sh, ["apply-worktree", sid, "--user-approved"])
-        self.assertTrue(app_res["applied"])
-        self.assertEqual(app_res["entry"]["speaker"], "agy")
-        self.assertEqual(app_res["entry"]["meta"]["attested_by"], "host_flag")
-        self.assertIn("def sub", (repo / "src" / "app.py").read_text(encoding="utf-8"))
-        self.assertEqual((repo / "src" / "new_mod.py").read_text(encoding="utf-8"), "VALUE = 42\n")
-        self.assertEqual((repo / "user_note.txt").read_text(encoding="utf-8"), "keep untouched\n")
+        self.assertIn("def sub", (ext_wt / "src" / "app.py").read_text(encoding="utf-8"))
+        self.assertEqual((ext_wt / "src" / "new_mod.py").read_text(encoding="utf-8"), "VALUE = 42\n")
         staged_after = subprocess.check_output(["git", "diff", "--cached", "--name-only"], cwd=repo, text=True).strip()
         self.assertEqual(staged_after, "staged.txt")
-
-        # Simulate interrupted apply crash (patch already on repo, but worktree_applied=False + apply_intent set)
-        sp_wt = self.state_dir / "sessions" / sid / "state.json"
-        st_wt = json.loads(sp_wt.read_text(encoding="utf-8"))
-        st_wt["implementation"]["worktree_applied"] = False
-        st_wt["implementation"]["apply_intent"] = {"patch_sha256": app_res["patch_sha256"], "touched_paths": app_res["touched_paths"]}
-        sp_wt.write_text(json.dumps(st_wt, indent=2), encoding="utf-8")
-
-        rec_app = self._json(self.meeting_sh, ["recover", sid])
-        self.assertTrue(any("already applied" in a for a in rec_app["actions"]))
-        st_wt_after = json.loads(sp_wt.read_text(encoding="utf-8"))
-        self.assertTrue(st_wt_after["implementation"]["worktree_applied"])
-        self.assertIsNone(st_wt_after["implementation"]["apply_intent"])
-
-        # Cleanup now succeeds cleanly without --force-discard
-        self._json(self.meeting_sh, ["cleanup-worktree", sid])
-        self.assertFalse(wt_path.exists())
 
     # Phase B2: Mandatory implement approval gate, observed run-test enforcement, tree-mutation detection, secret env stripping
     def test_phase_B2_approval_gates_and_host_run_test(self) -> None:
         repo = _init_git_repo(self.tmp / "repo_b2")
-        s = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "B2", "--agenda", "Gates", "--isolation", "inplace"])
+        s = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "B2", "--agenda", "Gates"])
         sid = s["session_id"]
         self._json(
             self.meeting_sh,
@@ -2473,7 +2441,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                     ])
                     phase = self._json(self.meeting_sh, ["phase", sid, "implement", "--user-approved"])
                     work_root = Path(phase["work_root"])
-                    self.assertNotEqual(work_root, repo)
+                    self.assertEqual(work_root.resolve(), repo.resolve())
                     entries = [
                         json.loads(line) for line in state_path.with_name("transcript.jsonl").read_text().splitlines()
                     ]
@@ -2494,7 +2462,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                         self.assertTrue(step["invocation"]["ok"])
                         self.assertEqual(self._get_calls(sub_cli)[0]["cwd"], str(work_root))
                     self.assertEqual((work_root / "src/app.py").read_text(), changed)
-                    self.assertNotEqual((repo / "src/app.py").read_text(), changed)
+                    self.assertEqual((repo / "src/app.py").read_text(), changed)
 
                     observed = self._json(self.meeting_sh, ["run-test", sid, "--command", "python3 -c pass"])["test"]
                     self.assertTrue(observed["observed"])
@@ -2524,10 +2492,8 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                     self.assertEqual(state["review"]["reviewer"], reviewer)
                     self.assertEqual(state["review"]["approved_snapshot_id"], snap)
                     self.assertEqual(self._json(self.meeting_sh, ["phase", sid, "complete"])["status"], "completed")
-                    applied = self._json(self.meeting_sh, ["apply-worktree", sid, "--user-approved", "--cleanup"])
-                    self.assertEqual(applied["entry"]["speaker"], host)
                     self.assertEqual((repo / "src/app.py").read_text(), changed)
-                    self.assertFalse(work_root.exists())
+                    self.assertEqual(work_root.resolve(), repo.resolve())
 
     def test_two_participant_options_and_legacy_host_binding(self) -> None:
         repo = _init_git_repo(self.tmp / "participant-combinations")

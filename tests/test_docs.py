@@ -68,7 +68,7 @@ class RoundtableDocumentationTests(unittest.TestCase):
         self.assertIn("```mermaid", readme)
         self.assertIn("REQUEST_CHANGES", readme)
         self.assertIn("REDESIGN", readme)
-        self.assertIn("apply-worktree", readme)
+        self.assertNotIn("apply-worktree", readme)
         self.assertIn("Python 3.10+", readme)
         self.assertIn("**Prerequisites**", readme)
 

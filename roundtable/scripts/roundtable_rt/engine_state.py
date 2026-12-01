@@ -101,9 +101,5 @@ def _save_state(session_id: str, state: dict[str, Any]) -> None:
 
 
 def work_root(state: dict[str, Any]) -> str:
-    """Return the active working tree root (isolated worktree when active, else original repo_root)."""
-    if state.get("isolation", "inplace") == "worktree":
-        wt = (state.get("implementation") or {}).get("worktree_path")
-        if wt:
-            return str(wt)
+    """Return the active working tree root (always the session's repo_root)."""
     return state["repo_root"]

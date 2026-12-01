@@ -10,7 +10,7 @@
 
 # Live session storage (trusted user config only)
 [storage]
-# Directory for live session state, locks, and managed worktrees. Unset defaults to <repo>/.roundtable-tmp inside a Git repository, or $XDG_STATE_HOME/roundtable (~/.local/state/roundtable) outside Git. Set an external directory here or via $ROUNDTABLE_STATE_DIR to override.
+# Directory for live session state and locks. Unset defaults to <repo>/.roundtable-tmp inside a Git repository, or $XDG_STATE_HOME/roundtable (~/.local/state/roundtable) outside Git. Set an external directory here or via $ROUNDTABLE_STATE_DIR to override.
 # (type: str; default: unset; env: $ROUNDTABLE_STATE_DIR)
 # state_dir = "~/.local/state/roundtable"
 
@@ -41,10 +41,6 @@
 # Default meeting workflow mode (full, discuss, plan, or review).
 # (type: str; allowed: full | discuss | plan | review; default: "full")
 # mode = "full"
-
-# Implementation workspace isolation (worktree or inplace). Unset uses worktree for Git full-mode sessions and inplace otherwise. Repo config requires --trust-repo-config to select inplace.
-# (type: str; allowed: worktree | inplace; default: unset)
-# isolation = "worktree"
 
 # Default operational budget and exploration profile (fast, balanced, or deep).
 # (type: str; allowed: fast | balanced | deep; default: "balanced")

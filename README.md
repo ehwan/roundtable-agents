@@ -26,7 +26,7 @@ roundtable verify --self
 
 Add `~/.local/bin` to your `PATH` to use the CLI across projects. Run the installer again after updating the source. [Install from a release](docs/commands.md#install-from-a-release) offers a packaged download.
 
-Git is required for Git repository meetings, worktrees, diff-based review, and patch application. Discussion and planning in ordinary folders work without Git. Git repositories store meeting data in `.roundtable-tmp/` by default.
+Git is required for Git repository meetings, snapshot verification, and diff-based review. Discussion and planning in ordinary folders work without Git. Git repositories store meeting data in `.roundtable-tmp/` by default.
 
 ### Example in Action
 
@@ -56,14 +56,14 @@ Use `$roundtable` in Codex and `/roundtable` in Claude Code and Antigravity.
 
 | Command | What it does |
 | --- | --- |
-| `$roundtable <task>` | Run the default full workflow. After a read-only discussion and decision, you approve implementation. One participant implements, the host runs tests, and another participant reviews. Applying changes from the default isolated Git worktree requires separate approval. |
+| `$roundtable <task>` | Run the default full workflow. After a read-only discussion and decision, you approve implementation. One participant implements in the active checkout, the host runs tests, and another participant reviews the exact tested snapshot. For isolated edits, launch the host in a branch or external Git worktree. |
 | `$roundtable review [focus]` | Get an independent review against `HEAD` by default, including uncommitted changes and untracked files. Use `--base <ref>` for a committed branch diff. |
 | `$roundtable plan <task>` | Discuss the design in read-only mode and record a `DECISION` with proposed paths and acceptance criteria. |
 | `$roundtable brainstorm <topic>` | Explore options and trade-offs in a fast, read-only discussion with an eight-call budget. |
 
 For `plan` and `brainstorm`, `step` reports `closing_recommendation` to help you decide when to wrap up. [Recipe closing guidance](docs/commands.md#recipe-closing-guidance)
 
-At a project's first meeting, the skill checks `roundtable capabilities --json` and previews the profile, mode, language, and isolation defaults. [First-meeting setup](roundtable/SKILL.md#0-capability-check--first-meeting-setup) · [Workflow recipes](roundtable/SKILL.md#workflow-recipes) · [Install and invoke](roundtable/SKILL.md#install-and-invoke)
+At a project's first meeting, the skill checks `roundtable capabilities --json` and previews the profile, mode, and language defaults. [First-meeting setup](roundtable/SKILL.md#0-capability-check--first-meeting-setup) · [Workflow recipes](roundtable/SKILL.md#workflow-recipes) · [Install and invoke](roundtable/SKILL.md#install-and-invoke)
 
 ## Hosts and Roles
 
@@ -88,10 +88,9 @@ flowchart LR
     Review -- "APPROVE" --> Complete["Complete"]
     Review -- "REQUEST_CHANGES" --> Implement
     Review -- "REDESIGN" --> Discuss
-    Complete -. "User approves apply-worktree" .-> Apply["Apply to project"]
 ```
 
-Full mode defaults to an isolated Git worktree. The host records the test result and the reviewer binds their verdict to the tested snapshot. Use `roundtable status --watch` to follow turns in a separate terminal, `roundtable view` to inspect the saved discussion and verdict, or `roundtable self rollback` to revert a runtime upgrade. [Command reference](docs/commands.md)
+Full mode runs directly in the invoked checkout (start your host in a branch or external Git worktree when you want workspace isolation). The host records the test result and the reviewer binds their verdict to the tested snapshot. Use `roundtable status --watch` to follow turns in a separate terminal, `roundtable view` to inspect the saved discussion and verdict, or `roundtable self rollback` to revert a runtime upgrade. [Command reference](docs/commands.md)
 
 ## Three-Agent Example
 
@@ -103,7 +102,7 @@ Codex        CHALLENGE        The display formatter drops leading zeros. Export 
 Claude       AGREE            Cover raw values, commas, and quoted cells in the tests.
 Antigravity  DECISION         Codex implements. Claude reviews.
 You          APPROVAL         Proceed with the implementation.
-Codex        IMPLEMENTATION   Added CSV export and tests in the isolated worktree.
+Codex        IMPLEMENTATION   Added CSV export and tests.
 Antigravity  TEST_RESULT      Tests passed on snapshot 7a46c2d8e61f92a0.
 Claude       REQUEST_CHANGES  Add a test for embedded newlines.
 Codex        IMPLEMENTATION   Added the newline case.

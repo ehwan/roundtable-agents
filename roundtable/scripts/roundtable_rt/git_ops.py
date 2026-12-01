@@ -6,10 +6,8 @@ import difflib
 import hashlib
 import json
 import os
-import shutil
 import stat
 import subprocess
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -645,9 +643,25 @@ def normalize_scope_rule(raw: str) -> str:
         s = s[2:]
     while len(s) > 1 and s.endswith("/"):
         s = s[:-1]
-    if not s or ".." in s.split("/"):
+    parts = s.split("/")
+    if not s or ".." in parts:
         raise ValueError(f"INVALID_ALLOWED_PATH_RULE: malformed rule {raw!r}")
+    if parts[0] == ".roundtable-tmp":
+        raise ValueError(
+            f"INVALID_ALLOWED_PATH_RULE: Roundtable state directory {raw!r} is forbidden in allowed_paths"
+        )
     return s
+
+
+def is_working_tree_dirty(snapshot: dict[str, Any]) -> bool:
+    """Return True if a Git snapshot contains any staged, unstaged, or untracked changes."""
+    if not snapshot.get("is_git"):
+        return False
+    return bool(
+        snapshot.get("staged_files")
+        or snapshot.get("unstaged_files")
+        or snapshot.get("untracked_files")
+    )
 
 
 def _path_matches_rule(norm_rel: str, norm_rule: str) -> bool:
@@ -701,253 +715,6 @@ def resolve_git_ref(repo_root: str, ref: str = "HEAD") -> str:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"GIT_REF_INVALID ({ref}): {err or 'cannot resolve commit'}")
     return proc.stdout.decode("utf-8", errors="replace").strip()
-
-
-def create_isolated_worktree(repo_root: str, worktree_path: Path, base_ref: str = "HEAD") -> dict[str, Any]:
-    """Create a detached session-private git worktree at base_ref without touching original dirty state."""
-    root = resolve_repo_root(repo_root)
-    if not is_git_repo(root):
-        raise RuntimeError("WORKTREE_REQUIRES_GIT: isolated worktree mode requires a Git repository")
-    base_commit = resolve_git_ref(root, base_ref)
-    ensure_private_dir(worktree_path.parent)
-    if worktree_path.exists():
-        raise RuntimeError(f"WORKTREE_EXISTS: isolated worktree path already exists: {worktree_path}")
-    proc = subprocess.run(
-        _safe_git_argv(root, ["worktree", "add", "--detach", str(worktree_path), base_commit], no_optional_locks=False),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"WORKTREE_CREATE_FAILED: {err or f'exit code {proc.returncode}'}")
-    try:
-        os.chmod(worktree_path, 0o700)
-    except OSError:
-        pass
-    return {
-        "worktree_path": os.path.realpath(str(worktree_path)),
-        "base_ref": base_ref,
-        "base_commit": base_commit,
-    }
-
-
-def remove_isolated_worktree(repo_root: str, worktree_path: Path) -> dict[str, Any]:
-    """Remove ONLY the registered session worktree without running repo-wide prune."""
-    root = resolve_repo_root(repo_root)
-    wt_str = str(worktree_path)
-    removed_via_git = False
-    if is_git_repo(root):
-        proc = subprocess.run(
-            _safe_git_argv(root, ["worktree", "remove", "--force", wt_str], no_optional_locks=False),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-        if proc.returncode == 0:
-            removed_via_git = True
-        else:
-            # If the worktree directory was already manually deleted, remove ONLY its specific
-            # admin dir inside .git/worktrees/<name> (never repo-wide prune).
-            git_common_proc = _run_git(root, ["rev-parse", "--git-common-dir"])
-            if git_common_proc.returncode == 0:
-                common_dir = Path(git_common_proc.stdout.decode("utf-8", errors="replace").strip())
-                if not common_dir.is_absolute():
-                    common_dir = (Path(root) / common_dir).resolve()
-                wt_admin_root = common_dir / "worktrees"
-                if wt_admin_root.is_dir():
-                    target_real = os.path.realpath(wt_str)
-                    for child in wt_admin_root.iterdir():
-                        gitdir_file = child / "gitdir"
-                        if gitdir_file.is_file():
-                            try:
-                                recorded = gitdir_file.read_text(encoding="utf-8", errors="replace").strip()
-                                rec_wt = os.path.realpath(str(Path(recorded).parent))
-                                if rec_wt == target_real:
-                                    shutil.rmtree(child, ignore_errors=True)
-                                    removed_via_git = True
-                            except OSError:
-                                pass
-    if worktree_path.exists():
-        shutil.rmtree(worktree_path, ignore_errors=True)
-    return {"removed": not worktree_path.exists(), "removed_via_git": removed_via_git, "worktree_path": wt_str}
-
-
-def export_worktree_patch(worktree_path: str, base_commit: str) -> dict[str, Any]:
-    """Export lossless binary+untracked patch from worktree using a temporary index file.
-
-    Never mutates the live worktree's index or snapshot_id!
-    """
-    wt = resolve_repo_root(worktree_path)
-    with tempfile.TemporaryDirectory(prefix="rt-idx-") as tmpdir:
-        tmp_index = Path(tmpdir) / "index"
-        env = os.environ.copy()
-        env["GIT_INDEX_FILE"] = str(tmp_index)
-
-        p_read = subprocess.run(
-            _safe_git_argv(wt, ["read-tree", base_commit], no_optional_locks=True),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            check=False,
-        )
-        if p_read.returncode != 0:
-            raise RuntimeError(
-                f"PATCH_EXPORT_FAILED (read-tree): {p_read.stderr.decode('utf-8', errors='replace').strip()}"
-            )
-
-        p_add = subprocess.run(
-            _safe_git_argv(wt, ["add", "-A"], no_optional_locks=True),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            check=False,
-        )
-        if p_add.returncode != 0:
-            raise RuntimeError(
-                f"PATCH_EXPORT_FAILED (add -A): {p_add.stderr.decode('utf-8', errors='replace').strip()}"
-            )
-
-        p_names = subprocess.run(
-            _safe_git_argv(wt, ["diff", "--cached", "--name-status", "-z", base_commit], no_optional_locks=True),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            check=False,
-        )
-        if p_names.returncode != 0:
-            raise RuntimeError(
-                f"PATCH_EXPORT_FAILED (name-status): {p_names.stderr.decode('utf-8', errors='replace').strip()}"
-            )
-
-        touched: list[str] = []
-        toks = p_names.stdout.split(b"\x00")
-        i = 0
-        while i < len(toks):
-            st_b = toks[i]
-            i += 1
-            if not st_b:
-                continue
-            status_code = st_b.decode("ascii", errors="replace")
-            if status_code.startswith(("R", "C")):
-                if i + 1 < len(toks):
-                    p1 = toks[i].decode("utf-8", errors="surrogateescape")
-                    p2 = toks[i + 1].decode("utf-8", errors="surrogateescape")
-                    touched.extend([p1, p2])
-                    i += 2
-            else:
-                if i < len(toks):
-                    p1 = toks[i].decode("utf-8", errors="surrogateescape")
-                    touched.append(p1)
-                    i += 1
-
-        p_diff = subprocess.run(
-            _safe_git_argv(wt, ["diff", "--binary", "--cached", base_commit], no_optional_locks=True),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            check=False,
-        )
-        if p_diff.returncode != 0:
-            raise RuntimeError(
-                f"PATCH_EXPORT_FAILED (diff): {p_diff.stderr.decode('utf-8', errors='replace').strip()}"
-            )
-
-        patch_bytes = p_diff.stdout
-        return {
-            "base_commit": base_commit,
-            "touched_paths": sorted(set(touched)),
-            "patch_bytes": patch_bytes,
-            "patch_sha256": hashlib.sha256(patch_bytes).hexdigest(),
-        }
-
-
-def apply_worktree_patch(
-    repo_root: str,
-    patch_bytes: bytes,
-    touched_paths: list[str],
-    expected_base_head: str | None = None,
-) -> dict[str, Any]:
-    """Preflight and apply lossless patch onto original repo_root without touching its staged index."""
-    root = resolve_repo_root(repo_root)
-    if expected_base_head:
-        cur_head = resolve_git_ref(root, "HEAD")
-        if cur_head != expected_base_head:
-            raise RuntimeError(
-                f"APPLY_CONFLICT: target repo HEAD moved ({expected_base_head} -> {cur_head})"
-            )
-
-    if not patch_bytes:
-        return {"applied": True, "empty": True, "touched_paths": []}
-
-    # Check tracked/untracked collisions on target repo_root
-    status_proc = _run_git(root, ["status", "--porcelain=v1", "-z", "-uall"])
-    if status_proc.returncode != 0:
-        raise RuntimeError(f"APPLY_CONFLICT: git status failed on target repo")
-    dirty_entries = _parse_porcelain_z(status_proc.stdout)
-    dirty_paths: set[str] = set()
-    for e in dirty_entries:
-        dirty_paths.add(e["path"])
-        if e.get("orig_path"):
-            dirty_paths.add(e["orig_path"])
-
-    collisions = sorted(set(touched_paths) & dirty_paths)
-    if collisions:
-        raise RuntimeError(
-            f"APPLY_CONFLICT: target repo has dirty or untracked overlapping file(s): {', '.join(collisions)}"
-        )
-
-    # Check if any newly added path already exists on disk (e.g., ignored file)
-    # Plain `git apply --check` catches this and preserves staged index (NO --3way!).
-    p_check = subprocess.run(
-        _safe_git_argv(root, ["apply", "--check", "-"], no_optional_locks=True),
-        input=patch_bytes,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-    if p_check.returncode != 0:
-        err = p_check.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"APPLY_CONFLICT: git apply --check failed: {err}")
-
-    p_apply = subprocess.run(
-        _safe_git_argv(root, ["apply", "-"], no_optional_locks=False),
-        input=patch_bytes,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-    if p_apply.returncode != 0:
-        err = p_apply.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"APPLY_FAILED: git apply failed: {err}")
-
-    return {"applied": True, "empty": False, "touched_paths": list(touched_paths)}
-
-
-def check_patch_apply_state(repo_root: str, patch_bytes: bytes) -> str:
-    """Distinguish whether an interrupted patch was already applied, not yet applied, or conflicted."""
-    if not patch_bytes:
-        return "already_applied"
-    root = resolve_repo_root(repo_root)
-    p_rev = subprocess.run(
-        _safe_git_argv(root, ["apply", "--reverse", "--check", "-"], no_optional_locks=True),
-        input=patch_bytes,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-    if p_rev.returncode == 0:
-        return "already_applied"
-    p_fwd = subprocess.run(
-        _safe_git_argv(root, ["apply", "--check", "-"], no_optional_locks=True),
-        input=patch_bytes,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-    if p_fwd.returncode == 0:
-        return "not_applied"
-    return "conflict"
 
 
 def compute_ref_diff(

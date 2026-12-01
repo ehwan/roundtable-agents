@@ -333,8 +333,7 @@ case "$HOST" in
     echo "  [HINT] Project-local .roundtable-tmp works inside the sandbox for Roundtable state, while invoking sub-CLIs needs host binary/state access and outbound network."
     echo "  [HINT] Use AGY's Request Review preset (or allow the required paths and API domains) when running sub-CLIs, and avoid BypassSandbox when blocked by policy hooks." ;;
   codex)
-    echo "  [HINT] Codex host needs writable state/worktree and child CLI state (such as ~/.gemini/antigravity-cli, ~/.claude), plus outbound network for sub-CLIs."
-    echo "  [HINT] workspace-write protects .git. Use an approved execution path for worktree metadata changes."
+    echo "  [HINT] Codex host needs writable state and child CLI state (such as ~/.gemini/antigravity-cli, ~/.claude), plus outbound network for sub-CLIs."
     echo "  [HINT] Run long calls in the background with status polling so the shell tool can return early."
     if [[ "${CODEX_SANDBOX_NETWORK_DISABLED:-}" == 1 ]]; then
       echo "  [WARN] Codex reports restricted network access for this shell."

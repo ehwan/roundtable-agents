@@ -498,7 +498,6 @@ def build_readonly_status(
     lines: list[str] = []
     prof = state.get("profile", "balanced")
     recipe = state.get("recipe")
-    iso = state.get("isolation", "inplace")
     host = session_host(state)
     configured = session_participants(state)
     active = active_participants(state)
@@ -507,7 +506,7 @@ def build_readonly_status(
     deg_suffix = f" · 축소제외: {','.join(degraded)}" if degraded else ""
     lines.append(
         f"회의 {state['id']} · {phase_ko} ({state['status']}) · 호스트 {PARTICIPANT_LABELS[host]} · "
-        f"프로파일 {prof}{recipe_suffix} · 격리 {iso}{deg_suffix} · 안건: {state['title']}"
+        f"프로파일 {prof}{recipe_suffix}{deg_suffix} · 안건: {state['title']}"
     )
 
     if active_call:
@@ -565,11 +564,10 @@ def build_readonly_status(
         rev_info = state.get("review") or {}
         test_info = impl_info.get("last_test") or {}
         test_obs = f"rc={test_info.get('exit_code')}" if test_info.get("observed") else "미관찰"
-        wt_note = f" · worktree={impl_info.get('worktree_path')}" if impl_info.get("worktree_path") else ""
         lines.append(
             f"구현자: {state.get('implementer') or '-'} · 리뷰어: {state.get('reviewer') or '-'} · "
             f"테스트: {test_info.get('status', 'not_run')}({test_obs}) · 리뷰 판정: {rev_info.get('verdict', 'pending')} "
-            f"(스냅샷 {rev_info.get('snapshot_id') or '-'}){wt_note}"
+            f"(스냅샷 {rev_info.get('snapshot_id') or '-'})"
         )
 
     lines.append(f"마지막 상태 갱신: {state.get('updated_at')}")
@@ -584,11 +582,9 @@ def build_readonly_status(
         "status": state["status"],
         "profile": prof,
         "recipe": recipe,
-        "isolation": iso,
         "degraded_participants": degraded,
         "participant_models": state.get("participant_models") or {},
         "participant_efforts": state.get("participant_efforts") or {},
-        "worktree_path": (state.get("implementation") or {}).get("worktree_path"),
         "elapsed_seconds": round(elapsed_sec, 2),
         "active_call": active_call,
         "live_events": recent_activity,

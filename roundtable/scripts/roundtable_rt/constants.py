@@ -57,7 +57,6 @@ def resolve_participants(host: str | None, selection: str | None = None) -> tupl
 
 ROLES = ("host", "moderator", "participant", "implementer", "reviewer", "user", "system")
 MODES = ("full", "discuss", "plan", "review")
-ISOLATION_MODES = ("worktree", "inplace")
 PROFILES = ("fast", "balanced", "deep")
 RECIPES = ("review", "plan", "brainstorm")
 LANGUAGES = ("auto", "ko", "en")
@@ -103,8 +102,6 @@ SYSTEM_EVENT_TYPES = (
     "DEGRADE",
     "RESTORE",
     "APPROVAL",
-    "WORKTREE_APPLIED",
-    "WORKTREE_CLEANED",
 )
 
 ALL_TRANSCRIPT_TYPES = SPEECH_ACT_TYPES + SYSTEM_EVENT_TYPES

@@ -51,8 +51,6 @@ from .packaging import (
 from .security import get_runtime_path, is_zipapp_runtime
 from .engine import (
     add_knowledge,
-    apply_worktree,
-    cleanup_worktree,
     compute_next_turn,
     degrade_participant,
     delete_session,
@@ -92,7 +90,6 @@ SETUP_CONFIG_KEYS = (
     "defaults.profile",
     "defaults.mode",
     "defaults.language",
-    "defaults.isolation",
 )
 
 DURABLE_SETUP_KEYS = (
@@ -164,7 +161,6 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--scope", default="")
     p_init.add_argument("--acceptance", action="append", default=[])
     p_init.add_argument("--mode", default=None, choices=["full", "discuss", "plan", "review"])
-    p_init.add_argument("--isolation", default=None, choices=["worktree", "inplace"])
     p_init.add_argument("--profile", default=None, choices=["fast", "balanced", "deep"])
     p_init.add_argument("--recipe", default=None, choices=RECIPES)
     p_init.add_argument("--language", default=None, choices=["auto", "ko", "en"])
@@ -292,6 +288,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ph.add_argument("new_phase", choices=["discuss", "decide", "implement", "review", "complete", "paused", "aborted"])
     p_ph.add_argument("--reason", default="")
     p_ph.add_argument("--user-approved", action="store_true")
+    p_ph.add_argument("--allow-dirty", action="store_true")
     p_ph.add_argument("--allow-drift-override", action="store_true")
     p_ph.add_argument("--approval-ref", type=int, default=None)
 
@@ -326,18 +323,6 @@ def main(argv: list[str] | None = None) -> int:
     p_rst.add_argument("session_id")
     p_rst.add_argument("--participant", required=True, choices=PARTICIPANTS)
     p_rst.add_argument("--reason", default="CLI 복구")
-
-    # apply-worktree / cleanup-worktree
-    p_app = sub.add_parser("apply-worktree", help="Apply approved isolated worktree changes to original repository")
-    p_app.add_argument("session_id")
-    p_app.add_argument("--user-approved", action="store_true")
-    p_app.add_argument("--approval-ref", type=int, default=None)
-    p_app.add_argument("--cleanup", action="store_true")
-
-    p_cln = sub.add_parser("cleanup-worktree", help="Remove the session's isolated git worktree")
-    p_cln.add_argument("session_id")
-    p_cln.add_argument("--user-approved", action="store_true")
-    p_cln.add_argument("--force-discard", action="store_true")
 
     # step
     p_stp = sub.add_parser("step", help="Inspect next turn + status, optionally executing the next sub-CLI turn")
@@ -524,7 +509,6 @@ def main(argv: list[str] | None = None) -> int:
                 custom_id=args.custom_id,
                 limits_override=overrides or None,
                 token_budgets=_parse_token_budgets(args.token_budget),
-                isolation=args.isolation,
                 profile=args.profile,
                 recipe=args.recipe,
                 language=args.language,
@@ -692,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.new_phase,
                     reason=args.reason,
                     user_approved=args.user_approved,
+                    allow_dirty=args.allow_dirty,
                     allow_drift_override=args.allow_drift_override,
                     approval_ref=args.approval_ref,
                 )
@@ -730,27 +715,6 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "restore":
             _print_json(restore_participant(args.session_id, args.participant, reason=args.reason))
-            return 0
-
-        if args.cmd == "apply-worktree":
-            _print_json(
-                apply_worktree(
-                    args.session_id,
-                    user_approved=args.user_approved,
-                    approval_ref=args.approval_ref,
-                    cleanup=args.cleanup,
-                )
-            )
-            return 0
-
-        if args.cmd == "cleanup-worktree":
-            _print_json(
-                cleanup_worktree(
-                    args.session_id,
-                    user_approved=args.user_approved,
-                    force_discard=args.force_discard,
-                )
-            )
             return 0
 
         if args.cmd == "step":
@@ -938,7 +902,6 @@ def main(argv: list[str] | None = None) -> int:
                                     f"Warning: State directory {resolved['state_dir']['path']} is not writable "
                                     f"({resolved['state_dir']['error']})."
                                 )
-                            print("Unset isolation uses a worktree for full Git sessions.")
                             print("See all settings with config show --effective --sources.")
                     elif args.as_json:
                         _print_json(redact_secrets_deep(resolved))

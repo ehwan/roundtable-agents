@@ -328,28 +328,6 @@ def update_worktree_lock_pid(
         os.close(fd)
 
 
-@contextlib.contextmanager
-def dual_worktree_write_locks(
-    roots: list[str],
-    session_id: str,
-    writer: str,
-) -> Iterator[None]:
-    """Acquire locks on multiple worktree roots in deterministic sorted order to prevent deadlocks."""
-    canonical = sorted({os.path.realpath(r) for r in roots if r})
-    acquired: list[str] = []
-    try:
-        for r in canonical:
-            acquire_worktree_write_lock(r, session_id, writer)
-            acquired.append(r)
-        yield
-    finally:
-        for r in reversed(acquired):
-            try:
-                release_worktree_write_lock(r, session_id, force=False)
-            except Exception:
-                pass
-
-
 def release_worktree_write_lock(repo_root: str, session_id: str, force: bool = False) -> bool:
     flock_path, meta_path = worktree_lock_paths(repo_root)
     fd = os.open(str(flock_path), os.O_CREAT | os.O_RDWR, 0o600)

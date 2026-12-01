@@ -89,12 +89,12 @@ roundtable capabilities --json
 roundtable verify --self --repo "$PWD"
 ```
 
-Use `"$HOME/.local/bin/roundtable"` when the shell's `PATH` omits the launcher. For a disposable test installation, confirm the host can execute the launcher and write to the project state directory, and that it rejects writes to the launcher and its archive directory. Separately check worktree creation in a disposable repository and one sub-CLI call with the relevant login, state access, and network permissions.
+Use `"$HOME/.local/bin/roundtable"` when the shell's `PATH` omits the launcher. For a disposable test installation, confirm the host can execute the launcher and write to the project state directory, and that it rejects writes to the launcher and its archive directory. Separately check one sub-CLI call with the relevant login, state access, and network permissions.
 
 | Host | Sandbox settings to check |
 | --- | --- |
 | Antigravity CLI | Enable the terminal sandbox and confirm read access to the launcher, archive, and pinned Python. The preset and path grants determine whether a shell command asks for approval. [Antigravity terminal sandbox](https://antigravity.google/docs/sandbox?tab=cli) |
-| Codex | Check the active permission profile. The built-in `:workspace` profile protects `.git`, so worktree operations can require a separate approval. [Codex permissions](https://learn.chatgpt.com/docs/permissions) |
+| Codex | Check the active permission profile so Roundtable state and child CLI state are accessible. [Codex permissions](https://learn.chatgpt.com/docs/permissions) |
 | Claude Code | Enable the Bash sandbox. On Linux, check for `bubblewrap` and `socat`. Auto-allow controls approvals for sandboxed commands. `failIfUnavailable` and `allowUnsandboxedCommands` control what happens when sandboxing is unavailable or a command fails. [Claude Code sandboxing](https://code.claude.com/docs/en/sandboxing) |
 
 #### Real-host smoke checklist
@@ -151,7 +151,7 @@ Use the same procedure with the new assets to update. Release builders can creat
 python3 -I -B packaging/build_zipapp.py --out-dir dist
 ```
 
-Installation and self-verification in a plain folder work without Git. Discussion and planning in plain folders also work without it. Git is required for meetings in Git repositories, worktree isolation, diff-based review, and applying approved Git patches.
+Installation and self-verification in a plain folder work without Git. Discussion and planning in plain folders also work without it. Git is required for meetings in Git repositories, snapshot verification, and diff-based review.
 
 ### `scripts/dev_sync.sh` (Repository Development Only)
 
@@ -235,7 +235,7 @@ For source checkout workflows, `meeting.sh`, `config.sh`, `invoke.sh`, `status.s
 
 ### Project-local state (default in Git repositories)
 
-Inside a Git repository, Roundtable defaults to `<repo>/.roundtable-tmp` for live session state, locks, and managed worktrees when neither `ROUNDTABLE_STATE_DIR` nor user `storage.state_dir` is set. Outside Git, state falls back to `$XDG_STATE_HOME/roundtable` or `~/.local/state/roundtable`.
+Inside a Git repository, Roundtable defaults to `<repo>/.roundtable-tmp` for live session state and locks when neither `ROUNDTABLE_STATE_DIR` nor user `storage.state_dir` is set. Outside Git, state falls back to `$XDG_STATE_HOME/roundtable` or `~/.local/state/roundtable`.
 
 To override back to global/external storage, configure `storage.state_dir` in `~/.config/roundtable/config.toml` or export `ROUNDTABLE_STATE_DIR`:
 
@@ -245,9 +245,9 @@ roundtable config set storage.state_dir ~/.local/state/roundtable
 export ROUNDTABLE_STATE_DIR="$HOME/.local/state/roundtable"
 ```
 
-Roundtable creates `<repo>/.roundtable-tmp` with private permissions (`0700`) and its own `.gitignore` (`*`) on meeting initialization. Git and Roundtable snapshots ignore the directory and any nested worktrees. Setup previews leave the filesystem untouched and report `state_dir.writable` in `--setup --json`. Git worktree creation and removal still need access to Git metadata.
+Roundtable creates `<repo>/.roundtable-tmp` with private permissions (`0700`) and its own `.gitignore` (`*`) on meeting initialization. Git and Roundtable snapshots ignore the directory. Setup previews leave the filesystem untouched and report `state_dir.writable` in `--setup --json`.
 
-Project-local state supports discussion, planning, review, and full meetings with worktree isolation. Full meetings with `inplace` isolation require an external state directory. Git cleanup with `git clean -x` can remove ignored state.
+Project-local state supports discussion, planning, review, and full meetings. `.roundtable-tmp` is forbidden in `allowed_paths`, and write turns verify immutable session artifacts before committing. Git cleanup with `git clean -x` can remove ignored state.
 
 ### `config init`
 
@@ -288,7 +288,7 @@ repo: /path/to/repo/.roundtable.toml (missing)
 
 Show explicit overrides or the full resolved effective configuration with source labels (`default`, `profile`, `user`, `repo`, `env`, `recipe`, `flag`).
 
-Use `--setup` for a read-only preview of profile, mode, language, and isolation. It defaults to the current project's root and prints sources for the displayed settings. Pass `--recipe review|plan|brainstorm` to preview the exact settings resolved for that recipe. When a recipe is active, text output flags the recipe overrides as this-meeting-only alongside the inherited defaults for future plain meetings, and every `--setup` text preview prints a warning that saving to `.roundtable.toml` applies to all future plain meetings in the repository. With `--json`, the response includes `recipe`, `recipe_overrides` (setup keys overridden by the recipe), `durable_setup_keys` (`["defaults.profile", "defaults.language"]`), `persistence_note`, `settings` (effective values for this meeting with choices), `base_settings` (recipe-free inherited defaults for future plain meetings), `state_dir` (`path`, `source`, `project_local`, `writable`, `error`), and a `first_run` boolean based on the absence of saved meeting metadata for the project under the active state root. The preview uses the same repo config trust rules as `roundtable init`. Pass `--no-repo-config` to skip the repo layer; `--trust-repo-config` opts into allowed trusted overrides.
+Use `--setup` for a read-only preview of profile, mode, and language. It defaults to the current project's root and prints sources for the displayed settings. Pass `--recipe review|plan|brainstorm` to preview the exact settings resolved for that recipe. When a recipe is active, text output flags the recipe overrides as this-meeting-only alongside the inherited defaults for future plain meetings, and every `--setup` text preview prints a warning that saving to `.roundtable.toml` applies to all future plain meetings in the repository. With `--json`, the response includes `recipe`, `recipe_overrides` (setup keys overridden by the recipe), `durable_setup_keys` (`["defaults.profile", "defaults.language"]`), `persistence_note`, `settings` (effective values for this meeting with choices), `base_settings` (recipe-free inherited defaults for future plain meetings), `state_dir` (`path`, `source`, `project_local`, `writable`, `error`), and a `first_run` boolean based on the absence of saved meeting metadata for the project under the active state root. The preview uses the same repo config trust rules as `roundtable init`. Pass `--no-repo-config` to skip the repo layer; `--trust-repo-config` opts into allowed trusted overrides.
 
 ```bash
 roundtable config show --effective --sources --repo /path/to/repo
@@ -333,7 +333,7 @@ Sample output:
 
 ### `config set`
 
-Validate and update one key in place while preserving all comments and formatting. Writing to `<repo>/.roundtable.toml` via `--repo` sets defaults for **all future plain meetings** in that repository (not just the current session). Recipes (`review`, `plan`, `brainstorm`) are invocation-only and are never stored as config keys; during first-meeting setup, only persist `defaults.mode` or `defaults.isolation` when explicitly requested for future plain meetings.
+Validate and update one key in place while preserving all comments and formatting. Writing to `<repo>/.roundtable.toml` via `--repo` sets defaults for **all future plain meetings** in that repository (not just the current session). Recipes (`review`, `plan`, `brainstorm`) are invocation-only and are never stored as config keys; during first-meeting setup, only persist `defaults.mode` when explicitly requested for future plain meetings.
 
 ```bash
 roundtable config set models.codex gpt-5.4
@@ -403,12 +403,12 @@ roundtable init \
   --agenda "Design and implement token-bucket middleware" \
   --scope "src/middleware/" \
   --acceptance "Unit tests pass" \
-  --mode full --profile balanced --isolation worktree \
+  --mode full --profile balanced \
   --host agy --participants agy,codex,claude \
   --model codex:gpt-5.4 --effort codex:medium --effort claude:high
 ```
 
-Select a workflow with `--recipe review|plan|brainstorm` or `--mode full|discuss|plan|review`. Set `--profile fast|balanced|deep`, `--isolation worktree|inplace`, and `--language auto|ko|en` to override the inherited settings. Use `--moderator <PARTICIPANT>` to override the host as moderator. For review-only sessions, set `--reviewer <PARTICIPANT>` and optionally choose `--base HEAD|<REF>|dirty`.
+Select a workflow with `--recipe review|plan|brainstorm` or `--mode full|discuss|plan|review`. Set `--profile fast|balanced|deep` and `--language auto|ko|en` to override the inherited settings. Use `--moderator <PARTICIPANT>` to override the host as moderator. For review-only sessions, set `--reviewer <PARTICIPANT>` and optionally choose `--base HEAD|<REF>|dirty`.
 
 Use `--host-conversation <ID>` at init or resume to bind the host conversation. Other init options include `--model <CLI>:<MODEL>`, `--effort <CLI>:<LEVEL>`, `--excerpt`, `--excerpt-file`, `--id`, `--max-*`, `--token-budget <cli:max[:strict]>`, `--trust-repo-config`, and `--no-repo-config`. See the configuration commands above for persistent defaults.
 
@@ -423,7 +423,6 @@ Sample output:
   "configured_participants": ["agy", "codex", "claude"],
   "moderator": "agy",
   "mode": "full",
-  "isolation": "worktree",
   "profile": "balanced",
   "recipe": null,
   "language": "auto",
@@ -725,7 +724,7 @@ Sample output (`decide`, excerpt):
 
 ### `roundtable phase`
 
-Transition between `discuss`, `decide`, `implement`, `review`, `complete`, `paused`, and `aborted` with full safety guards.
+Transition between `discuss`, `decide`, `implement`, `review`, `complete`, `paused`, and `aborted` with full safety guards. Initial `implement` entry requires `--user-approved` and rejects a dirty Git checkout (`DIRTY_WORKING_TREE`) unless `--allow-dirty` is passed; run `full`-mode meetings in a host- or user-prepared branch or external `git worktree`.
 
 ```bash
 roundtable phase RT-20261130-101012-a8c4 implement --user-approved
@@ -741,7 +740,7 @@ Sample output (`implement`):
   "new_phase": "implement",
   "status": "active",
   "writer": "codex",
-  "work_root": "/home/user/.local/state/roundtable/sessions/RT-20261130-101012-a8c4/worktree"
+  "work_root": "/path/to/repo"
 }
 ```
 
@@ -849,44 +848,6 @@ Sample output (`record-review`, excerpt):
 }
 ```
 
-### `roundtable apply-worktree` & `roundtable cleanup-worktree`
-
-Apply approved isolated worktree changes onto the original repository via lossless temporary-index patch export (requires `phase complete` and explicit `--user-approved`):
-
-```bash
-roundtable apply-worktree RT-20261130-101012-a8c4 --user-approved --cleanup
-```
-
-Sample output (`apply-worktree`, excerpt):
-
-```json
-{
-  "applied": true,
-  "repo_root": "/path/to/repo",
-  "approved_snapshot_id": "460e87d350d49a4e",
-  "touched_paths": ["src/middleware/rate_limit.py", "tests/test_rate_limit.py"],
-  "empty_patch": false
-}
-```
-
-For a separate aborted or unapplied worktree session (for example, `RT-20261130-111000-aborted` after leaving `implement`), remove the isolated worktree without applying its changes:
-
-```bash
-roundtable cleanup-worktree RT-20261130-111000-aborted --user-approved --force-discard
-```
-
-Sample output (`cleanup-worktree`, excerpt):
-
-```json
-{
-  "cleanup": {
-    "removed": true,
-    "removed_via_git": true,
-    "worktree_path": "/home/user/.local/state/roundtable/sessions/RT-20261130-111000-aborted/worktree"
-  }
-}
-```
-
 ---
 
 ## 6. Monitoring, Viewing & Export (`roundtable`)
@@ -909,7 +870,6 @@ Sample output (`--json` excerpt):
   "phase": "review",
   "status": "active",
   "profile": "balanced",
-  "isolation": "worktree",
   "participant_models": {"codex": "gpt-5.4"},
   "participant_efforts": {"codex": "medium", "claude": "high"}
 }
@@ -1011,7 +971,7 @@ Sample output (`override-limit`, excerpt):
 
 ### `roundtable recover` & `roundtable replace-session`
 
-Repair a torn JSONL tail, reconcile an interrupted call or worktree apply, or cleanly replace a lost native sub-CLI session thread.
+Repair a torn JSONL tail, reconcile an interrupted call, or cleanly replace a lost native sub-CLI session thread.
 
 ```bash
 roundtable recover RT-20261130-101012-a8c4

@@ -209,7 +209,6 @@ def build_participant_prompt(
             "active_participants": active,
             "moderator": state.get("moderator", host),
             "repo_root": work_repo,
-            "isolation": state.get("isolation", "inplace"),
             **({"recipe": state["recipe"]} if state.get("recipe") else {}),
             **({"recovery_notice": f"Native session replaced (gen={generation}); continue {sid} from summary+delta."} if is_recovery else {}),
         }

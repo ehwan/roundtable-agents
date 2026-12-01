@@ -27,7 +27,6 @@ from .constants import (
     DEFAULT_HOST,
     DEFAULT_LIMITS,
     EFFORT_LEVELS_BY_CLI,
-    ISOLATION_MODES,
     LANGUAGES,
     MODEL_NAME_RE,
     MODES,
@@ -59,7 +58,7 @@ class ConfigOption:
     value_type: str  # "str" | "int" | "float" | "bool" | "str_list"
     default: Any
     description: str
-    repo_policy: str  # "safe" | "lower_only" | "safe_worktree_only" | "trusted_only" | "forbidden"
+    repo_policy: str  # "safe" | "lower_only" | "trusted_only" | "forbidden"
     choices: tuple[str, ...] | None = None
     min_value: int | float | None = None
     example: Any = None
@@ -76,7 +75,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         value_type="str",
         default=None,
         description=(
-            "Directory for live session state, locks, and managed worktrees. "
+            "Directory for live session state and locks. "
             "Unset defaults to <repo>/.roundtable-tmp inside a Git repository, or "
             "$XDG_STATE_HOME/roundtable (~/.local/state/roundtable) outside Git. "
             "Set an external directory here or via $ROUNDTABLE_STATE_DIR to override."
@@ -162,21 +161,6 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         choices=MODES,
         example="full",
         nullable=False,
-    ),
-    ConfigOption(
-        key="defaults.isolation",
-        section="defaults",
-        name="isolation",
-        value_type="str",
-        default=None,
-        description=(
-            "Implementation workspace isolation (worktree or inplace). "
-            "Unset uses worktree for Git full-mode sessions and inplace otherwise. "
-            "Repo config requires --trust-repo-config to select inplace."
-        ),
-        repo_policy="safe_worktree_only",
-        choices=ISOLATION_MODES,
-        example="worktree",
     ),
     ConfigOption(
         key="defaults.profile",
@@ -643,7 +627,7 @@ def validate_state_root(
     allow_project_override: bool = False,
 ) -> bool:
     """Validate storage and return whether it is the repository's dedicated state directory."""
-    from .git_ops import git_path_is_tracked, is_git_repo, resolve_repo_root
+    from .git_ops import git_path_is_tracked, is_git_repo, resolve_main_git_root, resolve_repo_root
 
     configured = Path(state_root).expanduser()
     resolved = configured.resolve()
@@ -669,7 +653,9 @@ def validate_state_root(
     if not allow_project_override or not configured.is_absolute():
         raise ValueError(f"STATE_DIR_INSIDE_REPO: set ROUNDTABLE_STATE_DIR to the absolute path {local}")
     if target is not None and target != owner:
-        raise ValueError(f"STATE_DIR_INSIDE_REPO: {local} is reserved for its own repository ({owner})")
+        target_main = resolve_main_git_root(str(target)) if target.exists() else None
+        if target_main != owner:
+            raise ValueError(f"STATE_DIR_INSIDE_REPO: {local} is reserved for its own repository ({owner})")
     if configured.name != REPO_STATE_DIRNAME or resolved != local or configured.is_symlink():
         raise ValueError(f"UNSAFE_REPO_STATE_DIR: use the real directory {local} without a state-directory symlink")
     if git_path_is_tracked(str(owner), REPO_STATE_DIRNAME):
@@ -1181,11 +1167,6 @@ def validate_config_dict(
         except ValueError as exc:
             errors.append(str(exc))
             continue
-        if is_repo_config and opt.repo_policy == "safe_worktree_only" and val == "inplace" and not trust_repo_config:
-            errors.append(
-                f"{key}: setting isolation='inplace' in repository config requires --trust-repo-config"
-            )
-            continue
         normalized[key] = val
 
     host = normalized.get("defaults.host")
@@ -1304,9 +1285,6 @@ def resolve_effective_config(
             val = validate_config_entry(key, raw_val)
             if opt.repo_policy == "trusted_only" and not trust_repo_config:
                 repo_skipped.append({"key": key, "reason": "requires --trust-repo-config"})
-                continue
-            if opt.repo_policy == "safe_worktree_only" and val == "inplace" and not trust_repo_config:
-                repo_skipped.append({"key": key, "reason": "isolation='inplace' requires --trust-repo-config"})
                 continue
             repo_cfg[key] = val
 
@@ -1514,7 +1492,6 @@ def render_config_template(scope: str = "user") -> str:
                 policy_note = {
                     "safe": "repo: auto-allowed",
                     "lower_only": "repo: may lower only (raising needs --trust-repo-config)",
-                    "safe_worktree_only": "repo: worktree auto-allowed (inplace needs --trust-repo-config)",
                     "trusted_only": "repo: requires --trust-repo-config",
                 }[opt.repo_policy]
                 meta_parts.append(policy_note)

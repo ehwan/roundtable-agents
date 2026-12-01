@@ -38,17 +38,14 @@ from roundtable_rt.engine import (  # noqa: E402
     unblock_issue,
 )
 from roundtable_rt.git_ops import (  # noqa: E402
-    apply_worktree_patch,
     capture_git_snapshot,
     check_allowed_paths,
     compute_meeting_diff,
     compute_ref_diff,
-    create_isolated_worktree,
     detect_drift,
-    export_worktree_patch,
     is_allowed_paths_subset,
     is_git_repo,
-    remove_isolated_worktree,
+    is_working_tree_dirty,
     resolve_git_ref,
     resolve_repo_root,
     validate_allowed_paths,
@@ -66,7 +63,7 @@ from roundtable_rt.usage import check_preflight_budgets  # noqa: E402
 class GitOpsUnitTests(HermeticUnitTestCase):
     def test_allowed_paths_validation_matching_subset_and_rename_scope(self) -> None:
         self.assertEqual(validate_allowed_paths(["src/", ".github/workflows/ci.yml", "docs/my file.md"]), ["src", ".github/workflows/ci.yml", "docs/my file.md"])
-        for bad in (["../outside"], ["/abs/path"], ["src\x00bad"], [""]):
+        for bad in (["../outside"], ["/abs/path"], ["src\x00bad"], [""], [".roundtable-tmp"], [".roundtable-tmp/sessions/x"]):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     validate_allowed_paths(bad)
@@ -107,54 +104,79 @@ class GitOpsUnitTests(HermeticUnitTestCase):
         ref_diff = compute_ref_diff(str(repo), "HEAD", snap)
         self.assertNotIn("TOP_SECRET_DO_NOT_READ_INTO_DIFF", ref_diff["diff_text"])
 
-    def test_worktree_apply_rejects_moved_head_and_dirty_overlaps_preserving_index(self) -> None:
-        repo = init_hermetic_git_repo(
-            self.tmp / "wt-repo",
-            {"src/app.py": "val = 1\n", "src/other.py": "keep = 1\n", ".gitignore": "ignored.txt\n"},
+    def test_dirty_tree_guard_and_write_turn_session_integrity_check(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "guard-repo", {"src/app.py": "val = 1\n"})
+        self.assertFalse(is_working_tree_dirty(capture_git_snapshot(str(repo))))
+
+        sid = init_session(repo=str(repo), title="Guard", agenda="Verify dirty & tamper guards")["session_id"]
+        record_decision(
+            sid,
+            by="agy",
+            decision_id="D-GUARD",
+            chosen_option="Update app",
+            rationale="Test guards",
+            scope="src/",
+            implementer="codex",
+            reviewer="claude",
+            allowed_paths=["src/"],
         )
-        base_head = resolve_git_ref(str(repo), "HEAD")
-        wt_path = self.tmp / "session-wt"
-        wt_info = create_isolated_worktree(str(repo), wt_path, base_ref="HEAD")
-        self.assertEqual(wt_info["base_commit"], base_head)
 
-        (wt_path / "src/app.py").write_text("val = 2\n", encoding="utf-8")
-        (wt_path / "src/new_file.py").write_text("new = True\n", encoding="utf-8")
-        exported = export_worktree_patch(str(wt_path), base_head)
-        self.assertEqual(sorted(exported["touched_paths"]), ["src/app.py", "src/new_file.py"])
-
-        # 1) Staged overlap on touched path is rejected and preserves staged content + index
+        # Dirty working tree blocks initial implement unless allow_dirty=True
         (repo / "src/app.py").write_text("val = 99\n", encoding="utf-8")
-        subprocess.run(["git", "add", "src/app.py"], cwd=repo, check=True)
-        index_before = subprocess.run(["git", "ls-files", "-s"], cwd=repo, capture_output=True, text=True, check=True).stdout
-        with self.assertRaises(RuntimeError):
-            apply_worktree_patch(str(repo), exported["patch_bytes"], exported["touched_paths"], expected_base_head=base_head)
-        self.assertEqual((repo / "src/app.py").read_text(encoding="utf-8"), "val = 99\n")
-        self.assertEqual(
-            subprocess.run(["git", "ls-files", "-s"], cwd=repo, capture_output=True, text=True, check=True).stdout,
-            index_before,
-        )
-        subprocess.run(["git", "reset", "-q", "HEAD", "--", "src/app.py"], cwd=repo, check=True)
-        subprocess.run(["git", "checkout", "--", "src/app.py"], cwd=repo, check=True)
+        self.assertTrue(is_working_tree_dirty(capture_git_snapshot(str(repo))))
+        with self.assertRaisesRegex(RuntimeError, "DIRTY_WORKING_TREE"):
+            transition_phase(sid, "implement", user_approved=True)
+        self.assertEqual(read_json(state_path(sid))["phase"], "discuss")
 
-        # 2) Untracked overlap on new_file.py is rejected and preserves user's untracked file
-        (repo / "src/new_file.py").write_text("user untracked\n", encoding="utf-8")
-        with self.assertRaises(RuntimeError):
-            apply_worktree_patch(str(repo), exported["patch_bytes"], exported["touched_paths"], expected_base_head=base_head)
-        self.assertEqual((repo / "src/new_file.py").read_text(encoding="utf-8"), "user untracked\n")
-        (repo / "src/new_file.py").unlink()
+        # Passing allow_dirty=True succeeds and runs directly in repo_root
+        entered = transition_phase(sid, "implement", user_approved=True, allow_dirty=True)
+        self.assertEqual(entered["new_phase"], "implement")
+        self.assertEqual(entered["work_root"], str(repo.resolve()))
 
-        # 3) Moved HEAD is rejected cleanly
-        (repo / "src/other.py").write_text("keep = 2\n", encoding="utf-8")
-        subprocess.run(["git", "add", "src/other.py"], cwd=repo, check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "advance head"], cwd=repo, check=True)
-        with self.assertRaises(RuntimeError):
-            apply_worktree_patch(str(repo), exported["patch_bytes"], exported["touched_paths"], expected_base_head=base_head)
-        self.assertEqual((repo / "src/app.py").read_text(encoding="utf-8"), "val = 1\n")
+        # Tampering with state.json or transcript.jsonl during a write turn is caught and halts the session
+        st_file = state_path(sid)
+        tr_file = st_file.parent / "transcript.jsonl"
+        orig_tr_text = tr_file.read_text(encoding="utf-8")
 
-        # 4) Clean removal of isolated worktree
-        removed = remove_isolated_worktree(str(repo), wt_path)
-        self.assertTrue(removed["removed"])
-        self.assertFalse(wt_path.exists())
+        def _tampering_sub_cli(**kwargs):
+            st_now = read_json(st_file)
+            st_now["reviewer"] = "codex"
+            atomic_write_json(st_file, st_now)
+            tr_file.write_text(orig_tr_text + '{"seq":999,"type":"SYSTEM"}\n', encoding="utf-8")
+            return {
+                "ok": True,
+                "spawned": True,
+                "elapsed_seconds": 0.1,
+                "native_session_id": "codex-tamper",
+                "usage": None,
+                "speech_act": {
+                    "type": "PROPOSE",
+                    "summary": "Tampered",
+                    "content": "Attempted state tamper",
+                    "target": None,
+                    "reply_to": None,
+                    "evidence": [],
+                    "block_reason": None,
+                    "unblock_condition": None,
+                    "requested_action": None,
+                    "knowledge_updates": [],
+                    "review": None,
+                    "decision": None,
+                },
+            }
+
+        with mock.patch("roundtable_rt.engine.run_sub_cli", side_effect=_tampering_sub_cli):
+            res = invoke_participant(sid, "codex", "implementer", mode="write", task="Edit app")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error_type"], "SESSION_STATE_TAMPERED")
+        self.assertEqual(res["status"], "paused")
+        self.assertIn("state.json", res["halt_reason"])
+        self.assertIn("transcript.jsonl", res["halt_reason"])
+        # Trusted state restored: reviewer remains claude, not tampered codex
+        restored = read_json(st_file)
+        self.assertEqual(restored["reviewer"], "claude")
+        self.assertEqual(restored["status"], "paused")
+        self.assertIsNone(restored["active_call"])
 
 
 class EngineUnitTests(HermeticUnitTestCase):
@@ -218,7 +240,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         self.assertIn("\nline2", cleaned)
 
         repo = init_hermetic_git_repo(self.tmp / "step-repo")
-        sid = init_session(repo=str(repo), title="Step", agenda="Test step", isolation="inplace")["session_id"]
+        sid = init_session(repo=str(repo), title="Step", agenda="Test step")["session_id"]
 
         # Seed #1 is never a valid approval_ref
         with self.assertRaises(RuntimeError) as ctx1:
@@ -472,7 +494,7 @@ class EngineUnitTests(HermeticUnitTestCase):
 
     def test_completion_gates_reject_stale_review_manual_test_and_mutating_test(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "gate-repo")
-        sid = init_session(repo=str(repo), title="Gates", agenda="Verify gates", isolation="inplace")["session_id"]
+        sid = init_session(repo=str(repo), title="Gates", agenda="Verify gates")["session_id"]
         record_decision(sid, "agy", "D-1", "Edit", "Why", "src/", implementer="codex", reviewer="agy", allowed_paths=["src/"])
         transition_phase(sid, "implement", user_approved=True)
         (repo / "src/app.py").write_text("def add(a, b):\n    return a + b + 0\n", encoding="utf-8")
@@ -575,7 +597,7 @@ class EngineUnitTests(HermeticUnitTestCase):
 
     def test_crash_recovery_before_and_after_commit_is_idempotent(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "rec-repo")
-        sid = init_session(repo=str(repo), title="Recovery", agenda="Test crash recovery", isolation="inplace")["session_id"]
+        sid = init_session(repo=str(repo), title="Recovery", agenda="Test crash recovery")["session_id"]
         add_knowledge(sid, "Verified fact 1", "agy")
 
         # Case A: crash BEFORE transcript commit -> cursors remain at 0, active_call cleared
@@ -654,7 +676,7 @@ class EngineUnitTests(HermeticUnitTestCase):
 
     def test_degrade_restore_unblock_moderator_check_override_replace_and_delete(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "ops-repo")
-        sid = init_session(repo=str(repo), title="Ops", agenda="Lifecycle ops", isolation="inplace")["session_id"]
+        sid = init_session(repo=str(repo), title="Ops", agenda="Lifecycle ops")["session_id"]
 
         # BLOCK & unblock
         blk = record_entry(sid, "agy", "participant", "BLOCK", "Hold", "Need fix", block_reason="Risk", unblock_condition="Mitigate")

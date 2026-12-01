@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
+import json
 import os
 import shlex
 import shutil
@@ -27,7 +29,6 @@ from .constants import (
     ALL_TRANSCRIPT_TYPES,
     DEFAULT_HOST,
     DEFAULT_LIMITS,
-    ISOLATION_MODES,
     LANGUAGES,
     MODES,
     PHASES,
@@ -70,18 +71,14 @@ from .engine_views import (  # noqa: F401  (re-export)
     view_session,
 )
 from .git_ops import (
-    apply_worktree_patch,
     capture_git_snapshot,
     check_allowed_paths,
-    check_patch_apply_state,
     compute_meeting_diff,
     compute_ref_diff,
-    create_isolated_worktree,
     detect_drift,
-    export_worktree_patch,
     is_allowed_paths_subset,
     is_git_repo,
-    remove_isolated_worktree,
+    is_working_tree_dirty,
     require_git_executable,
     resolve_git_ref,
     resolve_repo_root,
@@ -97,7 +94,6 @@ from .storage import (
     atomic_write_json,
     atomic_write_text,
     baseline_path,
-    dual_worktree_write_locks,
     ensure_private_dir,
     get_state_root,
     inspect_worktree_lock,
@@ -336,7 +332,6 @@ def init_session(
     custom_id: str | None = None,
     limits_override: dict[str, int] | None = None,
     token_budgets: dict[str, dict[str, Any]] | None = None,
-    isolation: str | None = None,
     profile: str | None = None,
     recipe: str | None = None,
     language: str | None = None,
@@ -363,8 +358,6 @@ def init_session(
         cli_overrides["defaults.moderator"] = moderator
     if mode is not None:
         cli_overrides["defaults.mode"] = mode
-    if isolation is not None:
-        cli_overrides["defaults.isolation"] = isolation
     if profile is not None:
         cli_overrides["defaults.profile"] = profile
     if language is not None:
@@ -420,7 +413,6 @@ def init_session(
     eff_mode = str(cfg_vals["defaults.mode"])
     eff_profile = str(cfg_vals["defaults.profile"])
     eff_language = str(cfg_vals["defaults.language"])
-    eff_isolation_cfg = cfg_vals["defaults.isolation"]
     eff_review_base_cfg = cfg_vals["defaults.review_base"]
 
     if eff_mode not in MODES:
@@ -431,20 +423,9 @@ def init_session(
         raise ValueError(f"Invalid language: {eff_language}. Must be one of {LANGUAGES}")
 
     git_available = is_git_repo(repo_root)
-    if eff_isolation_cfg is None:
-        eff_isolation = "worktree" if (eff_mode == "full" and git_available) else "inplace"
-    else:
-        if eff_isolation_cfg not in ISOLATION_MODES:
-            raise ValueError(f"Invalid isolation: {eff_isolation_cfg}. Must be one of {ISOLATION_MODES}")
-        if eff_isolation_cfg == "worktree" and not git_available:
-            raise ValueError("WORKTREE_REQUIRES_GIT: --isolation worktree requires a Git repository")
-        eff_isolation = str(eff_isolation_cfg)
 
     if not git_available and eff_mode in ("full", "review"):
         require_git_executable(repo_root)
-
-    if project_storage and eff_mode == "full" and eff_isolation == "inplace":
-        raise ValueError("PROJECT_STATE_REQUIRES_WORKTREE: use worktree isolation or an external state directory")
 
     # Standalone review base pinning
     eff_review_base: str | None = eff_review_base_cfg
@@ -498,7 +479,6 @@ def init_session(
             "scope": scope,
             "acceptance_criteria": list(acceptance_criteria or []),
             "mode": eff_mode,
-            "isolation": eff_isolation,
             "profile": eff_profile,
             "recipe": validated_recipe,
             "recipe_guidance": RECIPE_DEFINITIONS[validated_recipe]["guidance"] if validated_recipe else None,
@@ -550,10 +530,6 @@ def init_session(
                 "allowed_paths": [],
                 "pass_active": False,
                 "impl_approved_decision_id": None,
-                "worktree_path": None,
-                "worktree_base_commit": None,
-                "worktree_applied": False,
-                "apply_intent": None,
             },
             "review": {
                 "target_snapshot_id": baseline["snapshot_id"] if eff_mode == "review" else None,
@@ -607,7 +583,6 @@ def init_session(
         "configured_participants": list(configured),
         "moderator": eff_moderator,
         "mode": eff_mode,
-        "isolation": eff_isolation,
         "profile": eff_profile,
         "recipe": validated_recipe,
         "language": eff_language,
@@ -1347,6 +1322,7 @@ def transition_phase(
     new_phase: str,
     reason: str = "",
     user_approved: bool = False,
+    allow_dirty: bool = False,
     allow_drift_override: bool = False,
     approval_ref: int | None = None,
 ) -> dict[str, Any]:
@@ -1356,7 +1332,6 @@ def transition_phase(
     with session_lock(session_id):
         state = _load_state(session_id)
         old_phase = state["phase"]
-        orig_repo_root = state["repo_root"]
         active_root = work_root(state)
 
         if state.get("active_call"):
@@ -1372,8 +1347,6 @@ def transition_phase(
         if new_phase == "implement":
             if state["mode"] in ("discuss", "plan", "review"):
                 raise RuntimeError(f"MODE_FORBIDS_IMPLEMENTATION: session mode is {state['mode']}")
-            if state.get("isolation", "inplace") == "inplace" and get_state_root().is_relative_to(orig_repo_root):
-                raise RuntimeError("PROJECT_STATE_REQUIRES_WORKTREE: use an external state directory for inplace implementation")
             dec = state.get("decision")
             if not dec:
                 raise RuntimeError("DECISION_REQUIRED: record a moderator DECISION before entering implement phase")
@@ -1416,21 +1389,17 @@ def transition_phase(
                         "REWORK_NOT_AUTHORIZED: re-entering implement after review requires an unconsumed REQUEST_CHANGES verdict"
                     )
 
-            # Author Policy A1: create isolated git worktree on initial implement when isolation == 'worktree'
-            created_wt_path: Path | None = None
-            if state.get("isolation", "inplace") == "worktree" and not state["implementation"].get("worktree_path"):
-                wt_dir = session_dir(session_id) / "worktree"
-                wt_info = create_isolated_worktree(orig_repo_root, wt_dir, base_ref="HEAD")
-                created_wt_path = Path(wt_info["worktree_path"])
-                state["implementation"]["worktree_path"] = wt_info["worktree_path"]
-                state["implementation"]["worktree_base_commit"] = wt_info["base_commit"]
-                active_root = wt_info["worktree_path"]
-
+            # Enforce cross-session single writer lock on the active checkout (A05)
+            acquire_worktree_write_lock(active_root, session_id, impl)
             try:
-                # Enforce cross-session single writer lock on the active work_root (A05)
-                acquire_worktree_write_lock(active_root, session_id, impl)
                 snap = capture_git_snapshot(active_root)
                 if state["implementation"].get("pre_impl_snapshot") is None:
+                    if is_working_tree_dirty(snap) and not allow_dirty:
+                        dirty_count = len(snap.get("files") or {})
+                        raise RuntimeError(
+                            f"DIRTY_WORKING_TREE: checkout {active_root} has {dirty_count} uncommitted or untracked path(s); "
+                            "commit/stash, run in an external git worktree or branch, or pass --allow-dirty"
+                        )
                     state["implementation"]["pre_impl_snapshot"] = snap
                     save_pre_impl_file_copies(session_id, active_root, snap)
                 else:
@@ -1438,21 +1407,16 @@ def transition_phase(
                     # Drift override is intentionally separate from routine --user-approved!
                     drift = detect_drift(state["implementation"]["last_known_snapshot"], snap)
                     if drift["drifted"] and not allow_drift_override:
-                        release_worktree_write_lock(active_root, session_id)
                         state["status"] = "paused"
                         state["halt_reason"] = "EXTERNAL_DRIFT_DETECTED: " + "; ".join(drift["reasons"])
                         pause_clock(state)
                         _save_state(session_id, state)
                         raise RuntimeError(state["halt_reason"])
             except BaseException:
-                if created_wt_path is not None:
-                    try:
-                        release_worktree_write_lock(str(created_wt_path), session_id, force=False)
-                    except Exception:
-                        pass
-                    remove_isolated_worktree(orig_repo_root, created_wt_path)
-                    state["implementation"]["worktree_path"] = None
-                    state["implementation"]["worktree_base_commit"] = None
+                try:
+                    release_worktree_write_lock(active_root, session_id, force=False)
+                except Exception:
+                    pass
                 raise
 
             if not already_approved_for_dec:
@@ -1669,51 +1633,7 @@ def recover_session(session_id: str) -> dict[str, Any]:
         if repair_info.get("repaired"):
             actions.append(f"Quarantined {repair_info['quarantined_count']} corrupt JSONL line(s)")
 
-        # Check isolated worktree presence & reconcile any interrupted apply_intent!
         active_root = work_root(state)
-        if state.get("isolation", "inplace") == "worktree":
-            impl_st = state.get("implementation") or {}
-            wt_p = impl_st.get("worktree_path")
-            if wt_p and not Path(wt_p).is_dir():
-                state["status"] = "paused"
-                state["halt_reason"] = f"WORKTREE_MISSING: registered session worktree not found at {wt_p}"
-                pause_clock(state)
-                actions.append("Detected missing session worktree; paused session")
-            elif impl_st.get("apply_intent") and wt_p and Path(wt_p).is_dir():
-                intent = impl_st["apply_intent"]
-                base_commit = impl_st.get("worktree_base_commit")
-                if base_commit:
-                    exported = export_worktree_patch(wt_p, base_commit)
-                    pstate = check_patch_apply_state(state["repo_root"], exported["patch_bytes"])
-                    if pstate == "already_applied":
-                        impl_st["worktree_applied"] = True
-                        impl_st["apply_intent"] = None
-                        rec_app = append_transcript_entry(
-                            session_id,
-                            {
-                                "speaker": "system",
-                                "role": "system",
-                                "type": "WORKTREE_APPLIED",
-                                "summary": "복구: 중단된 apply-worktree 반영 완료 확인",
-                                "content": f"Verified patch {exported['patch_sha256'][:12]} was already applied to {state['repo_root']}; marked worktree_applied=True.",
-                                "evidence": [f"patch:{exported['patch_sha256'][:12]}"],
-                                "effects": False,
-                            },
-                        )
-                        state["last_seq"] = rec_app["seq"]
-                        state["effects_applied_seq"] = max(int(state.get("effects_applied_seq", 0)), rec_app["seq"])
-                        actions.append("Reconciled interrupted apply_intent: patch already applied -> worktree_applied=True")
-                    elif pstate == "not_applied":
-                        impl_st["apply_intent"] = None
-                        actions.append("Reconciled interrupted apply_intent: patch not applied yet -> cleared for retry")
-                    else:
-                        state["status"] = "paused"
-                        state["halt_reason"] = (
-                            f"APPLY_INTENT_UNRESOLVED: interrupted apply (patch {intent.get('patch_sha256', '')[:12]}) "
-                            f"neither cleanly reversed nor cleanly applies; inspect repository manually"
-                        )
-                        pause_clock(state)
-                        actions.append("Interrupted apply_intent unresolved; paused for manual inspection")
 
         # Reconcile transcript ahead of state.last_seq AND replay unapplied speech-act effects idempotently!
         if transcript and int(transcript[-1]["seq"]) > int(state.get("last_seq", 0)):
@@ -2146,10 +2066,6 @@ def delete_session(session_id: str, user_approved: bool) -> dict[str, Any]:
                         f"WRITER_PROCESS_ACTIVE: cannot delete session while lock holder pid={locker_pid} is alive"
                     )
                 release_worktree_write_lock(root_cand, session_id, force=False)
-        # Cleanly unlink registered git worktree before removing session directory!
-        wt_path = (st.get("implementation") or {}).get("worktree_path")
-        if wt_path:
-            remove_isolated_worktree(st["repo_root"], Path(wt_path))
         shutil.rmtree(sdir)
         return {"deleted": session_id, "note": "Local roundtable session deleted; CLI-native histories untouched."}
 
@@ -2205,6 +2121,73 @@ def _build_handoff_for_invocation(
             }
         )
     return None
+
+
+_IMMUTABLE_WRITE_TURN_FILES: tuple[str, ...] = (
+    "transcript.jsonl",
+    "baseline.json",
+    "decision.md",
+    "knowledge.md",
+    "summary.md",
+    "pre_impl_files/manifest.json",
+)
+
+
+def _hash_session_file(path: Path) -> str | None:
+    if path.is_symlink():
+        return "__SYMLINK__"
+    if not path.exists():
+        return None
+    if not path.is_file():
+        return "__NONFILE__"
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return "__UNREADABLE__"
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return "__UNREADABLE__"
+
+
+def _state_integrity_digest(state: dict[str, Any]) -> str:
+    """Digest all state.json fields that must stay immutable during a sub-CLI write turn."""
+    norm = copy.deepcopy(state)
+    norm.pop("updated_at", None)
+    ac = norm.get("active_call")
+    if isinstance(ac, dict):
+        ac.pop("pid", None)
+        ac.pop("last_activity", None)
+    raw = json.dumps(norm, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _capture_session_integrity(session_id: str, state: dict[str, Any]) -> dict[str, Any]:
+    sdir = session_dir(session_id)
+    return {
+        "state_digest": _state_integrity_digest(state),
+        "trusted_state": copy.deepcopy(state),
+        "files": {rel: _hash_session_file(sdir / rel) for rel in _IMMUTABLE_WRITE_TURN_FILES},
+    }
+
+
+def _check_session_integrity(
+    session_id: str,
+    loaded_state: dict[str, Any] | None,
+    pre: dict[str, Any],
+) -> list[str]:
+    reasons: list[str] = []
+    if loaded_state is None:
+        reasons.append("state.json corrupted or unreadable")
+    elif _state_integrity_digest(loaded_state) != pre["state_digest"]:
+        reasons.append("state.json modified unexpectedly during write turn")
+    sdir = session_dir(session_id)
+    for rel, expected in pre["files"].items():
+        actual = _hash_session_file(sdir / rel)
+        if actual != expected:
+            reasons.append(f"{rel} modified unexpectedly during write turn")
+    return reasons
 
 
 def invoke_participant(
@@ -2391,6 +2374,7 @@ def invoke_participant(
                 "pre_turn_snapshot_id": pre_turn_snapshot["snapshot_id"] if pre_turn_snapshot else None,
             }
             _save_state(session_id, state)
+            pre_integrity = _capture_session_integrity(session_id, state) if mode == "write" else None
 
         # Phase 2: spawn sub-CLI outside session lock so read-only status.sh works mid-call!
         spawn_confirmed = False
@@ -2466,7 +2450,61 @@ def invoke_participant(
 
         # Phase 3: validate ownership & post-conditions, commit transcript FIRST, then update state atomically
         with session_lock(session_id):
-            state = _load_state(session_id)
+            if mode == "write" and pre_integrity is not None:
+                try:
+                    loaded_state: dict[str, Any] | None = _load_state(session_id)
+                except Exception:
+                    loaded_state = None
+                tamper_reasons = _check_session_integrity(session_id, loaded_state, pre_integrity)
+                if tamper_reasons:
+                    update_worktree_lock_pid(active_root, session_id, None, None, expected_invocation_id=inv_id)
+                    trusted = copy.deepcopy(pre_integrity["trusted_state"])
+                    if result.get("spawned") is not False:
+                        record_call_usage(
+                            trusted,
+                            invocation_id=inv_id,
+                            participant=participant,
+                            succeeded=False,
+                            elapsed_seconds=result.get("elapsed_seconds", 0.0),
+                            prompt_bytes=prompt_pkg["prompt_bytes"],
+                            token_report=result.get("usage"),
+                            native_session_id=native_sid,
+                            is_retry=(retry_count > 0),
+                        )
+                    else:
+                        _refund_reserved_attempt(trusted, trusted.get("active_call") or {})
+                    trusted["active_call"] = None
+                    trusted["status"] = "paused"
+                    trusted["halt_reason"] = "SESSION_STATE_TAMPERED: " + "; ".join(tamper_reasons)
+                    pause_clock(trusted)
+                    write_diagnostic_log(
+                        session_id,
+                        f"session-tampered-{participant}",
+                        {
+                            "invocation_id": inv_id,
+                            "participant": participant,
+                            "reasons": tamper_reasons,
+                        },
+                    )
+                    warnings.extend(check_80pct_warnings(trusted))
+                    _save_state(session_id, trusted)
+                    return {
+                        "ok": False,
+                        "invocation_id": inv_id,
+                        "participant": participant,
+                        "error_type": "SESSION_STATE_TAMPERED",
+                        "error_message": trusted["halt_reason"],
+                        "task_truncated": prompt_pkg["task_truncated"],
+                        "path_violations": [],
+                        "cursor": trusted["participants"][participant]["cursor"],
+                        "status": trusted["status"],
+                        "halt_reason": trusted["halt_reason"],
+                        "warnings": warnings,
+                    }
+                state = loaded_state
+                assert state is not None
+            else:
+                state = _load_state(session_id)
             ac_now = state.get("active_call")
             if not ac_now or ac_now.get("invocation_id") != inv_id:
                 raise RuntimeError(
@@ -2858,151 +2896,6 @@ def restore_participant(
             "active_participants": active_participants(state),
             "entry": committed,
         }
-
-
-def apply_worktree(
-    session_id: str,
-    user_approved: bool,
-    approval_ref: int | None = None,
-    cleanup: bool = False,
-) -> dict[str, Any]:
-    """Export lossless patch from approved isolated worktree and apply cleanly onto original repo_root."""
-    if not user_approved:
-        raise RuntimeError("USER_APPROVAL_REQUIRED: pass --user-approved to apply isolated worktree changes to repository")
-
-    with session_lock(session_id):
-        state = _load_state(session_id)
-        if state.get("isolation", "inplace") != "worktree":
-            raise RuntimeError("NOT_WORKTREE_ISOLATED: session was not run in isolated worktree mode")
-        impl = state.get("implementation") or {}
-        wt_path = impl.get("worktree_path")
-        base_commit = impl.get("worktree_base_commit")
-        if not wt_path or not Path(wt_path).is_dir():
-            raise RuntimeError(f"WORKTREE_MISSING: isolated worktree directory not found ({wt_path})")
-        if impl.get("worktree_applied"):
-            raise RuntimeError("WORKTREE_ALREADY_APPLIED: approved worktree changes were already applied")
-        if state.get("phase") != "complete":
-            raise RuntimeError(f"NOT_COMPLETED: complete independent review and phase complete before applying (phase={state.get('phase')})")
-        if impl.get("apply_intent"):
-            raise RuntimeError(
-                "APPLY_RECOVERY_REQUIRED: an interrupted apply_intent exists; run `roundtable recover` first to reconcile"
-            )
-
-        rev_hist = (state.get("review") or {}).get("history") or []
-        approve_seq = max((int(h.get("seq", 0)) for h in rev_hist if h.get("verdict") == "APPROVE"), default=1)
-        _validate_approval_ref(session_id, approval_ref, min_seq=approve_seq + 1)
-        orig_root = state["repo_root"]
-
-        # Hold locks on BOTH roots in sorted canonical order through validation and apply!
-        with dual_worktree_write_locks([wt_path, orig_root], session_id, "apply"):
-            cur_wt_snap = capture_git_snapshot(wt_path)
-            rev = state.get("review") or {}
-            if rev.get("verdict") != "APPROVE" or cur_wt_snap["snapshot_id"] != rev.get("approved_snapshot_id"):
-                raise RuntimeError(
-                    f"POST_REVIEW_DRIFT: worktree snapshot {cur_wt_snap['snapshot_id']} does not match approved {rev.get('approved_snapshot_id')}"
-                )
-            last_test = impl.get("last_test") or {}
-            if not last_test.get("observed") or last_test.get("exit_code") != 0 or last_test.get("snapshot_id") != cur_wt_snap["snapshot_id"]:
-                raise RuntimeError("TESTS_NOT_OBSERVED: worktree snapshot lacks observed passing test")
-
-            exported = export_worktree_patch(wt_path, base_commit)
-            impl["apply_intent"] = {
-                "patch_sha256": exported["patch_sha256"],
-                "touched_paths": exported["touched_paths"],
-                "approved_snapshot_id": cur_wt_snap["snapshot_id"],
-                "started_at": utc_now(),
-            }
-            _save_state(session_id, state)
-
-            try:
-                apply_res = apply_worktree_patch(
-                    orig_root,
-                    exported["patch_bytes"],
-                    exported["touched_paths"],
-                    expected_base_head=base_commit,
-                )
-            except Exception:
-                impl["apply_intent"] = None
-                _save_state(session_id, state)
-                raise
-
-            impl["worktree_applied"] = True
-            impl["apply_intent"] = None
-
-            app_sp, app_role, app_meta = _approval_attribution(state, approval_ref)
-            committed = append_transcript_entry(
-                session_id,
-                {
-                    "speaker": app_sp,
-                    "role": app_role,
-                    "type": "WORKTREE_APPLIED",
-                    "summary": f"격리 worktree 변경사항 원본 저장소 반영 완료 ({len(exported['touched_paths'])}개 파일)",
-                    "content": f"Applied approved snapshot {cur_wt_snap['snapshot_id']} (patch sha256={exported['patch_sha256'][:12]}) to {orig_root}.",
-                    "reply_to": approval_ref,
-                    "evidence": [f"snapshot:{cur_wt_snap['snapshot_id']}", f"patch:{exported['patch_sha256'][:12]}"],
-                    "meta": app_meta,
-                    "effects": False,
-                },
-            )
-            state["last_seq"] = committed["seq"]
-            state["effects_applied_seq"] = max(int(state.get("effects_applied_seq", 0)), committed["seq"])
-
-            cleanup_res = None
-            if cleanup:
-                cleanup_res = remove_isolated_worktree(orig_root, Path(wt_path))
-                impl["worktree_path"] = None
-
-            _save_state(session_id, state)
-            return {
-                "applied": True,
-                "repo_root": orig_root,
-                "approved_snapshot_id": cur_wt_snap["snapshot_id"],
-                "touched_paths": exported["touched_paths"],
-                "patch_sha256": exported["patch_sha256"],
-                "empty_patch": apply_res.get("empty", False),
-                "cleanup": cleanup_res,
-                "entry": committed,
-            }
-
-
-def cleanup_worktree(
-    session_id: str,
-    user_approved: bool = False,
-    force_discard: bool = False,
-) -> dict[str, Any]:
-    """Remove ONLY the registered isolated worktree for this session."""
-    with session_lock(session_id):
-        state = _load_state(session_id)
-        impl = state.get("implementation") or {}
-        wt_path = impl.get("worktree_path")
-        if not wt_path:
-            return {"removed": False, "note": "No active isolated worktree registered"}
-        if state.get("writer"):
-            raise RuntimeError("WRITER_ACTIVE: leave implement phase before cleaning up worktree")
-        if not impl.get("worktree_applied") and Path(wt_path).is_dir():
-            snap = capture_git_snapshot(wt_path)
-            if snap.get("files") and not (user_approved and force_discard):
-                raise RuntimeError(
-                    "UNAPPLIED_WORKTREE_CHANGES: isolated worktree has unapplied changes; pass --user-approved --force-discard to discard"
-                )
-        res = remove_isolated_worktree(state["repo_root"], Path(wt_path))
-        impl["worktree_path"] = None
-        committed = append_transcript_entry(
-            session_id,
-            {
-                "speaker": "system",
-                "role": "system",
-                "type": "WORKTREE_CLEANED",
-                "summary": "격리 worktree 정리 완료",
-                "content": f"Removed session worktree {wt_path}",
-                "evidence": [],
-                "effects": False,
-            },
-        )
-        state["last_seq"] = committed["seq"]
-        state["effects_applied_seq"] = max(int(state.get("effects_applied_seq", 0)), committed["seq"])
-        _save_state(session_id, state)
-        return {"cleanup": res, "entry": committed}
 
 
 def step_session(

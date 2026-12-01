@@ -28,7 +28,6 @@ from roundtable_rt.storage import (  # noqa: E402
     append_transcript_entry,
     atomic_write_json,
     atomic_write_text,
-    dual_worktree_write_locks,
     ensure_private_dir,
     inspect_worktree_lock,
     read_json,
@@ -360,12 +359,6 @@ class StorageUnitTests(HermeticUnitTestCase):
         self.assertTrue(release_worktree_write_lock(str(repo_a), "RT-A"))
         self.assertIsNone(inspect_worktree_lock(str(repo_a)))
 
-        with dual_worktree_write_locks([str(repo_b), str(repo_a)], "RT-DUAL", "apply"):
-            self.assertEqual(inspect_worktree_lock(str(repo_a))["session_id"], "RT-DUAL")
-            self.assertEqual(inspect_worktree_lock(str(repo_b))["session_id"], "RT-DUAL")
-        self.assertIsNone(inspect_worktree_lock(str(repo_a)))
-        self.assertIsNone(inspect_worktree_lock(str(repo_b)))
-
 
 class UsageUnitTests(HermeticUnitTestCase):
     def _make_state(self, limits_override=None, token_budgets=None):
@@ -386,7 +379,6 @@ class UsageUnitTests(HermeticUnitTestCase):
             "phase": "discuss",
             "status": "active",
             "profile": "balanced",
-            "isolation": "worktree",
             "limits": limits,
             "token_budgets": token_budgets or {},
             "usage": usage,

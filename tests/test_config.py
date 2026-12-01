@@ -312,12 +312,11 @@ class RoundtableConfigTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # Untrusted repo config tries: safe overrides + lower limit + raising limit + profile=deep + isolation=inplace + trusted_only host
+        # Untrusted repo config tries: safe overrides + lower limit + raising limit + profile=deep + trusted_only host
         (repo / ".roundtable.toml").write_text(
             '[defaults]\n'
             'profile = "deep"\n'
             'language = "en"\n'
-            'isolation = "inplace"\n'
             'host = "codex"\n'
             '[models]\n'
             'codex = "repo-codex"\n'
@@ -329,7 +328,7 @@ class RoundtableConfigTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # Untrusted init: safe overrides apply; raising limits, isolation=inplace, host=codex are skipped;
+        # Untrusted init: safe overrides apply; raising limits and host=codex are skipped;
         # profile=deep does NOT silently raise limits above pre-repo ceiling!
         _, out, _ = self._run(
             self.meeting_sh,
@@ -337,13 +336,11 @@ class RoundtableConfigTests(unittest.TestCase):
         )
         init_res = json.loads(out)
         self.assertEqual(init_res["host"], "agy")
-        self.assertEqual(init_res["isolation"], "worktree")
         self.assertEqual(init_res["language"], "en")
         self.assertEqual(init_res["participant_models"]["codex"], "repo-codex")
         self.assertEqual(init_res["participant_efforts"]["codex"], "low")
         self.assertEqual(init_res["participant_efforts"]["claude"], "medium")
         skipped_keys = {item["key"] for item in init_res["repo_config_skipped"]}
-        self.assertIn("defaults.isolation", skipped_keys)
         self.assertIn("defaults.host", skipped_keys)
         self.assertIn("limits.max_total_calls", skipped_keys)
 
@@ -355,7 +352,7 @@ class RoundtableConfigTests(unittest.TestCase):
         # Repo profile=deep tried to raise max_revisions (3 -> 4), clamped to 3!
         self.assertEqual(state["limits"]["max_revisions"], 3)
 
-        # With --trust-repo-config, trusted_only / higher limits / isolation=inplace apply,
+        # With --trust-repo-config, trusted_only / higher limits apply,
         # and explicit CLI flags STILL override repo config!
         _, out2, _ = self._run(
             self.meeting_sh,
@@ -371,7 +368,6 @@ class RoundtableConfigTests(unittest.TestCase):
         )
         init_res2 = json.loads(out2)
         self.assertEqual(init_res2["host"], "codex")
-        self.assertEqual(init_res2["isolation"], "inplace")
         self.assertEqual(init_res2["participant_models"]["codex"], "flag-codex")
         self.assertEqual(init_res2["participant_efforts"]["codex"], "high")
         state2 = json.loads((self.state_dir / "sessions" / init_res2["session_id"] / "state.json").read_text(encoding="utf-8"))
@@ -497,12 +493,11 @@ class RoundtableConfigTests(unittest.TestCase):
             _, errs = validate_config_dict({forbidden_key: sample_val}, is_repo_config=True, trust_repo_config=True)
             self.assertTrue(any(forbidden_key in e for e in errs), f"{forbidden_key} must stay forbidden even when trusted")
 
-        # 2) trusted_only and safe_worktree_only('inplace') blocked untrusted, allowed trusted
+        # 2) trusted_only blocked untrusted, allowed trusted
         for key, val in (
             ("defaults.host", "codex"),
             ("defaults.participants", ["codex", "claude"]),
             ("defaults.moderator", "codex"),
-            ("defaults.isolation", "inplace"),
             ("export.auto_to_repo", True),
             ("export.dir", ".roundtable/custom"),
             ("token_budgets.codex.strict", True),
@@ -512,11 +507,7 @@ class RoundtableConfigTests(unittest.TestCase):
             _, errs_trusted = validate_config_dict({key: val}, is_repo_config=True, trust_repo_config=True)
             self.assertEqual(errs_trusted, [], f"{key} should pass in trusted repo config: {errs_trusted}")
 
-        # 3) safe_worktree_only allows 'worktree' even when untrusted
-        _, errs_wt = validate_config_dict({"defaults.isolation": "worktree"}, is_repo_config=True, trust_repo_config=False)
-        self.assertEqual(errs_wt, [])
-
-        # 4) Cross-field host/participants/moderator mismatch fails validation
+        # 3) Cross-field host/participants/moderator mismatch fails validation
         _, errs_cross = validate_config_dict(
             {"defaults.host": "codex", "defaults.participants": ["agy", "codex"], "defaults.moderator": "claude"},
             is_repo_config=False,
@@ -590,7 +581,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
             encoding="utf-8",
         )
         repo_config = repo / ".roundtable.toml"
-        repo_config.write_text('[defaults]\nlanguage = "en"\nisolation = "inplace"\n', encoding="utf-8")
+        repo_config.write_text('[defaults]\nlanguage = "en"\nhost = "codex"\n', encoding="utf-8")
         preview = self._run_config(repo / "src", "show", "--setup", "--json")
         self.assertEqual(preview.returncode, 0, preview.stderr)
         payload = json.loads(preview.stdout)
@@ -603,15 +594,14 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         )
         self.assertEqual(payload["settings"]["defaults.language"]["source"], "repo")
         self.assertEqual(payload["settings"]["defaults.language"]["value"], "en")
-        self.assertIsNone(payload["settings"]["defaults.isolation"]["value"])
-        self.assertEqual(payload["repo_skipped"][0]["key"], "defaults.isolation")
+        self.assertEqual(payload["repo_skipped"][0]["key"], "defaults.host")
         self.assertNotIn("user-only-cli", preview.stdout)
         self.assertEqual(sorted(self.state_dir.rglob("*")), previous_state)
-        self.assertEqual(repo_config.read_text(), '[defaults]\nlanguage = "en"\nisolation = "inplace"\n')
+        self.assertEqual(repo_config.read_text(), '[defaults]\nlanguage = "en"\nhost = "codex"\n')
 
         trusted = self._run_config(repo, "show", "--setup", "--trust-repo-config", "--json")
         self.assertEqual(trusted.returncode, 0, trusted.stderr)
-        self.assertEqual(json.loads(trusted.stdout)["settings"]["defaults.isolation"]["value"], "inplace")
+        self.assertEqual(json.loads(trusted.stdout)["repo_skipped"], [])
         self._start_meeting(repo)
         later = self._run_config(repo, "show", "--setup")
         self.assertEqual(later.returncode, 0, later.stderr)
@@ -671,20 +661,15 @@ class RoundtableSetupTests(HermeticUnitTestCase):
 
         self._run_meeting(
             repo, "decide", session_id, "--by", "codex", "--decision-id", "D-1",
-            "--chosen", "Example", "--rationale", "Exercise worktree", "--scope", "src",
+            "--chosen", "Example", "--rationale", "Exercise direct checkout implementation", "--scope", "src",
             "--implementer", "codex", "--reviewer", "claude", "--allowed-path", "src/",
         )
         entered = self._run_meeting(repo, "phase", session_id, "implement", "--user-approved")
-        worktree = Path(json.loads(entered.stdout)["work_root"])
-        self.assertEqual(worktree, session / "worktree")
-        (worktree / "src" / "app.py").write_text("value = 2\n")
-        self.assertEqual(capture_git_snapshot(str(worktree))["unstaged_files"], ["src/app.py"])
-        self.assertEqual(capture_git_snapshot(str(repo))["snapshot_id"], before["snapshot_id"])
-        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
-        self.assertEqual(capture_git_snapshot(str(repo))["staged_files"], [])
-
-        (repo / "src" / "app.py").write_text("value = 3\n")
+        work_root_path = Path(json.loads(entered.stdout)["work_root"])
+        self.assertEqual(work_root_path, repo.resolve())
+        (repo / "src" / "app.py").write_text("value = 2\n")
         snapshot = capture_git_snapshot(str(repo))
+        self.assertEqual(snapshot["unstaged_files"], ["src/app.py"])
         self.assertEqual(list(snapshot["files"]), ["src/app.py"])
         self.assertEqual(snapshot["untracked_files"], [])
         later = self._run_config(repo, "show", "--setup", "--json")
@@ -737,18 +722,28 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self.assertIn("STATE_DIR_INSIDE_REPO", preview.stderr)
         self.assertFalse(state_root.exists())
 
-    def test_project_state_refuses_inplace_implementation_but_allows_discussion(self) -> None:
+    def test_project_state_supports_full_mode_and_external_linked_worktree(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "project")
-        state_root = repo / ".roundtable-tmp"
-        os.environ["ROUNDTABLE_STATE_DIR"] = str(state_root)
-        result = self._run_meeting(
-            repo, "init", "--repo", str(repo), "--title", "Inplace", "--agenda", "Test",
-            "--isolation", "inplace", check=False,
+        linked = self.tmp / "external-linked-wt"
+        subprocess.run(
+            ["git", "worktree", "add", "--detach", str(linked), "HEAD"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
         )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("PROJECT_STATE_REQUIRES_WORKTREE", result.stderr)
-        self.assertFalse(state_root.exists())
-        self.assertEqual(self._start_meeting(repo, "--mode", "discuss")["isolation"], "inplace")
+        os.environ.pop("ROUNDTABLE_STATE_DIR", None)
+        meeting = self._start_meeting(linked, "--mode", "full")
+        sid = meeting["session_id"]
+        self.assertEqual(Path(meeting["repo_root"]), linked.resolve())
+        self.assertEqual(Path(meeting["state_dir"]), repo.resolve() / ".roundtable-tmp" / "sessions" / sid)
+        self._run_meeting(
+            linked, "decide", sid, "--by", "codex", "--decision-id", "D-EXT",
+            "--chosen", "External worktree edit", "--rationale", "First-class external worktree", "--scope", "src",
+            "--implementer", "codex", "--reviewer", "claude", "--allowed-path", "src/",
+        )
+        entered = json.loads(self._run_meeting(linked, "phase", sid, "implement", "--user-approved").stdout)
+        self.assertEqual(Path(entered["work_root"]), linked.resolve())
+        self.assertFalse((Path(meeting["state_dir"]) / "worktree").exists())
 
     def test_project_state_rechecks_ignore_and_git_tracking_on_next_command(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "project")
@@ -784,7 +779,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         )
         repo_config = repo / ".roundtable.toml"
         repo_config.write_text(
-            '[defaults]\nmode = "full"\nlanguage = "en"\nisolation = "inplace"\n',
+            '[defaults]\nmode = "full"\nlanguage = "en"\nhost = "codex"\n',
             encoding="utf-8",
         )
 
@@ -806,11 +801,10 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self.assertEqual(setup["base_settings"]["defaults.profile"], {"value": "deep", "source": "user"})
         self.assertEqual(setup["base_settings"]["defaults.mode"], {"value": "full", "source": "repo"})
         self.assertEqual(setup["base_settings"]["defaults.language"], {"value": "en", "source": "repo"})
-        self.assertEqual(setup["base_settings"]["defaults.isolation"], {"value": None, "source": "default"})
-        self.assertEqual(setup["repo_skipped"][0]["key"], "defaults.isolation")
+        self.assertEqual(setup["repo_skipped"][0]["key"], "defaults.host")
         self.assertEqual(
             repo_config.read_text(encoding="utf-8"),
-            '[defaults]\nmode = "full"\nlanguage = "en"\nisolation = "inplace"\n',
+            '[defaults]\nmode = "full"\nlanguage = "en"\nhost = "codex"\n',
         )
 
         # Without a recipe, base_settings matches settings and recipe_overrides is empty
@@ -837,8 +831,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         trusted_bs = self._run_config(repo, "show", "--setup", "--recipe", "brainstorm", "--trust-repo-config", "--json")
         self.assertEqual(trusted_bs.returncode, 0, trusted_bs.stderr)
         trusted_setup = json.loads(trusted_bs.stdout)
-        self.assertEqual(trusted_setup["settings"]["defaults.isolation"]["value"], "inplace")
-        self.assertEqual(trusted_setup["base_settings"]["defaults.isolation"], {"value": "inplace", "source": "repo"})
+        self.assertEqual(trusted_setup["repo_skipped"], [])
 
         text_preview = self._run_config(repo, "show", "--setup", "--recipe", "brainstorm")
         self.assertEqual(text_preview.returncode, 0, text_preview.stderr)
@@ -973,26 +966,23 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         view_out = json.loads(self._run_meeting(repo, "view", "--transcript", "--json").stdout)
         self.assertEqual(view_out["session_id"], sid)
 
-        # Full mode + inplace isolation is still rejected under default project-local state
-        inplace_fail = self._run_meeting(
+        # Full mode works directly under default project-local state
+        full_ok = self._run_meeting(
             repo,
             "init",
             "--repo",
             str(repo),
             "--title",
-            "Bad Inplace",
+            "Full Project State",
             "--agenda",
-            "Should fail",
+            "Should succeed",
             "--host",
             "codex",
             "--mode",
             "full",
-            "--isolation",
-            "inplace",
-            check=False,
         )
-        self.assertNotEqual(inplace_fail.returncode, 0)
-        self.assertIn("PROJECT_STATE_REQUIRES_WORKTREE", inplace_fail.stderr)
+        self.assertEqual(full_ok.returncode, 0, full_ok.stderr)
+        self.assertEqual(json.loads(full_ok.stdout)["mode"], "full")
 
         # Outside a Git repository, default falls back to XDG_STATE_HOME/roundtable
         non_git_preview = self._run_config(non_git, "show", "--setup", "--json")
