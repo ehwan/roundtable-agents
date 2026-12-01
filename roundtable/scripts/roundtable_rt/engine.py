@@ -331,7 +331,7 @@ def init_session(
     acceptance_criteria: list[str] | None = None,
     mode: str | None = None,
     moderator: str | None = None,
-    agy_conversation_id: str | None = None,
+    *,
     excerpt: str | None = None,
     custom_id: str | None = None,
     limits_override: dict[str, int] | None = None,
@@ -344,7 +344,6 @@ def init_session(
     participant_efforts: dict[str, str] | None = None,
     reviewer: str | None = None,
     review_base: str | None = None,
-    *,
     host: str | None = None,
     participants: str | None = None,
     host_conversation_id: str | None = None,
@@ -418,7 +417,6 @@ def init_session(
         require_participant(participant_name, configured, "token budget")
         merged_token_budgets[participant_name] = dict(tb)
 
-    conversation_id = host_conversation_id or agy_conversation_id
     eff_mode = str(cfg_vals["defaults.mode"])
     eff_profile = str(cfg_vals["defaults.profile"])
     eff_language = str(cfg_vals["defaults.language"])
@@ -514,8 +512,7 @@ def init_session(
             "repo_root": repo_root,
             "host": eff_host,
             "configured_participants": list(configured),
-            "host_conversation_id": conversation_id,
-            **({"agy_conversation_id": conversation_id} if eff_host == DEFAULT_HOST else {}),
+            "host_conversation_id": host_conversation_id,
             "phase": initial_phase,
             "status": "active",
             "halt_reason": None,
@@ -1873,9 +1870,8 @@ def recover_session(session_id: str) -> dict[str, Any]:
 
 def resume_session(
     session_id: str,
-    agy_conversation_id: str | None = None,
-    force_rebind: bool = False,
     *,
+    force_rebind: bool = False,
     host: str | None = None,
     host_conversation_id: str | None = None,
 ) -> dict[str, Any]:
@@ -1889,18 +1885,17 @@ def resume_session(
     with session_lock(session_id):
         state = _load_state(session_id)
         bound_host = session_host(state)
-        conversation_id = host_conversation_id or agy_conversation_id
-        existing = state.get("host_conversation_id", state.get("agy_conversation_id"))
+        existing = state.get("host_conversation_id") or state.get("agy_conversation_id")
+        conversation_id = host_conversation_id or existing
         if conversation_id and existing and conversation_id != existing and not force_rebind:
             mismatch = "AGY_CONVERSATION_MISMATCH" if bound_host == DEFAULT_HOST else "HOST_CONVERSATION_MISMATCH"
             raise RuntimeError(
                 f"{mismatch}: session {session_id} is bound to {bound_host} conversation {existing}, "
                 f"not {conversation_id}. Switch to that conversation or pass --force-rebind if it was lost."
             )
-        if conversation_id and (not existing or force_rebind):
+        if conversation_id:
             state["host_conversation_id"] = conversation_id
-            if bound_host == DEFAULT_HOST:
-                state["agy_conversation_id"] = conversation_id
+            state.pop("agy_conversation_id", None)
 
         halt = state.get("halt_reason") or ""
         availability_halt = halt.startswith(("AUTH_EXPIRED (", "QUOTA_EXCEEDED (", "CLI_UNAVAILABLE ("))

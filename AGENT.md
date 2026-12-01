@@ -8,10 +8,6 @@ For every change, check whether it affects provider access, authentication, data
 
 Keep provider logins separate, preserve provider quota and permission controls, and invoke only unmodified official CLIs (`agy`, `codex`, `claude`) through their documented non-interactive interfaces. Following Google's December 1, 2026 Antigravity policy update, `agy` participates symmetrically as either host or sub-CLI; never extract/relay OAuth tokens, bypass the runtime, pool accounts, or repurpose a CLI as a raw model proxy. [Google Antigravity FAQ](https://antigravity.google/docs/faq)
 
-## Pre-Release Changes
-
-Remove superseded, unreleased features directly from the implementation, CLI, tests, and documentation.
-
 ## Configuration Schema Rule
 
 Whenever you add, rename, or change any user-customizable setting or policy option in Roundtable, you MUST update all of the following in the same change:
@@ -20,6 +16,14 @@ Whenever you add, rename, or change any user-customizable setting or policy opti
 2. **Commented template**: Regenerate `roundtable/templates/config.toml` from `render_config_template("user")` so the checked-in template stays byte-identical to the schema and documents every option with comments.
 3. **CLI & precedence wiring**: Use `default=None` in `argparse` for config-backed flags so layered precedence works (CLI flags, environment, repository config, user config, then profile and defaults). Reject secrets and repository overrides of `storage.state_dir` and `cli.*`. Within a repository, allow live state only in the guarded `.roundtable-tmp/` directory (default in Git repositories; external overrides remain configurable via `storage.state_dir` or `ROUNDTABLE_STATE_DIR`).
 4. **Tests & docs**: Add or update config schema/template drift and behavior tests in `tests/test_config.py`, and document the new option in `roundtable/SKILL.md`, `roundtable/rules/`, and `README.md`.
+
+## Backward Compatibility
+
+For every change, consider existing callers, saved meetings, and plausible future extensions. Review the impact on the skill workflow, documented CLI commands and flags, structured output and exit codes, configuration keys and precedence, and persisted session data.
+
+Prefer additive changes with stable defaults and discoverable capabilities. For incompatible changes, document the supported versions, the deprecation or migration path, and rollback behavior. Preserve approval, isolation, and review guarantees during the transition.
+
+Verify affected contracts against fixtures from a prior supported release. Cover mixed skill and runtime versions, session recovery, and rollback where applicable.
 
 ## Documentation & README Maintenance Rule
 

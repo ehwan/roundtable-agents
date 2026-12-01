@@ -2557,21 +2557,45 @@ class RoundtableAcceptanceTests(unittest.TestCase):
 
         # External shell markers must not change the CLI's default host.
         _, output, _ = self._run(
-            self.meeting_sh, [*init, "--agy-conversation", "legacy-chat"],
+            self.meeting_sh, [*init, "--host-conversation", "legacy-chat"],
             env=dict(self.env, CLAUDECODE="1", CODEX_THREAD_ID="some-shell"),
         )
-        legacy = json.loads(output)
-        self.assertEqual(legacy["host"], "agy")
-        self.assertEqual(legacy["configured_participants"], ["agy", "codex", "claude"])
-        sid = legacy["session_id"]
+        default_host = json.loads(output)
+        self.assertEqual(default_host["host"], "agy")
+        self.assertEqual(default_host["configured_participants"], ["agy", "codex", "claude"])
+        sid = default_host["session_id"]
+        for command in (init, ["resume", sid]):
+            with self.subTest(command=command[0]):
+                rc, stdout, stderr = self._run(
+                    self.meeting_sh, [*command, "--agy-conversation", "legacy-chat"], expect_ok=False,
+                )
+                self.assertEqual((rc, stdout), (2, ""))
+                self.assertIn("unrecognized arguments: --agy-conversation", stderr)
+
         state_path = self.state_dir / "sessions" / sid / "state.json"
         state = json.loads(state_path.read_text())
-        for field in ("host", "configured_participants", "host_conversation_id"):
+        self.assertEqual(state["host_conversation_id"], "legacy-chat")
+        self.assertNotIn("agy_conversation_id", state)
+        for field in ("host", "configured_participants"):
             del state[field]
+        state["host_conversation_id"] = None
+        state["agy_conversation_id"] = "legacy-chat"
         state_path.write_text(json.dumps(state))
+
+        mismatch = self._json(
+            self.meeting_sh, ["resume", sid, "--host-conversation", "other-chat"], expect_ok=False,
+        )
+        self.assertIn("AGY_CONVERSATION_MISMATCH", mismatch["error"])
         resumed = self._json(self.meeting_sh, ["resume", sid, "--host-conversation", "legacy-chat"])
         self.assertEqual(resumed["host"], "agy")
         self.assertEqual(resumed["configured_participants"], ["agy", "codex", "claude"])
+        normalized = json.loads(state_path.read_text())
+        self.assertEqual(normalized["host_conversation_id"], "legacy-chat")
+        self.assertNotIn("agy_conversation_id", normalized)
+        self._json(self.meeting_sh, ["resume", sid, "--host-conversation", "other-chat", "--force-rebind"])
+        rebound = json.loads(state_path.read_text())
+        self.assertEqual(rebound["host_conversation_id"], "other-chat")
+        self.assertNotIn("agy_conversation_id", rebound)
         status = self._json(self.status_sh, [sid, "--json"])
         self.assertIn("AGY 회의 토큰 미측정", status["formatted"])
         step = self._json(self.meeting_sh, ["step", sid, "--execute"])

@@ -175,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--moderator", default=None, choices=PARTICIPANTS)
     p_init.add_argument("--reviewer", default=None, choices=PARTICIPANTS)
     p_init.add_argument("--base", dest="review_base", default=None)
-    p_init.add_argument("--host-conversation", "--agy-conversation")
+    p_init.add_argument("--host-conversation")
     p_init.add_argument("--excerpt", default=None)
     p_init.add_argument("--excerpt-file", default=None)
     p_init.add_argument("--id", dest="custom_id", default=None)
@@ -198,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
     # resume
     p_res = sub.add_parser("resume", help="Resume a saved roundtable session")
     p_res.add_argument("session_id")
-    p_res.add_argument("--host-conversation", "--agy-conversation")
+    p_res.add_argument("--host-conversation")
     p_res.add_argument("--host", choices=PARTICIPANTS, help="Confirm the saved host")
     p_res.add_argument("--force-rebind", action="store_true")
 

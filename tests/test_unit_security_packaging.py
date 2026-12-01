@@ -227,6 +227,20 @@ class Phase0And1SecurityTests(HermeticUnitTestCase):
 
 
 class BackwardCompatibilityTests(HermeticUnitTestCase):
+    def _run_launcher(
+        self, launcher: str, repo: Path, *args: str, env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [launcher, *args], cwd=repo, env=env, capture_output=True, text=True, timeout=30,
+        )
+
+    def _launcher_json(self, launcher: str, repo: Path, *args: str) -> dict:
+        proc = self._run_launcher(launcher, repo, *args)
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""), proc.stdout)
+        payload = json.loads(proc.stdout)
+        self.assertIsInstance(payload, dict)
+        return payload
+
     def _stage_golden_v2_session(self) -> tuple[str, Path]:
         repo = init_hermetic_git_repo(self.tmp / "v2-repo")
         sid = "RT-20261130-000000-v200"
@@ -237,6 +251,161 @@ class BackwardCompatibilityTests(HermeticUnitTestCase):
         st_text = st_file.read_text(encoding="utf-8").replace("__REPO_ROOT__", str(repo))
         st_file.write_text(st_text, encoding="utf-8")
         return sid, repo
+
+    def test_installed_launcher_preserves_v1_capabilities_and_setup(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "contract-repo")
+        installed = install_runtime(skill_source=SKILL_SRC, bin_dir=self.tmp / "bin")
+        launcher = installed["launcher"]
+
+        caps = self._launcher_json(launcher, repo, "capabilities", "--json")
+        self.assertEqual(caps["cli_api"], 1)
+        self.assertEqual(caps["speech_act_schema"], 1)
+        self.assertEqual(caps["runtime_version"], RUNTIME_VERSION)
+        self.assertIs(caps["is_zipapp"], True)
+        self.assertEqual(Path(caps["runtime_path"]), Path(installed["archive"]))
+        bounds = caps["state_schema"]
+        self.assertIs(type(bounds["min"]), int)
+        self.assertIs(type(bounds["max"]), int)
+        self.assertLessEqual(bounds["min"], 2)
+        self.assertGreaterEqual(bounds["max"], 2)
+        self.assertIsInstance(caps["features"], list)
+        self.assertLessEqual(
+            {"capabilities-v1", "runtime-driven-step", "state-schema-gate", "self-rollback", "recipes-tier1"},
+            set(caps["features"]),
+        )
+
+        setup = self._launcher_json(
+            launcher, repo, "config", "show", "--setup", "--repo", str(repo),
+            "--recipe", "brainstorm", "--no-repo-config", "--json",
+        )
+        self.assertIs(setup["first_run"], True)
+        self.assertEqual(setup["recipe"], "brainstorm")
+        self.assertLessEqual({"defaults.mode", "defaults.profile"}, set(setup["recipe_overrides"]))
+        mode = setup["settings"]["defaults.mode"]
+        self.assertEqual((mode["value"], mode["source"]), ("discuss", "recipe"))
+        self.assertEqual(setup["base_settings"]["defaults.mode"]["value"], "full")
+        self.assertIs(setup["state_dir"]["writable"], True)
+        self.assertIsNone(setup["state_dir"]["error"])
+
+    def test_installed_launcher_preserves_v1_step_exit_codes_and_streams(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "step-repo")
+        launcher = install_runtime(skill_source=SKILL_SRC, bin_dir=self.tmp / "bin")["launcher"]
+        meeting = self._launcher_json(
+            launcher, repo, "init", "--repo", str(repo), "--title", "CLI contract",
+            "--agenda", "Exercise step", "--host", "codex", "--participants", "codex,claude",
+            "--recipe", "brainstorm",
+        )
+        sid = meeting["session_id"]
+        self.assertEqual((meeting["mode"], meeting["recipe"]), ("discuss", "brainstorm"))
+        initial_state = state_path(sid).read_bytes()
+
+        step = self._launcher_json(launcher, repo, "step", sid)
+        self.assertEqual((step["session_id"], step["phase"], step["status"]), (sid, "discuss", "active"))
+        self.assertIs(step["executed"], False)
+        self.assertIsNone(step["executed_turn"])
+        self.assertIsNone(step["invocation"])
+        self.assertIsNone(step["closing_recommendation"])
+        self.assertEqual(step["next_turn"]["next_speaker"], "claude")
+        self.assertEqual(
+            step["suggested_command"],
+            f"roundtable invoke {sid} --participant claude --role participant --mode read-only",
+        )
+        self.assertEqual(state_path(sid).read_bytes(), initial_state)
+
+        missing = "RT-20261130-000000-0000"
+        failed = self._run_launcher(launcher, repo, "step", missing)
+        self.assertEqual((failed.returncode, failed.stdout), (1, ""))
+        error = json.loads(failed.stderr)
+        self.assertIs(error["ok"], False)
+        self.assertIn(missing, error["error"])
+
+        env = dict(os.environ, ROUNDTABLE_CLAUDE_BIN=str(self.tmp / "no-claude"))
+        failed = self._run_launcher(launcher, repo, "step", sid, "--execute", "--task", "Check status", env=env)
+        self.assertEqual((failed.returncode, failed.stderr), (2, ""))
+        step = json.loads(failed.stdout)
+        self.assertIs(step["executed"], True)
+        self.assertEqual(step["executed_turn"]["speaker"], "claude")
+        self.assertEqual(step["executed_turn"]["mode"], "read-only")
+        invocation = step["invocation"]
+        self.assertIs(invocation["ok"], False)
+        self.assertEqual(invocation["error_type"], "CLI_UNAVAILABLE")
+        self.assertEqual(step["status"], "paused")
+        self.assertEqual(step["suggested_command"], f"roundtable status {sid}")
+
+    def test_golden_v2_session_survives_installed_runtime_upgrade_and_rollback(self) -> None:
+        """Use two builds of the current source to test switching, with historical v2 data."""
+        sid, repo = self._stage_golden_v2_session()
+        bin_dir = self.tmp / "bin"
+        original = install_runtime(skill_source=SKILL_SRC, bin_dir=bin_dir)
+        launcher = original["launcher"]
+
+        def transcript() -> list[dict]:
+            return self._launcher_json(launcher, repo, "view", sid, "--transcript", "--json")["transcript"]
+
+        def record(summary: str) -> int:
+            return self._launcher_json(
+                launcher, repo, "record", sid, "--speaker", "agy", "--role", "participant",
+                "--type", "PROPOSE", "--summary", summary, "--content", "Check v2 continuity", "--count-call",
+            )["entry"]["seq"]
+
+        legacy_entries = transcript()
+        self.assertEqual([entry["seq"] for entry in legacy_entries], [1, 2])
+        self.assertEqual(legacy_entries[1]["summary"], "Golden v2 proposal")
+
+        # Pause through an availability failure so resume must reactivate the saved meeting.
+        env = dict(os.environ, ROUNDTABLE_CLAUDE_BIN=str(self.tmp / "no-claude"))
+        failed = self._run_launcher(launcher, repo, "step", sid, "--execute", env=env)
+        self.assertEqual(failed.returncode, 2, failed.stderr)
+        self.assertEqual(self._launcher_json(launcher, repo, "status", sid, "--json")["status"], "paused")
+        original_state = state_path(sid).read_bytes()
+
+        # A synthetic version exercises a different executable and manifest without a release download.
+        candidate_source = self.tmp / "candidate"
+        shutil.copytree(SKILL_SRC, candidate_source)
+        candidate_version = "99.0.0-compat-test"
+        constants = candidate_source / "scripts" / "roundtable_rt" / "constants.py"
+        version_line = f'RUNTIME_VERSION = "{RUNTIME_VERSION}"'
+        source = constants.read_text(encoding="utf-8")
+        self.assertIn(version_line, source)
+        constants.write_text(
+            source.replace(version_line, f'RUNTIME_VERSION = "{candidate_version}"', 1), encoding="utf-8",
+        )
+        with mock.patch("roundtable_rt.packaging.RUNTIME_VERSION", candidate_version):
+            candidate = install_runtime(skill_source=candidate_source, bin_dir=bin_dir)
+
+        self.assertNotEqual(candidate["archive"], original["archive"])
+        caps = self._launcher_json(launcher, repo, "capabilities", "--json")
+        self.assertEqual((caps["runtime_version"], caps["runtime_path"]), (candidate_version, candidate["archive"]))
+        verified = self._launcher_json(launcher, repo, "verify", "--self", "--bin-dir", str(bin_dir), "--json")
+        self.assertIs(verified["ok"], True)
+        self.assertEqual(state_path(sid).read_bytes(), original_state)
+
+        resumed = self._launcher_json(launcher, repo, "resume", sid, "--host-conversation", "legacy-host")
+        self.assertEqual((resumed["session_id"], resumed["phase"], resumed["status"]), (sid, "discuss", "active"))
+        self.assertEqual(resumed["last_seq"], 2)
+        self.assertEqual(record("Written after upgrade"), 3)
+        upgraded_state = state_path(sid).read_bytes()
+
+        rolled_back = self._launcher_json(launcher, repo, "self", "rollback", "--bin-dir", str(bin_dir), "--json")
+        self.assertEqual(rolled_back["current"], Path(original["archive"]).name)
+        self.assertEqual(rolled_back["rolled_back_from"], Path(candidate["archive"]).name)
+        caps = self._launcher_json(launcher, repo, "capabilities", "--json")
+        self.assertEqual((caps["runtime_version"], caps["runtime_path"]), (RUNTIME_VERSION, original["archive"]))
+        self.assertEqual(state_path(sid).read_bytes(), upgraded_state)
+
+        resumed = self._launcher_json(launcher, repo, "resume", sid, "--host-conversation", "legacy-host")
+        self.assertEqual((resumed["status"], resumed["last_seq"]), ("active", 3))
+        self.assertEqual(record("Written after rollback"), 4)
+        entries = transcript()
+        self.assertEqual(entries[:2], legacy_entries)
+        self.assertEqual(
+            [(entry["seq"], entry["summary"]) for entry in entries[2:]],
+            [(3, "Written after upgrade"), (4, "Written after rollback")],
+        )
+        state = read_json(state_path(sid))
+        self.assertEqual((state["schema_version"], state["last_seq"], state["recipe"]), (2, 4, "brainstorm"))
+        self.assertEqual(state["host_conversation_id"], "legacy-host")
+        self.assertNotIn("created_by_runtime", state)
 
     def test_golden_v2_fixture_loads_lists_views_and_steps_cleanly(self) -> None:
         sid, repo = self._stage_golden_v2_session()

@@ -464,7 +464,7 @@ Sample output:
 
 ### `roundtable pause` & `roundtable resume`
 
-Pause a session (stopping its active runtime clock) or resume a paused session with the same host.
+Pause a session (stopping its active runtime clock) or resume a paused session with the same host. Use `--host-conversation` to bind a conversation for any host. Replacing an existing conversation binding requires `--force-rebind`.
 
 ```bash
 roundtable pause RT-20261130-101012-a8c4 --reason "Waiting for user input"
