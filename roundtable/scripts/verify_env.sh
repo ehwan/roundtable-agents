@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Verify WSL environment, CLI availability, supported flags, and skill paths (Spec Section 9).
+# Verify the local environment, CLI availability, supported flags, and skill paths (Spec Section 9).
 # Never reads or prints credential files, tokens, or API keys.
 
 CHECK_AUTH=1
@@ -33,10 +33,16 @@ if [[ "${ROUNDTABLE_SUBCLI:-0}" == 1 ]]; then
   exit 1
 fi
 
+if ! python3 -IB -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+  echo "[MISS] Python 3.10+ is required. Ensure python3 on PATH runs Python 3.10 or later." >&2
+  exit 1
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 export PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
-CONFIG="$(python3 -B - "$HOST" "$REPO_ARG" "${SELECTION[@]}" <<'PY'
+# Bash 3.2 with nounset treats an empty array as unset.
+CONFIG="$(python3 -B - "$HOST" "$REPO_ARG" ${SELECTION[@]+"${SELECTION[@]}"} <<'PY'
 import os
 import sys
 from lib.config import get_user_config_path, validate_configured_state_root
@@ -76,7 +82,7 @@ for cli in "${SELECTED[@]}"; do
   if [[ "$cli" != "$HOST" ]]; then SUB_CLIS+=("$cli"); fi
 done
 
-echo "=== Roundtable WSL Environment Check ==="
+echo "=== Roundtable Environment Check ==="
 echo "Skill directory : ${SKILL_DIR}"
 echo "State directory : ${STATE_DIR}"
 echo "User config     : ${USER_CONFIG_PATH}"
@@ -100,7 +106,7 @@ find_broken_symlink_on_path() {
 }
 
 echo "--- Required Tools ---"
-for bin in "${SELECTED[@]}" git bash python3 flock timeout sha256sum; do
+for bin in "${SELECTED[@]}" git bash python3; do
   if path="$(command -v "$bin" 2>/dev/null)"; then
     printf "  [OK]   %-10s -> %s\n" "$bin" "$path"
   elif broken="$(find_broken_symlink_on_path "$bin")"; then

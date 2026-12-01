@@ -1,6 +1,6 @@
 # Roundtable Agents
 
-**Roundtable Agents is a skill for Codex, Claude Code, and Antigravity to discuss code changes in local roundtables on Linux or WSL, with one agent implementing each change and another reviewing it.**
+**Roundtable Agents is a skill for Codex, Claude Code, and Antigravity to discuss code changes in local roundtables on Linux, macOS, or WSL, with one agent implementing each change and another reviewing it.**
 
 [Quick start](#quick-start) · [Example](#example-in-action) · [Commands](#commands) · [Hosts and roles](#hosts-and-roles) · [Skill guide](roundtable/SKILL.md) · [Command reference](docs/commands.md)
 
@@ -54,6 +54,8 @@ Use `$roundtable` in Codex and `/roundtable` in Claude Code and Antigravity.
 | `$roundtable review [focus]` | Get an independent review against `HEAD` by default, including uncommitted changes and untracked files. Use `--base <ref>` for a committed branch diff. |
 | `$roundtable plan <task>` | Discuss the design in read-only mode and record a `DECISION` with proposed paths and acceptance criteria. |
 | `$roundtable brainstorm <topic>` | Explore options and trade-offs in a fast, read-only discussion with an eight-call budget. |
+
+For `plan` and `brainstorm`, `step` reports `closing_recommendation` to help you decide when to wrap up. [Recipe closing guidance](docs/commands.md#recipe-closing-guidance)
 
 At a project's first meeting, the skill previews the profile, mode, language, and isolation defaults. [First-meeting setup](roundtable/SKILL.md#0-first-meeting-setup) · [Workflow recipes](roundtable/SKILL.md#workflow-recipes) · [Install and invoke](roundtable/SKILL.md#install-and-invoke)
 

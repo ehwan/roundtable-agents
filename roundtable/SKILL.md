@@ -1,8 +1,8 @@
 ---
 name: roundtable
 description: >-
-  Orchestrate a local Ubuntu WSL multi-agent roundtable hosted by AGY,
-  Codex CLI, or Claude Code CLI. Two or three participants collaborate through dynamic
+  Orchestrate a local multi-agent roundtable on Linux, macOS, or WSL.
+  AGY, Codex CLI, or Claude Code CLI hosts two or three participants for dynamic
   discussion, moderation, single-writer implementation, and independent snapshot review.
   Use when the user invokes roundtable or asks to discuss, decide, implement, and
   independently review a repository change in an isolated meeting session.
@@ -28,7 +28,7 @@ In a Git repository, each meeting defaults to project-local state under `<REPO_R
   - [invoke.sh](./scripts/invoke.sh) — Safe non-interactive Codex/Claude CLI runner with delta delivery & limits
   - [status.sh](./scripts/status.sh) — Read-only progress, usage, and live activity with `--watch`
   - [view.sh](./scripts/view.sh) — Read-only repository session list, transcripts, summaries, decisions, and reviews
-  - [verify_env.sh](./scripts/verify_env.sh) — WSL environment, CLI capability, auth, and `--smoke` live check
+  - [verify_env.sh](./scripts/verify_env.sh) — Local environment, CLI capability, auth, and `--smoke` live check
   - [sync_skill.sh](./scripts/sync_skill.sh) — Install or update the global or project-local skill from a staged copy, excluding bytecode caches
 
 ## Install and Invoke

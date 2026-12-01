@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -20,7 +21,7 @@ MOCK_CLI_PY = WORKSPACE_ROOT / "tests" / "mock_cli.py"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from _support import HermeticUnitTestCase, init_hermetic_git_repo  # noqa: E402
+from _support import HermeticUnitTestCase, init_hermetic_git_repo, make_executable_script  # noqa: E402
 from lib.cli_runner import build_cli_command  # noqa: E402
 from lib.config import (  # noqa: E402
     CONFIG_SCHEMA,
@@ -976,11 +977,37 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         finally:
             readonly_parent.chmod(0o700)
 
+    def test_verify_env_rejects_old_python_before_loading_config(self) -> None:
+        make_executable_script(
+            self.fake_bin / "python3",
+            "#!/bin/sh\n"
+            f"exec {shlex.quote(sys.executable)} -IB - \"$@\" <<'PY'\n"
+            "import sys\n"
+            "args = sys.argv[1:]\n"
+            "if '-c' not in args:\n"
+            "    sys.exit('configuration ran before the version check')\n"
+            "sys.version_info = (3, 9, 99)\n"
+            "exec(args[args.index('-c') + 1])\n"
+            "PY\n",
+        )
+        result = subprocess.run(
+            [str(SCRIPTS_DIR / "verify_env.sh"), "--no-auth"],
+            cwd=self.tmp,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("[MISS] Python 3.10+ is required.", result.stderr)
+        self.assertNotIn("configuration ran before", result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_verify_env_detects_broken_symlinks_and_emits_agy_sandbox_hints(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "verify-agy-repo")
         os.environ.pop("ROUNDTABLE_STATE_DIR", None)
         broken_bin = self.tmp / "broken-bin"
         broken_bin.mkdir()
+        (broken_bin / "python3").symlink_to(sys.executable)
         (broken_bin / "agy").symlink_to(self.fake_bin / "agy")
         (broken_bin / "codex").symlink_to(self.tmp / "unmounted-codex" / "bin" / "codex")
         (broken_bin / "claude").symlink_to(self.tmp / "unmounted-claude" / "claude")
@@ -992,8 +1019,6 @@ class RoundtableSetupTests(HermeticUnitTestCase):
                 str(SCRIPTS_DIR / "verify_env.sh"),
                 "--host",
                 "agy",
-                "--participants",
-                "agy,codex,claude",
                 "--repo",
                 str(repo),
                 "--no-auth",
@@ -1005,6 +1030,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Host / participants: agy / agy codex claude", result.stdout)
         self.assertIn(f"State directory : {(repo / '.roundtable-tmp').resolve()}", result.stdout)
         self.assertIn("broken symlink", result.stdout)
         self.assertIn("host sandbox may hide it", result.stdout)

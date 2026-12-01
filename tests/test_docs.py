@@ -8,7 +8,10 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
+from tests._support import SCRIPTS_DIR, WORKSPACE_ROOT
+
+from lib.constants import RECIPES, RECIPE_DEFINITIONS  # noqa: E402
+
 KOREAN_RE = re.compile(r"[\uac00-\ud7a3]")
 
 
@@ -89,48 +92,71 @@ class RoundtableDocumentationTests(unittest.TestCase):
         self.assertNotIn("script", tags)
         self.assertNotIn("foreignobject", tags)
 
-    def test_command_reference_covers_all_wrappers_and_cli_subcommands(self) -> None:
+    def test_wrapper_lists_match_scripts(self) -> None:
+        wrappers = {path.name for path in SCRIPTS_DIR.glob("*.sh") if path.is_file()}
+        skill_md = (WORKSPACE_ROOT / "roundtable" / "SKILL.md").read_text(encoding="utf-8")
         commands_md = (WORKSPACE_ROOT / "docs" / "commands.md").read_text(encoding="utf-8")
-        top_cmds, cfg_cmds = _extract_cli_subcommands(WORKSPACE_ROOT / "roundtable" / "scripts" / "lib" / "cli.py")
+
+        skill_links = re.findall(r"^  - \[([\w.-]+\.sh)\]\(\./scripts/([^)\n]+)\)", skill_md, re.MULTILINE)
+        self.assertCountEqual(skill_links, [(name, name) for name in wrappers])
+
+        dev_wrapper = WORKSPACE_ROOT / "scripts" / "dev_sync.sh"
+        self.assertTrue(dev_wrapper.is_file())
+        reference_wrappers = set(
+            re.findall(r"`(?:\./)?(?:(?:roundtable/)?scripts/)?([\w.-]+\.sh)(?: [^`\n]+)?`", commands_md)
+        )
+        self.assertEqual(reference_wrappers, wrappers | {dev_wrapper.name})
+
+    def test_command_reference_headings_match_cli_subcommands(self) -> None:
+        commands_md = (WORKSPACE_ROOT / "docs" / "commands.md").read_text(encoding="utf-8")
+        top_cmds, cfg_cmds = _extract_cli_subcommands(SCRIPTS_DIR / "lib" / "cli.py")
         self.assertTrue(top_cmds, "Expected top-level subcommands from cli.py")
         self.assertTrue(cfg_cmds, "Expected config subcommands from cli.py")
 
-        # Every wrapper script must appear in docs/commands.md
-        for wrapper in (
-            "verify_env.sh",
-            "sync_skill.sh",
-            "config.sh",
-            "meeting.sh",
-            "invoke.sh",
-            "status.sh",
-            "view.sh",
-            "dev_sync.sh",
-        ):
-            self.assertIn(wrapper, commands_md, f"Wrapper script {wrapper} missing from docs/commands.md")
-
-        # Every meeting.sh top-level subcommand must appear in docs/commands.md
-        for cmd in sorted(top_cmds):
-            self.assertRegex(
-                commands_md,
-                rf"(meeting\.sh|config\.sh|status\.sh|view\.sh|invoke\.sh)[^\n]*\b{re.escape(cmd)}\b|`{re.escape(cmd)}`",
-                f"Subcommand {cmd!r} missing from docs/commands.md",
-            )
-
-        # Every config subcommand must appear in docs/commands.md
-        for subcmd in sorted(cfg_cmds):
-            self.assertRegex(
-                commands_md,
-                rf"config(\.sh)?\s+{re.escape(subcmd)}\b",
-                f"Config subcommand {subcmd!r} missing from docs/commands.md",
-            )
+        headings = "\n".join(re.findall(r"^#{2,3} .+$", commands_md, re.MULTILINE))
+        documented_top = set(re.findall(r"`meeting\.sh ([\w-]+)`", headings))
+        documented_config = set(re.findall(r"`config(?:\.sh)? ([\w-]+)`", headings))
+        self.assertEqual(documented_top, top_cmds)
+        self.assertEqual(documented_config, cfg_cmds)
 
     def test_tier1_recipes_documented_in_skill_and_command_reference(self) -> None:
         skill_md = (WORKSPACE_ROOT / "roundtable" / "SKILL.md").read_text(encoding="utf-8")
         commands_md = (WORKSPACE_ROOT / "docs" / "commands.md").read_text(encoding="utf-8")
-        for doc in (skill_md, commands_md):
-            self.assertIn("--recipe", doc)
-            for recipe in ("review", "plan", "brainstorm"):
-                self.assertIn(f"`{recipe}`", doc)
+        self.assertIn("--recipe", skill_md)
+        self.assertIn("--recipe", commands_md)
+        self.assertCountEqual(RECIPES, RECIPE_DEFINITIONS.keys())
+
+        recipe_section = skill_md.split("\n### Workflow Recipes\n", 1)[1].split("\n## ", 1)[0]
+        table_rows = re.findall(r"^\|([^|\n]*)\|([^|\n]*)\|", recipe_section, re.MULTILINE)
+        recipe_rows = [(label.strip(), settings) for label, settings in table_rows[2:]]
+        self.assertCountEqual([label for label, _ in recipe_rows], [f"`{name}`" for name in RECIPES])
+        for label, applied_settings in recipe_rows:
+            name = label[1:-1]
+            with self.subTest(recipe=name):
+                expected_settings = [
+                    f"`{key.removeprefix('defaults.')}={value}`"
+                    for key, value in RECIPE_DEFINITIONS[name]["overrides"].items()
+                ]
+                self.assertCountEqual([item.strip() for item in applied_settings.split(",")], expected_settings)
+                self.assertIn(f"`{name}`", commands_md)
+
+    def test_environment_wording_is_posix_neutral(self) -> None:
+        for path in (
+            WORKSPACE_ROOT / "README.md",
+            WORKSPACE_ROOT / "roundtable" / "SKILL.md",
+            WORKSPACE_ROOT / "docs" / "commands.md",
+            SCRIPTS_DIR / "verify_env.sh",
+        ):
+            with self.subTest(path=path.relative_to(WORKSPACE_ROOT)):
+                text = path.read_text(encoding="utf-8").replace("Linux, macOS, or WSL", "")
+                self.assertNotRegex(text, r"(?i)\b(?:Ubuntu|WSL\d*)\b|microsoft-standard")
+
+    def test_verify_env_checks_only_required_tools(self) -> None:
+        script = (SCRIPTS_DIR / "verify_env.sh").read_text(encoding="utf-8")
+        required_tools = re.search(r"^for bin in (.+); do$", script, re.MULTILINE)
+        self.assertIsNotNone(required_tools)
+        self.assertCountEqual(required_tools[1].split(), ['"${SELECTED[@]}"', "git", "bash", "python3"])
+        self.assertNotRegex(script, r"\b(?:flock|timeout|sha256sum)\b")
 
     def test_step_workflow_and_task_contract_are_documented(self) -> None:
         skill_md = (WORKSPACE_ROOT / "roundtable" / "SKILL.md").read_text(encoding="utf-8")

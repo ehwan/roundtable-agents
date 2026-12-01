@@ -52,7 +52,7 @@ If `--mode full` overrides the recipe mode, the commands follow the full workflo
 
 ### `verify_env.sh`
 
-Check WSL tools, CLI capability flags, state directory validity, write access, auth status, and optional live `--smoke` checks for sub-CLIs.
+Check local tools, CLI capability flags, state directory validity, write access, auth status, and optional live `--smoke` checks for sub-CLIs. The check exits early if `python3` on `PATH` is missing or cannot run Python 3.10 or later.
 
 Including AGY under a Codex or Claude host returns `AGY_SUBCLI_NOT_SUPPORTED` before probing any CLI. Start an interactive AGY host to include AGY, or select `codex,claude`. [Provider policy rules](../roundtable/rules/authentication.md#provider-policy-sources)
 
@@ -65,12 +65,12 @@ Including AGY under a Codex or Claude host returns `AGY_SUBCLI_NOT_SUPPORTED` be
 Sample output:
 
 ```text
-=== Roundtable WSL Environment Check ===
+=== Roundtable Environment Check ===
 Skill directory : /path/to/roundtable
 State directory : /home/user/.local/state/roundtable
 User config     : /home/user/.config/roundtable/config.toml
 Host / participants: agy / agy codex claude
-Kernel          : Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
+Kernel          : Linux 6.12.15 x86_64
 
 --- Required Tools ---
   [OK]   agy        -> /home/user/.local/bin/agy
@@ -90,7 +90,7 @@ Kernel          : Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
 2. **First call**: `init` a throwaway `brainstorm` meeting and run `meeting.sh step <ID>` without `--execute`. If `next_turn` names the host (common when AGY hosts), `step --execute` returns `executed: false`. Record the host turn with the `suggested_command` (`record ... --count-call`) first, then step again. Once a sub-CLI is next, run `meeting.sh step <ID> --execute` and confirm `executed: true`, `invocation.ok: true`, and that `status.sh <ID>` shows the recorded statement.
 3. **Resume**: Keep alternating between host turns (recorded from `suggested_command`) and `step --execute` until the same sub-CLI speaks again. Confirm the second call resumes that participant's native CLI session instead of starting a new one, and that no `SESSION_NOT_FOUND` or `needs_recovery` is reported.
 4. **Launch failure**: Wait until `next_turn` names the sub-CLI under test, then point it at a missing binary (for example `ROUNDTABLE_CODEX_BIN=/nonexistent` when Codex is next) and run `step --execute`. Confirm exit 2, `invocation.error_type: CLI_UNAVAILABLE`, a `remediation_hint`, and unchanged call counters. Restore the binary, run `meeting.sh resume <ID>`, and step again. Confirm the turn is recorded exactly once.
-5. **Interrupted call**: These are two separate checks.
+5. **Interrupted call**: Use a fresh disposable meeting or make sure the current meeting has enough calls left for both checks and any intervening turns.
    - **Clean interrupt**: Press Ctrl-C once during a running `step --execute`. The engine handles the interrupt itself. Confirm `status.sh <ID>` shows no current call and the next `step` suggests the normal next action, not `recover`.
    - **Stale call**: Terminate both the host command and the child CLI abruptly (for example `kill -9` both PIDs, or close the terminal) so the `active_call` record is left behind. Confirm `step` reports `executed: false` and suggests `meeting.sh recover <ID>` only after both the child `pid` and the `host_pid` are gone. Before that, it suggests `status.sh <ID>`. Run `recover` and confirm `active_call` is cleared without a duplicate transcript entry.
 6. **Cleanup**: `meeting.sh phase <ID> complete` (or `delete <ID> --user-approved`) the throwaway meeting.
