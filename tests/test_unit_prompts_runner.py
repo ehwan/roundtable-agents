@@ -26,10 +26,12 @@ from roundtable_rt.cli import (  # noqa: E402
     main as cli_main,
 )
 from roundtable_rt.cli_runner import (  # noqa: E402
+    _CODEX_USAGE_SCOPE_CACHE,
     _activity_events,
     _activity_path,
     _extract_json_object,
     build_cli_command,
+    build_cli_environment,
     classify_cli_error,
     detect_codex_default_usage_scope,
     parse_agy_output,
@@ -467,7 +469,64 @@ class CliRunnerUnitTests(HermeticUnitTestCase):
         self.assertEqual(p_claude["usage"]["output_tokens"], 5)
 
         os.environ["ROUNDTABLE_CODEX_USAGE_SCOPE"] = "session_cumulative"
-        self.assertEqual(detect_codex_default_usage_scope("/fake/codex"), "session_cumulative")
+        self.assertEqual(detect_codex_default_usage_scope("/fake/codex", env={}), "session_cumulative")
+
+    def test_build_cli_environment_diagnostic_mode_omits_subcli_markers(self) -> None:
+        self.config_file.parent.mkdir(parents=True, exist_ok=True)
+        self.config_file.write_text('[cli]\ncodex_env = ["RT_DIAG=ok"]\n', encoding="utf-8")
+        os.environ.update({
+            "CLAUDECODE": "1",
+            "CODEX_THREAD_ID": "thr-1",
+            "CODEX_SANDBOX_NETWORK_DISABLED": "1",
+            "ANTIGRAVITY_HOST": "1",
+        })
+        env = build_cli_environment("codex", include_subcli_markers=False)
+        self.assertEqual(env.get("RT_DIAG"), "ok")
+        for marker in (
+            "CLAUDECODE",
+            "CODEX_THREAD_ID",
+            "CODEX_SANDBOX_NETWORK_DISABLED",
+            "ANTIGRAVITY_HOST",
+            "ROUNDTABLE_SUBCLI",
+            "ROUNDTABLE_PARTICIPANT",
+        ):
+            self.assertNotIn(marker, env)
+
+    def test_detect_codex_usage_scope_requires_env_and_isolates_relative_codex_home_by_repo(self) -> None:
+        repo_a = self.tmp / "repo-a"
+        repo_b = self.tmp / "repo-b"
+        repo_a.mkdir()
+        repo_b.mkdir()
+        fake_codex = str(self.fake_bin / "codex")
+        calls: list[dict[str, object]] = []
+
+        def fake_run(argv: list[str], *, timeout: float, **kwargs: object) -> mock.Mock:
+            calls.append({"argv": argv, "cwd": kwargs.get("cwd"), "env": kwargs.get("env")})
+            cwd = str(kwargs.get("cwd") or "")
+            version = b"codex-cli 0.172.0\n" if cwd == str(repo_a) else b"codex-cli 0.160.0\n"
+            return mock.Mock(returncode=0, stdout=version, stderr=b"")
+
+        with self.assertRaises(TypeError):
+            detect_codex_default_usage_scope(fake_codex)  # type: ignore[call-arg]
+
+        with (
+            mock.patch.dict(_CODEX_USAGE_SCOPE_CACHE, {}, clear=True),
+            mock.patch("roundtable_rt.cli_runner.run_contained", side_effect=fake_run),
+        ):
+            rel_env = {"CODEX_HOME": "./relative-codex"}
+            self.assertEqual(detect_codex_default_usage_scope(fake_codex, repo_a, env=rel_env), "session_cumulative")
+            self.assertEqual(detect_codex_default_usage_scope(fake_codex, repo_b, env=rel_env), "per_call")
+            # Second call in repo_a hits the repo-specific cache entry.
+            self.assertEqual(detect_codex_default_usage_scope(fake_codex, repo_a, env=rel_env), "session_cumulative")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0]["cwd"], str(repo_a))
+            self.assertEqual(calls[1]["cwd"], str(repo_b))
+
+            # Absolute CODEX_HOME shares cache across repo roots.
+            abs_env = {"CODEX_HOME": str(self.tmp / "abs-codex")}
+            self.assertEqual(detect_codex_default_usage_scope(fake_codex, repo_a, env=abs_env), "session_cumulative")
+            self.assertEqual(detect_codex_default_usage_scope(fake_codex, repo_b, env=abs_env), "session_cumulative")
+            self.assertEqual(len(calls), 3)
 
     def test_run_sub_cli_reports_unconfirmed_spawn_and_cleans_temp_file(self) -> None:
         on_spawn = mock.Mock()

@@ -248,7 +248,7 @@ Sample output:
   "cli_api": 1,
   "state_schema": { "min": 2, "max": 2 },
   "speech_act_schema": 1,
-  "features": ["thin-skill", "immutable-zipapp", "capabilities-v1", "runtime-driven-step", "state-schema-gate", "self-verify", "self-rollback", "recipes-tier1", "agy-subcli-parity"],
+  "features": ["thin-skill", "immutable-zipapp", "capabilities-v1", "runtime-driven-step", "state-schema-gate", "self-verify", "self-rollback", "recipes-tier1", "agy-subcli-parity", "per-cli-environment"],
   "is_zipapp": true
 }
 ```
@@ -309,7 +309,7 @@ Project-local state supports discussion, planning, review, and full meetings. `.
 
 ### Per-CLI environment settings
 
-Set `cli.agy_env`, `cli.codex_env`, or `cli.claude_env` in the Roundtable user config at `~/.config/roundtable/config.toml`. Each list contains literal `NAME=value` strings. Roundtable overlays them on the inherited environment for that CLI's subprocess. The interactive host and commands started outside Roundtable keep their own environment.
+Set `cli.agy_env`, `cli.codex_env`, or `cli.claude_env` in the Roundtable user config at `~/.config/roundtable/config.toml`. Each list contains literal `NAME=value` strings (Roundtable passes values as-is without `~` or shell expansion). Roundtable overlays them on the inherited environment for that CLI's subprocess. The interactive host and commands started outside Roundtable keep their own environment.
 
 ```toml
 [cli]

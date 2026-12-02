@@ -104,7 +104,7 @@ def resolve_cli_binary(participant: str, *, repo_root: str | Path | None = None)
     return resolve_safe_executable(participant, repo_root=repo_root)
 
 
-def build_cli_environment(participant: str) -> dict[str, str]:
+def build_cli_environment(participant: str, *, include_subcli_markers: bool = True) -> dict[str, str]:
     """Prepare an isolated child environment with the user's per-CLI overrides."""
     env = {
         key: value
@@ -112,8 +112,9 @@ def build_cli_environment(participant: str) -> dict[str, str]:
         if key not in CLI_HOST_ENV_NAMES and not key.startswith(CLI_HOST_ENV_PREFIXES)
     }
     env.update(get_configured_cli_environment(participant))
-    env["ROUNDTABLE_SUBCLI"] = "1"
-    env["ROUNDTABLE_PARTICIPANT"] = participant
+    if include_subcli_markers:
+        env["ROUNDTABLE_SUBCLI"] = "1"
+        env["ROUNDTABLE_PARTICIPANT"] = participant
     if IS_WINDOWS:
         # Stop cmd.exe/SearchPath from resolving bare commands in the repository cwd (INV-1).
         guard = "NoDefaultCurrentDirectoryInExePath"
@@ -632,7 +633,7 @@ _CODEX_USAGE_SCOPE_CACHE: dict[tuple[str, str | None], str] = {}
 
 
 def detect_codex_default_usage_scope(
-    binary: str, repo_root: str | Path | None = None, *, env: dict[str, str] | None = None
+    binary: str, repo_root: str | Path | None = None, *, env: dict[str, str]
 ) -> str:
     """Detect whether the resolved Codex binary emits session-cumulative turn.completed usage.
 
@@ -644,7 +645,13 @@ def detect_codex_default_usage_scope(
     if configured_override in ("per_call", "session_cumulative"):
         return configured_override
     # The standalone launcher can load a different Codex installation from each CODEX_HOME.
-    cache_key = (binary, (os.environ if env is None else env).get("CODEX_HOME"))
+    codex_home = env.get("CODEX_HOME")
+    if codex_home and not Path(codex_home).is_absolute():
+        base_dir = Path(repo_root) if repo_root is not None else Path.cwd()
+        cache_home: str | None = str((base_dir / codex_home).resolve())
+    else:
+        cache_home = codex_home
+    cache_key = (binary, cache_home)
     cached = _CODEX_USAGE_SCOPE_CACHE.get(cache_key)
     if cached:
         return cached
@@ -661,7 +668,12 @@ def detect_codex_default_usage_scope(
         if IS_WINDOWS and Path(argv[0]).suffix.lower() in (".cmd", ".bat"):
             # Never run an unrecognised batch wrapper just to sniff a version string.
             raise ValueError("batch launcher")
-        proc = run_contained(argv, timeout=3, env=env)
+        proc = run_contained(
+            argv,
+            timeout=3,
+            env=env,
+            cwd=str(repo_root) if repo_root is not None else None,
+        )
         ver_out = (proc.stdout + b"\n" + proc.stderr).decode("utf-8", errors="replace").lower()
         m = re.search(r"codex-cli\s+(\d+)\.(\d+)\.(\d+)", ver_out)
         if proc.returncode == 0 and m:

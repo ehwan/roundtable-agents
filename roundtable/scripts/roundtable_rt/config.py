@@ -1496,8 +1496,9 @@ def validate_config_dict(
             continue
         if is_repo_config:
             if opt.repo_policy == "forbidden":
+                target = "user config or env" if opt.env_var else "user config"
                 errors.append(
-                    f"{key}: forbidden in repository config ({REPO_CONFIG_FILENAME}); use user config instead"
+                    f"{key}: forbidden in repository config ({REPO_CONFIG_FILENAME}); set in {target} instead"
                 )
                 continue
             if opt.repo_policy == "trusted_only" and not trust_repo_config:

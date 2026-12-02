@@ -491,17 +491,18 @@ class RoundtableConfigTests(unittest.TestCase):
         )
 
         # 1) Trust policy matrix: forbidden keys fail even with trust_repo_config=True
-        for forbidden_key, sample_val in (
-            ("storage.state_dir", "/tmp/evil"),
-            ("cli.codex_bin", "/tmp/evil"),
-            ("cli.claude_bin", "/tmp/evil"),
-            ("cli.codex_usage_scope", "per_call"),
-            ("cli.agy_env", ["TZ=UTC"]),
-            ("cli.codex_env", ["CODEX_HOME=/tmp/codex"]),
-            ("cli.claude_env", ["CLAUDE_CONFIG_DIR=/tmp/claude"]),
+        for forbidden_key, sample_val, expected_hint in (
+            ("storage.state_dir", "/tmp/evil", "set in user config or env instead"),
+            ("cli.codex_bin", "/tmp/evil", "set in user config or env instead"),
+            ("cli.claude_bin", "/tmp/evil", "set in user config or env instead"),
+            ("cli.codex_usage_scope", "per_call", "set in user config or env instead"),
+            ("cli.agy_env", ["TZ=UTC"], "set in user config instead"),
+            ("cli.codex_env", ["CODEX_HOME=/tmp/codex"], "set in user config instead"),
+            ("cli.claude_env", ["CLAUDE_CONFIG_DIR=/tmp/claude"], "set in user config instead"),
         ):
             _, errs = validate_config_dict({forbidden_key: sample_val}, is_repo_config=True, trust_repo_config=True)
             self.assertTrue(any(forbidden_key in e for e in errs), f"{forbidden_key} must stay forbidden even when trusted")
+            self.assertTrue(any(expected_hint in e for e in errs), f"{forbidden_key} error should include {expected_hint!r}: {errs}")
 
         # 2) trusted_only blocked untrusted, allowed trusted
         for key, val in (

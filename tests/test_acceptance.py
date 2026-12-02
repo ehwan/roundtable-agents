@@ -2920,5 +2920,67 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertIn("RECURSIVE_INVOCATION_FORBIDDEN", stderr)
         self.assertEqual(probe_log.read_text(), "")
 
+    @unittest.skipIf(IS_WINDOWS, POSIX_ONLY_REASON)
+    def test_verify_env_diagnostic_host_markers_claude_history_and_relative_state_dir(self) -> None:
+        probe_log = self.log_dir / "verify-env-guards.txt"
+        env = self.env.copy()
+        for cli in ("agy", "codex", "claude"):
+            stub = self.bin_dir / f"{cli}-guard"
+            stub.write_text(
+                '#!/usr/bin/env bash\n'
+                'printf "%s %s | claudecode=%s | antigravity=%s | subcli=%s\\n" '
+                f'{shlex.quote(cli)} "$*" "${{CLAUDECODE:-}}" "${{ANTIGRAVITY_TEST:-}}" "${{ROUNDTABLE_SUBCLI:-}}" '
+                '>> "$RT_VERIFY_PROBES"\n'
+                f'printf "mock %s\\n" {shlex.quote(cli)}\n'
+            )
+            stub.chmod(0o755)
+            env[f"ROUNDTABLE_{cli.upper()}_BIN"] = str(stub)
+        verify = str(SKILL_SRC / "scripts/verify_env.sh")
+        cfg_path = self.tmp / "verify-guards.toml"
+        base_env = dict(
+            env,
+            **home_env(str(self.tmp / "verify-guards-home")),
+            PATH=f"{self.bin_dir}{os.pathsep}{self.env.get('PATH', os.defpath)}",
+            RT_VERIFY_PROBES=str(probe_log),
+            ROUNDTABLE_CONFIG=str(cfg_path),
+            CLAUDECODE="host-marker",
+            ANTIGRAVITY_TEST="host-agy",
+        )
+        Path(base_env["HOME"]).mkdir(parents=True, exist_ok=True)
+
+        # 1) Sub-CLI diagnostics strip host markers without setting ROUNDTABLE_SUBCLI;
+        #    configured CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 triggers [WARN], and ~ CODEX_HOME warns & skips probe.
+        cfg_path.write_text(
+            '[cli]\n'
+            'codex_env = ["CODEX_HOME=~/codex-alt"]\n'
+            'claude_env = ["CLAUDE_CODE_SKIP_PROMPT_HISTORY=1"]\n',
+            encoding="utf-8",
+        )
+        probe_log.write_text("")
+        _, stdout, _ = self._run(
+            verify, ["--host", "agy", "--participants", "agy,codex,claude", "--no-auth"], env=base_env,
+        )
+        probes = probe_log.read_text().splitlines()
+        self.assertIn("agy --version | claudecode=host-marker | antigravity=host-agy | subcli=", probes)
+        self.assertIn("codex --version | claudecode= | antigravity= | subcli=", probes)
+        self.assertIn("claude --version | claudecode= | antigravity= | subcli=", probes)
+        self.assertIn("[WARN] CLAUDE_CODE_SKIP_PROMPT_HISTORY is set", stdout)
+        self.assertIn("[WARN] codex state: configured CODEX_HOME='~/codex-alt' is not an absolute path", stdout)
+        self.assertNotIn("[OK]   codex state:", stdout)
+
+        # 2) Inherited CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 cleared via empty override in cli.claude_env reports [OK].
+        cfg_path.write_text(
+            '[cli]\n'
+            'claude_env = ["CLAUDE_CODE_SKIP_PROMPT_HISTORY="]\n',
+            encoding="utf-8",
+        )
+        probe_log.write_text("")
+        _, stdout, _ = self._run(
+            verify,
+            ["--host", "agy", "--participants", "agy,claude", "--no-auth"],
+            env=dict(base_env, CLAUDE_CODE_SKIP_PROMPT_HISTORY="1"),
+        )
+        self.assertIn("[OK]   CLAUDE_CODE_SKIP_PROMPT_HISTORY is unset", stdout)
+
 if __name__ == "__main__":
     unittest.main()
