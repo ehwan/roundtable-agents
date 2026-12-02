@@ -37,24 +37,37 @@ Git is required for Git repository meetings, snapshot verification, and diff-bas
 
 ### Example in Action
 
-With the skill installed globally, open Codex in any project to try a discussion-only roundtable.
-
-**Prompt**
+With the skill installed globally, open Antigravity, Codex, or Claude Code in any project and run a short brainstorm. Use `$roundtable` in Codex.
 
 ```text
-$roundtable Discuss what would make a good one-line GitHub description for this project.
-Use discussion mode.
+/roundtable brainstorm Monorepo or separate repos for a five-person team? Recommend one.
 ```
 
-**Example output**
+<img src="docs/assets/screenshot-antigravity-cli.png" alt="Antigravity CLI running the prompt. Claude and Codex each take a turn, and all three participants converge in four discussion turns.">
+
+<details>
+<summary>The same prompt in Claude Code (CLI and desktop app)</summary>
+
+<img src="docs/assets/screenshot-claude-code-cli.png" alt="Claude Code CLI running the same prompt and reporting that Claude and Codex converged on a monorepo.">
+<img src="docs/assets/screenshot-claude-code-desktop.png" alt="Claude Code desktop app running the same prompt and listing why a monorepo works for five people.">
+
+</details>
+
+**Example output** (excerpt of the meeting record)
 
 ```text
-Codex   PROPOSE    Lead with the workflow or name Antigravity, Codex, and
-                   Claude Code. The workflow shows who implements and reviews.
-Claude  CONSENSUS  Describe the workflow in one sentence so readers immediately
-                   understand the discuss, implement, and review loop.
-Codex   DECISION   Run a local roundtable where AI coding agents discuss a
-                   change before one implements it and another reviews it.
+Antigravity  PROPOSE    Recommend a lightweight monorepo by default for a
+                        5-person team; compare polyrepo and hybrid.
+Claude       AGREE      I agree with a lightweight monorepo as the default.
+                        I add the guardrails that keep it working, the
+                        specific triggers for splitting, and the point that
+                        this choice is cheap to reverse.
+Codex        AGREE      Start with a lightweight monorepo for one shared
+                        product and split components that need separate
+                        access or ownership.
+Antigravity  CONSENSUS  Converged on lightweight monorepo by default,
+                        incorporating hard ACL gate, affected-dependent CI,
+                        and in-repo semver refinement.
 ```
 
 ## Commands
@@ -124,12 +137,6 @@ Claude       APPROVE          Reviewed and approved snapshot f4b3d79c01e2a655.
 - [Skill guide and installation](roundtable/SKILL.md)
 - [Commands, sample output, and profiles](docs/commands.md)
 - [Commented configuration template](roundtable/templates/config.toml)
-- [Contributor guidelines](AGENT.md)
-
-Run the automated tests from the checkout:
-
-```bash
-PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
-```
+- [Contributor guidelines and test command](AGENT.md)
 
 *Note: Following Google's December 1, 2026 Antigravity policy update explicitly permitting unmodified `agy` headless/subagent invocation from another harness, Antigravity participates on equal footing with Codex and Claude Code. [Google Antigravity Terms, Section 6](https://antigravity.google/terms) · [Provider policy rules](roundtable/rules/authentication.md#provider-policy-sources)*
