@@ -51,8 +51,10 @@ from .constants import (
 from .engine_state import _load_state, _save_state, work_root  # noqa: F401  (re-export)
 from .engine_step import (  # noqa: F401  (re-export)
     _active_call_is_stale,
+    _awaiting_implementation_approval,
     _build_closing_recommendation,
     _closing_commands,
+    _decision_suggested_command,
     _discussion_convergence,
     _read_consistent_view,
     _step_sub_cli_turn,
@@ -1096,7 +1098,12 @@ def record_decision(
         state["last_seq"] = committed["seq"]
         _apply_speech_act_effects(session_id, state, committed)
         _save_state(session_id, state)
-        return {"entry": committed, "decision": state["decision"]}
+        return {
+            "entry": committed,
+            "decision": state["decision"],
+            "awaiting_user_approval": _awaiting_implementation_approval(state),
+            "suggested_command": _decision_suggested_command(session_id, state),
+        }
 
 
 def _build_sanitized_test_env() -> dict[str, str]:
@@ -2987,6 +2994,7 @@ def step_session(
         "phase": st["phase"],
         "status": st["status"],
         "next_turn": st["next_turn"] or {},
+        "awaiting_user_approval": bool(st.get("awaiting_user_approval", False)),
         "suggested_command": _suggest_command(session_id, st),
         "executed": executed_turn is not None,
         "executed_turn": executed_turn,
@@ -3003,4 +3011,5 @@ def get_status(session_id: str) -> dict[str, Any]:
     nxt = compute_next_turn(state, transcript)
     status = build_readonly_status(session_id, next_turn_info=nxt, state=state, transcript=transcript)
     status["target_snapshot_id"] = (state.get("review") or {}).get("target_snapshot_id")
+    status["awaiting_user_approval"] = _awaiting_implementation_approval(state)
     return status

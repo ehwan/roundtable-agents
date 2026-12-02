@@ -44,7 +44,7 @@ The object also carries `template_sections` (the closing summary or decision out
 | `plan` | `chosen_option`, `rationale`, `scope`, `allowed_paths`, `acceptance_criteria` | `roundtable decide` with `--by`, `--decision-id`, `--chosen`, `--rationale`, `--scope`, `--allowed-path`, `--criteria`, then `roundtable phase <ID> complete` |
 | `review` | `verdict`, `snapshot_id`, `findings`, `unverified_scope` | Metadata only. No closing recommendation is produced, even when `--mode discuss` overrides the recipe mode. Review sessions close through `record-review` outside the `discuss` phase. |
 
-If `--mode full` overrides the recipe mode, the commands follow the full workflow instead: `decide` with `--implementer`/`--reviewer`, then `phase <ID> implement --user-approved`. Follow `handoff_hint` to carry the result into the next meeting.
+If `--mode full` overrides the recipe mode, record `decide` with `--implementer`/`--reviewer` first, then obtain explicit user approval (recorded as `USER_INPUT` after `decide`) before running `phase <ID> implement --user-approved --approval-ref <USER_INPUT_SEQ>`. Once an unapproved full-mode decision is recorded, `step` suppresses `closing_recommendation` so it does not suggest re-deciding (and sets `awaiting_user_approval: true` while ready for user approval). Follow `handoff_hint` to carry a completed read-only result into the next meeting.
 
 ---
 
@@ -108,7 +108,10 @@ Use `"$HOME/.local/bin/roundtable"` when the shell's `PATH` omits the launcher. 
 5. **Interrupted call**: Use a fresh disposable meeting or make sure the current meeting has enough calls left for both checks and any intervening turns.
    - **Clean interrupt**: Press Ctrl-C once during a running `step --execute`. The engine handles the interrupt itself. Confirm `roundtable status <ID>` shows no current call and the next `step` suggests the normal next action, not `recover`.
    - **Stale call**: Terminate both the host command and the child CLI abruptly (for example `kill -9` both PIDs, or close the terminal) so the `active_call` record is left behind. Confirm `step` reports `executed: false` and suggests `roundtable recover <ID>` only after both the child `pid` and the `host_pid` are gone. Before that, it suggests `roundtable status <ID>`. Run `recover` and confirm `active_call` is cleared without a duplicate transcript entry.
-6. **Cleanup**: `roundtable phase <ID> complete` (or `delete <ID> --user-approved`) the throwaway meeting.
+6. **Multi-turn approval continuity**:
+   - **Active `full` meeting**: Record a `DECISION`, present the approval prompt naming the session ID and next `roundtable phase <ID> implement --user-approved --approval-ref <USER_INPUT_SEQ>` command, then reply with a plain approval (without the skill name) — and on Codex, also test replying with `$roundtable`. Confirm the host records `USER_INPUT`, enters `phase implement`, runs `run-test`, and reaches independent review in the same session rather than editing solo.
+   - **Read-only recipe handoff**: Complete a `plan` or `brainstorm` meeting, then approve proceeding with the proposal. Confirm the host starts a new `full`-mode (or `--recipe plan`) Roundtable meeting seeded with the approved scope rather than bypassing Roundtable.
+7. **Cleanup**: `roundtable phase <ID> complete` (or `delete <ID> --user-approved`) the throwaway meeting.
 
 ### Install from source
 
@@ -685,6 +688,8 @@ When a CLI fails before its process starts (missing binary, bad interpreter, san
 
 While a call is recorded in `active_call`, `step --execute` never starts a second call and reports `executed: false`. If the call's process or owning host is still alive, `suggested_command` is `roundtable status <ID>`. If the child pid is dead and its `host_pid` is missing, dead, or the current process, the call is stale and `suggested_command` is `roundtable recover <ID>`.
 
+When an active `full`-mode meeting has an unapproved `DECISION` (with an active `implementer`, no unresolved `BLOCK`, and no newer priority-1 `USER_DIRECTIVE`), `step` reports `awaiting_user_approval: true`, routes `next_turn` to `user`, skips participant execution on `--execute` (`executed: false`), and sets `suggested_command` to `roundtable phase <ID> implement --user-approved --approval-ref <USER_INPUT_SEQ>`.
+
 For recipe meetings in `discuss`, `closing_recommendation` reports wrap-up guidance; see [Recipe closing guidance](#recipe-closing-guidance). To check these boundaries on a real host, follow the [real-host smoke checklist](#real-host-smoke-checklist).
 
 An inspection can include the following fields.
@@ -694,6 +699,7 @@ An inspection can include the following fields.
   "session_id": "RT-20261130-101012-a8c4",
   "phase": "discuss",
   "status": "active",
+  "awaiting_user_approval": false,
   "suggested_command": "roundtable invoke RT-20261130-101012-a8c4 --participant claude --role participant --mode read-only",
   "executed": false,
   "executed_turn": null,
@@ -772,7 +778,9 @@ Sample output (`decide`, excerpt):
     "reviewer": "claude",
     "allowed_paths": ["src/middleware/", "tests/"],
     "recorded_seq": 6
-  }
+  },
+  "awaiting_user_approval": true,
+  "suggested_command": "roundtable phase RT-20261130-101012-a8c4 implement --user-approved --approval-ref <USER_INPUT_SEQ>"
 }
 ```
 

@@ -264,6 +264,156 @@ class EngineUnitTests(HermeticUnitTestCase):
         self.assertIn("snapshot", step_impl["suggested_command"])
         self.assertIn("post_impl", step_impl["suggested_command"])
 
+    def test_awaiting_user_approval_halts_step_execute_and_respects_precedence(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "await-approval-repo")
+        sid = init_session(repo=str(repo), title="Approval", agenda="Hold for approval")["session_id"]
+        expected_cmd = f"roundtable phase {sid} implement --user-approved --approval-ref <USER_INPUT_SEQ>"
+
+        dec_res = record_decision(
+            sid, "agy", "D-1", "Opt A", "Evidence", "src/",
+            implementer="codex", reviewer="claude", allowed_paths=["src/"],
+        )
+        self.assertTrue(dec_res["awaiting_user_approval"])
+        self.assertEqual(dec_res["suggested_command"], expected_cmd)
+
+        # Even if discussion_calls reached cap, step --execute waits for user approval instead of calling a sub-CLI.
+        st = read_json(state_path(sid))
+        st["usage"]["discussion_calls_attempted"] = int(st["limits"]["max_discussion_calls"])
+        atomic_write_json(state_path(sid), st)
+        with mock.patch("roundtable_rt.engine.run_sub_cli") as runner:
+            res = step_session(sid, execute=True)
+        runner.assert_not_called()
+        self.assertFalse(res["executed"])
+        self.assertTrue(res["awaiting_user_approval"])
+        self.assertEqual(res["next_turn"]["next_speaker"], "user")
+        self.assertEqual(res["suggested_command"], expected_cmd)
+
+        # Restore discussion_calls so normal precedence checks apply cleanly.
+        st = read_json(state_path(sid))
+        st["usage"]["discussion_calls_attempted"] = 1
+        atomic_write_json(state_path(sid), st)
+
+        # Unresolved BLOCK takes precedence over awaiting_user_approval.
+        blk_seq = record_entry(
+            sid, "claude", "participant", "BLOCK", "Hold", "Need fix", block_reason="risk", unblock_condition="fix",
+        )["entry"]["seq"]
+        blocked_step = self._step_readonly(sid)
+        self.assertFalse(blocked_step["awaiting_user_approval"])
+        self.assertEqual(blocked_step["next_turn"]["next_speaker"], "agy")
+        unblock_issue(sid, blk_seq, "agy", "fixed")
+        self.assertTrue(self._step_readonly(sid)["awaiting_user_approval"])
+
+        # Post-decision priority-1 USER_DIRECTIVE takes precedence in both discuss and decide phases.
+        record_entry(sid, "user", "user", "USER_INPUT", "Question", "Re-check edge case", target="claude")
+        directed_step = self._step_readonly(sid)
+        self.assertFalse(directed_step["awaiting_user_approval"])
+        self.assertEqual(directed_step["next_turn"]["next_speaker"], "claude")
+        record_entry(sid, "claude", "participant", "AGREE", "Checked", "Edge case covered")
+        self.assertTrue(self._step_readonly(sid)["awaiting_user_approval"])
+
+        transition_phase(sid, "decide")
+        self.assertTrue(self._step_readonly(sid)["awaiting_user_approval"])
+        record_entry(sid, "user", "user", "USER_INPUT", "Clarify", "Ask claude in decide", target="claude")
+        decide_dir_step = self._step_readonly(sid)
+        self.assertFalse(decide_dir_step["awaiting_user_approval"])
+        self.assertEqual(decide_dir_step["next_turn"]["next_speaker"], "claude")
+        record_entry(sid, "claude", "participant", "AGREE", "Clarified", "Done")
+        self.assertTrue(self._step_readonly(sid)["awaiting_user_approval"])
+        transition_phase(sid, "discuss")
+
+        # Total call budget exhaustion and stale active_call both outrank awaiting_user_approval.
+        st = read_json(state_path(sid))
+        orig_cap = st["limits"]["max_total_calls"]
+        st["usage"]["total_calls_attempted"] = orig_cap
+        atomic_write_json(state_path(sid), st)
+        budget_step = self._step_readonly(sid)
+        self.assertFalse(budget_step["awaiting_user_approval"])
+        self.assertEqual(budget_step["suggested_command"], f"roundtable status {sid}")
+        st["usage"]["total_calls_attempted"] = 1
+        st["active_call"] = {"invocation_id": "inv-stale", "participant": "codex", "pid": None, "host_pid": None}
+        atomic_write_json(state_path(sid), st)
+        stale_step = self._step_readonly(sid)
+        self.assertFalse(stale_step["awaiting_user_approval"])
+        self.assertEqual(stale_step["suggested_command"], f"roundtable recover {sid}")
+        st["active_call"] = None
+        atomic_write_json(state_path(sid), st)
+
+        # Plain user approval USER_INPUT keeps awaiting_user_approval=True until phase implement is executed.
+        approval_seq = record_entry(sid, "user", "user", "USER_INPUT", "Approve", "Proceed")["entry"]["seq"]
+        self.assertTrue(self._step_readonly(sid)["awaiting_user_approval"])
+        transition_phase(sid, "implement", user_approved=True, approval_ref=approval_seq)
+        impl_step = self._step_readonly(sid)
+        self.assertFalse(impl_step["awaiting_user_approval"])
+        self.assertEqual(impl_step["next_turn"]["next_speaker"], "codex")
+
+        # After REDESIGN -> discuss, prior review history lacks rework_pending, so neither D-1 nor D-2
+        # suggests an unauthorized phase implement transition.
+        snap = snapshot_action(sid, kind="post_impl")["snapshot"]["snapshot_id"]
+        transition_phase(sid, "review")
+        record_review(sid, "claude", "REDESIGN", snap, "high", "Redesign", "Change approach")
+        transition_phase(sid, "discuss")
+        redesign_step = self._step_readonly(sid)
+        self.assertFalse(redesign_step["awaiting_user_approval"])
+        self.assertNotEqual(redesign_step["next_turn"]["next_speaker"], "user")
+        dec2 = record_decision(
+            sid, "agy", "D-2", "Opt B", "Updated", "src/",
+            implementer="codex", reviewer="claude", allowed_paths=["src/"],
+        )
+        self.assertFalse(dec2["awaiting_user_approval"])
+        self.assertIsNone(dec2["suggested_command"])
+        d2_step = self._step_readonly(sid)
+        self.assertFalse(d2_step["awaiting_user_approval"])
+        self.assertNotIn("phase " + sid + " implement", d2_step["suggested_command"] or "")
+        d2_approval = record_entry(sid, "user", "user", "USER_INPUT", "Approve D-2", "Go ahead")["entry"]["seq"]
+        with self.assertRaises(RuntimeError) as ctx_rework:
+            transition_phase(sid, "implement", user_approved=True, approval_ref=d2_approval)
+        self.assertIn("REWORK_NOT_AUTHORIZED", str(ctx_rework.exception))
+
+        # Full-mode recipe override suppresses closing_recommendation after decide (even with intact convergence
+        # or exhausted total_calls budget) and requires post-decide approval.
+        full_plan_repo = init_hermetic_git_repo(self.tmp / "full-plan-repo")
+        fsid = init_session(
+            repo=str(full_plan_repo), title="FullPlan", agenda="Plan and build", recipe="plan", mode="full",
+        )["session_id"]
+        pre_user_seq = record_entry(fsid, "user", "user", "USER_INPUT", "Early ok", "Proceed")["entry"]["seq"]
+        self._converge(fsid)
+        pre_step = self._step_readonly(fsid)
+        self.assertFalse(pre_step["awaiting_user_approval"])
+        self.assertEqual(pre_step["closing_recommendation"]["stage"], "ready_to_close")
+        fdec = record_decision(
+            fsid, "agy", "FP-1", "Build A", "Why", "src/",
+            implementer="codex", reviewer="claude", allowed_paths=["src/"],
+        )
+        self.assertTrue(fdec["awaiting_user_approval"])
+        post_step = self._step_readonly(fsid)
+        self.assertTrue(post_step["awaiting_user_approval"])
+        self.assertIsNone(post_step["closing_recommendation"])
+        self.assertEqual(
+            post_step["suggested_command"],
+            f"roundtable phase {fsid} implement --user-approved --approval-ref <USER_INPUT_SEQ>",
+        )
+        fst = read_json(state_path(fsid))
+        fst["usage"]["total_calls_attempted"] = int(fst["limits"]["max_total_calls"])
+        atomic_write_json(state_path(fsid), fst)
+        exhausted_step = self._step_readonly(fsid)
+        self.assertFalse(exhausted_step["awaiting_user_approval"])
+        self.assertEqual(exhausted_step["suggested_command"], f"roundtable status {fsid}")
+        self.assertIsNone(exhausted_step["closing_recommendation"])
+        fst["usage"]["total_calls_attempted"] = 1
+        atomic_write_json(state_path(fsid), fst)
+        with self.assertRaises(RuntimeError) as ctx_stale:
+            transition_phase(fsid, "implement", user_approved=True, approval_ref=pre_user_seq)
+        self.assertIn("STALE_APPROVAL_REF", str(ctx_stale.exception))
+        post_user_seq = record_entry(fsid, "user", "user", "USER_INPUT", "Approve FP-1", "Go")["entry"]["seq"]
+        transition_phase(fsid, "implement", user_approved=True, approval_ref=post_user_seq)
+
+        # Plan-mode decisions are not awaiting implementation approval and suggest phase complete instead.
+        plan_repo = init_hermetic_git_repo(self.tmp / "plan-decide-repo")
+        psid = init_session(repo=str(plan_repo), title="Plan", agenda="Design", recipe="plan")["session_id"]
+        pdec = record_decision(psid, "agy", "P-1", "Design A", "Why", "src/", implementer=None, reviewer=None, allowed_paths=["src/"])
+        self.assertFalse(pdec["awaiting_user_approval"])
+        self.assertEqual(pdec["suggested_command"], f"roundtable phase {psid} complete --reason '<REASON>'")
+
     def _converge(self, sid: str, reply_to: dict[str, int] | None = None) -> None:
         for speaker in ("agy", "codex", "claude"):
             record_entry(

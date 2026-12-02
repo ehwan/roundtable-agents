@@ -106,6 +106,7 @@ class RoundtableSkillContractTests(unittest.TestCase):
             "--task",
             "#seq",
             "executed_turn",
+            "awaiting_user_approval",
             "suggested_command",
             "<VERDICT>",
             "invocation.error_type",
@@ -143,6 +144,29 @@ class RoundtableSkillContractTests(unittest.TestCase):
         ):
             with self.subTest(token=token):
                 self.assertIn(token, setup_section)
+
+    def test_skill_multi_turn_approval_continuity_contract(self) -> None:
+        skill_md = (WORKSPACE_ROOT / "roundtable" / "SKILL.md").read_text(encoding="utf-8")
+        frontmatter = skill_md.split("---", 2)[1]
+        self.assertIn("approves", frontmatter)
+        self.assertIn("in this conversation", frontmatter)
+
+        decide_section = skill_md.split("### 3. Decide, Implement, Test, and Independently Review", 1)[1].split(
+            "### 4.", 1
+        )[0]
+        for token in (
+            "awaiting_user_approval",
+            "suggested_command",
+            "--approval-ref <USER_INPUT_SEQ>",
+            "$roundtable",
+            "--mode full",
+        ):
+            with self.subTest(section="decide_implement", token=token):
+                self.assertIn(token, decide_section)
+
+        consensus_md = (WORKSPACE_ROOT / "roundtable" / "rules" / "consensus.md").read_text(encoding="utf-8")
+        self.assertIn("--approval-ref", consensus_md)
+        self.assertIn("editing files solo", consensus_md)
 
 
 if __name__ == "__main__":

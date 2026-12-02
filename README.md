@@ -79,7 +79,7 @@ Choose which CLI to open as the interactive host. The host participates in discu
 | Interactive host | Available meeting rosters | Invoke |
 | --- | --- | --- |
 | Antigravity (`agy`) | Antigravity, Codex, and Claude, or any two including Antigravity | `/roundtable`. Run `/skills reload` or start a new conversation if the skill is missing. |
-| Codex (`codex`) | Antigravity, Codex, and Claude, or any two including Codex | `$roundtable`. Restart Codex if the skill is missing. |
+| Codex (`codex`) | Antigravity, Codex, and Claude, or any two including Codex | `$roundtable`. Restart Codex if the skill is missing. Include `$roundtable` again when replying to an approval prompt so Codex keeps the skill active across turns. |
 | Claude Code (`claude`) | Antigravity, Codex, and Claude, or any two including Claude | `/roundtable`. Open a new session and check project trust if the skill is missing. |
 
 Every seated agent can host, participate as a sub-CLI, moderate, implement, or review. The moderator defaults to the host and can be assigned to another participant. Each change gets one writer and a different reviewer.

@@ -5,7 +5,9 @@ description: >-
   AGY, Codex CLI, or Claude Code CLI hosts two or three participants for dynamic
   discussion, moderation, single-writer implementation, and independent snapshot review.
   Use when the user invokes roundtable or asks to discuss, decide, implement, and
-  independently review a repository change in an isolated meeting session.
+  independently review a repository change in an isolated meeting session. Also use when
+  the user approves, answers, or follows up on an active Roundtable meeting or a
+  Roundtable-generated plan, decision, or review in this conversation.
 ---
 
 # Roundtable Multi-Agent Skill
@@ -80,10 +82,10 @@ Invoke a built-in Tier 1 recipe directly after the skill name (`/roundtable <rec
 **Recipe closing.** In the `discuss` phase of a `brainstorm` or `plan` meeting, `step` returns a read-only `closing_recommendation` (`null` when there is nothing to report). The `review` recipe never returns one, even with `--mode discuss`. Act on its `stage`:
 
 - `wrap_up_soon`: a budget reached 80%. Steer remaining turns toward the `template_sections`.
-- `ready_to_close` (`should_close: true`): participants converged, the discussion stalled, or a budget ran out. With the user's agreement, run `suggested_closing_commands`: `brainstorm` writes a `summary` covering `options`, `trade_offs`, `priorities`, and `validation_questions`, then completes; `plan` records a `decide` with scope, `--allowed-path`, and `--criteria`, then completes. If `--mode full` overrode the recipe, the commands lead into `decide` and `phase implement --user-approved` instead.
+- `ready_to_close` (`should_close: true`): participants converged, the discussion stalled, or a budget ran out. With the user's agreement, run `suggested_closing_commands`: `brainstorm` writes a `summary` covering `options`, `trade_offs`, `priorities`, and `validation_questions`, then completes; `plan` records a `decide` with scope, `--allowed-path`, and `--criteria`, then completes. If `--mode full` overrode the recipe, record `decide` first (without pre-recording implementation approval), then request explicit user approval recorded as `USER_INPUT` after `decide` before running `phase implement --user-approved --approval-ref <USER_INPUT_SEQ>`.
 - `deferred`: never close yet. Resolve each `unresolved_blocks` entry with `unblock`, and have each `unresolved_questions` addressee reply with `--reply-to <QUESTION_SEQ>` (relay user-addressed questions and record the user's answer as a later `USER_INPUT --reply-to <QUESTION_SEQ>`; a user `PASS` does not answer). Wait for or `recover` any in-flight call, and step again if the session changed mid-read.
 
-Relay `handoff_hint` to the user when offering a follow-up `plan` or full-mode meeting.
+Relay `handoff_hint` to the user when offering a follow-up `plan` or full-mode meeting, and include the planned follow-up `roundtable init` command (with `--mode full` for implementation or `--recipe plan` for design alignment) and remaining gates in the handoff message. On the Codex host only, add one short line noting that replying with `$roundtable` keeps the skill active across turns. If the user approves proceeding with a proposal from a completed read-only meeting, start that new Roundtable meeting seeded with the approved scope or decision in `--agenda` instead of editing files solo (unless the user explicitly opts out of Roundtable).
 
 Before a first live run, check runtime integrity with `roundtable verify --self --repo "<REPO_ROOT>"` and run the [real-host smoke checklist](https://github.com/ehwan/roundtable-agents/blob/main/docs/commands.md#real-host-smoke-checklist): first call, native-session resume, refunded launch failure and resume, and `recover` after an interrupted call. The installer verifies staged archives before flipping the launcher, retains at least two immutable versions for `roundtable self rollback`, and refuses to replace installations while active sessions exist unless you pass `--force`.
 
@@ -93,6 +95,7 @@ Before a first live run, check runtime integrity with `roundtable verify --self 
 2. **Strict Session Isolation**: New meetings start with a new roundtable ID and fresh sub-CLI sessions. Never read prior meetings' transcripts, summaries, knowledge, or CLI session IDs unless the user explicitly passes an excerpt.
 3. **Single Writer & Independent Review**: Project code is read-only until `phase implement --user-approved`. Roundtable operates directly in the invoked checkout; workspace isolation and merging remain the host's or user's responsibility. Initial `phase implement` rejects a dirty Git checkout unless `--allow-dirty` is passed. Only the designated implementer may write (scoped to `allowed_paths`, with `.roundtable-tmp` forbidden and session state integrity verified across write turns). The designated reviewer (`reviewer != implementer`) must approve the exact latest `snapshot_id`, and full-mode completion requires a host-executed `run-test` pass (`exit_code=0`) on that exact snapshot.
 4. **Operational, Degrade & Approval Boundaries**: Respect profile/call/time/revision/stall/token budgets. If a sub-CLI fails, **always report the exact error to the user first** and ask before running `degrade --drop <cli> --user-approved` to continue 2-way. Never auto-commit, push, revert user edits, or run destructive commands without explicit user approval.
+5. **Multi-Turn Continuity & Approval Anchoring**: Stay inside the Roundtable workflow across user approval and follow-up turns. Never drop out of Roundtable to edit files solo after the user approves a Roundtable proposal, decision, plan, or review unless the user explicitly opts out of Roundtable. Whenever pausing for user approval or offering a follow-up meeting, state the session ID (or planned follow-up `roundtable init` command), the exact next `roundtable` command, and the remaining gates (`run-test` -> `phase review` -> independent review -> `phase complete`). When running as the Codex host only, add one short line noting that including `$roundtable` in the reply keeps the skill active across Codex turn boundaries (AGY and Claude Code do not need this reminder).
 
 ## Workflow
 
@@ -146,7 +149,7 @@ Use `roundtable config show --effective --sources --repo "<REPO_ROOT>"` to inspe
    roundtable step <ID> --execute
    ```
    - For `step` and `invoke`, use `--task` only for a short instruction written by the host, such as `--task "Respond to #42"`. Refer to external or participant text by transcript `#seq`. Keep that text in the transcript and out of `--task`, which is a trusted instruction field. Long tasks may be truncated to preserve space for transcript updates.
-3. Read `executed_turn` and `invocation` to see which turn was attempted and how it ended. Follow `next_turn` and the runtime-generated `suggested_command` for the next action so flag updates stay compatible across runtime upgrades. Handle any `REQUEST_TOOL` as the interactive host before continuing. When the host is next, use `record --count-call`, `snapshot --kind post_impl`, or `record-review` as appropriate. Replace `<VERDICT>` with `APPROVE`, `REQUEST_CHANGES`, or `REDESIGN` before running the review command. Repeat step 2 after the host action.
+3. Read `executed_turn` and `invocation` to see which turn was attempted and how it ended. Follow `next_turn`, `awaiting_user_approval`, and the runtime-generated `suggested_command` for the next action so flag updates stay compatible across runtime upgrades. When `awaiting_user_approval` is `true`, `step --execute` waits for user approval instead of calling another discussion participant, and `suggested_command` points to `phase implement --user-approved`. Handle any `REQUEST_TOOL` as the interactive host before continuing. When the host is next, use `record --count-call`, `snapshot --kind post_impl`, or `record-review` as appropriate. Replace `<VERDICT>` with `APPROVE`, `REQUEST_CHANGES`, or `REDESIGN` before running the review command. Repeat step 2 after the host action.
 4. On exit 2, read `invocation.error_type` in stdout JSON. On exit 1, read the command error in stderr JSON. For a paused session, inspect `roundtable status <ID>` and resume after resolving the reported cause. After an interrupted call, use `roundtable recover <ID>`; `step` suggests it once the recorded call's process and owning host are both gone, and otherwise suggests `roundtable status <ID>` without starting a duplicate call. When a CLI could not start at all, show the user `invocation.remediation_hint` together with the raw `invocation.error_message`. Follow a long call from another terminal with `roundtable status <ID> --watch`.
    - If a CLI fails (`invocation.can_degrade: true`), **report the exact error to the user and ask for confirmation** before running:
      ```bash
@@ -161,7 +164,7 @@ Use `roundtable config show --effective --sources --repo "<REPO_ROOT>"` to inspe
 
 ### 3. Decide, Implement, Test, and Independently Review
 
-1. Resolve any active `BLOCK` first (`roundtable unblock <ID> --block-seq <N> --by <WHO> --reason "<REASON>"`), then record the moderator's `DECISION`:
+1. Resolve any active `BLOCK` first (`roundtable unblock <ID> --block-seq <N> --by <WHO> --reason "<REASON>"`), then record the moderator's `DECISION` (the response includes `awaiting_user_approval` and `suggested_command` for the next gate):
    ```bash
    roundtable decide <ID> \
      --by "<MODERATOR>" --decision-id D-1 \
@@ -170,9 +173,12 @@ Use `roundtable config show --effective --sources --repo "<REPO_ROOT>"` to inspe
      --allowed-path "src/" --dissent "<ANY_DISSENT>"
    ```
 2. **Obtain explicit user confirmation**, then enter single-writer implementation (acquires checkout write lock, requires a clean Git checkout unless `--allow-dirty` is passed, and saves `pre_impl` baseline):
+   - In the approval request to the user, state the session ID, the exact next command (`roundtable phase <ID> implement --user-approved --approval-ref <USER_INPUT_SEQ>`), and the remaining gates (`implement` -> `run-test` -> `phase review` -> independent review -> `phase complete`). On the Codex host only, add one short line noting that replying with `$roundtable` keeps the skill active across turns.
+   - Once the user approves, record their reply as `USER_INPUT` (`roundtable record <ID> --speaker user --role user --type USER_INPUT ...`), verify that the reply actually approves implementation (the runtime checks entry type and post-decision sequence, while the host verifies approval intent), and pass its `#seq` via `--approval-ref`:
    ```bash
    roundtable phase <ID> implement --user-approved [--approval-ref <USER_INPUT_SEQ>] [--allow-dirty]
    ```
+   - Never drop out of Roundtable to edit files solo after approval unless the user explicitly opts out. For a completed read-only meeting (`plan`, `brainstorm`, `review`, or `discuss`), start a new `full`-mode meeting (`roundtable init ... --mode full`) seeded with the approved scope or decision in `--agenda`.
    - For a sub-CLI implementer, run `roundtable invoke <ID> --participant <IMPL> --role implementer --mode write --task "<TASK>"`.
    - For a host implementer, edit the allowed paths in the `work_root` returned by `phase implement` and run `roundtable snapshot <ID> --kind post_impl`.
 3. Execute tests directly on the host (`run-test` runs argv without shell by default and never runs a program located inside the repository in argv mode; pass `--shell` to run a repository test script on purpose. It checks for tree mutation and binds observed `exit_code=0` to `snapshot_id`):

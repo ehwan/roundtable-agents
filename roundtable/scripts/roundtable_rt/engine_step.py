@@ -14,6 +14,84 @@ from .storage import read_json, read_transcript, state_path, validate_state_sche
 from .usage import current_active_seconds
 
 
+def _pending_user_directive(state: dict[str, Any], active_p: list[str]) -> dict[str, Any] | None:
+    """Return the first active priority-1 USER_DIRECTIVE that postdates any recorded DECISION."""
+    dec = state.get("decision")
+    dec_seq = int(dec.get("recorded_seq") or 0) if isinstance(dec, dict) else 0
+    for item in state.get("queue") or []:
+        if int(item.get("priority", 99)) == 1 and item.get("speaker") in active_p:
+            ref_seq = item.get("ref_seq")
+            if ref_seq is None or dec_seq == 0 or int(ref_seq) > dec_seq:
+                return item
+    return None
+
+
+def _has_unapproved_full_decision(state: dict[str, Any]) -> bool:
+    """Return True when a full-mode meeting has a recorded DECISION not yet approved for implementation."""
+    if state.get("mode") != "full":
+        return False
+    dec = state.get("decision")
+    if not isinstance(dec, dict) or not dec.get("decision_id"):
+        return False
+    return (state.get("implementation") or {}).get("impl_approved_decision_id") != dec.get("decision_id")
+
+
+def _awaiting_implementation_approval(state: dict[str, Any]) -> bool:
+    """Return True when an active full-mode meeting has a recorded DECISION awaiting user approval."""
+    if state.get("status") != "active" or state.get("active_call"):
+        return False
+    if state.get("phase") not in ("discuss", "decide"):
+        return False
+    if not _has_unapproved_full_decision(state):
+        return False
+    limits = state.get("limits") or {}
+    usage = state.get("usage") or {}
+    max_total = limits.get("max_total_calls")
+    if max_total is not None and int(usage.get("total_calls_attempted", 0)) >= int(max_total):
+        return False
+    max_seconds = limits.get("max_total_seconds")
+    if max_seconds is not None and current_active_seconds(state) >= float(max_seconds):
+        return False
+    impl = state.get("implementer")
+    if not impl:
+        return False
+    active_p = active_participants(state)
+    if impl not in active_p:
+        return False
+    rev = state.get("reviewer")
+    if rev and (rev == impl or rev not in active_p):
+        return False
+    impl_state = state.get("implementation") or {}
+    # Mirror transition_phase(..., "implement") rework gate so we never suggest an unauthorized transition.
+    rev_state = state.get("review") or {}
+    has_prior_review = bool(rev_state.get("history"))
+    pass_active = bool(impl_state.get("pass_active", False))
+    if has_prior_review and not pass_active:
+        max_rev = int(limits.get("max_revisions", 0))
+        rev_used = int(usage.get("revisions_used", 0))
+        if rev_used > max_rev or not rev_state.get("rework_pending"):
+            return False
+    if any(not b.get("resolved") for b in (state.get("blocks") or [])):
+        return False
+    if _pending_user_directive(state, active_p) is not None:
+        return False
+    return True
+
+
+def _decision_suggested_command(session_id: str, state: dict[str, Any]) -> str | None:
+    """Return the suggested follow-up command immediately after recording a DECISION."""
+    if _awaiting_implementation_approval(state):
+        return f"roundtable phase {session_id} implement --user-approved --approval-ref <USER_INPUT_SEQ>"
+    if (
+        state.get("status") == "active"
+        and not state.get("active_call")
+        and state.get("mode") == "plan"
+        and not any(not b.get("resolved") for b in (state.get("blocks") or []))
+    ):
+        return f"roundtable phase {session_id} complete --reason '<REASON>'"
+    return None
+
+
 def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -> dict[str, Any]:
     """Dynamic priority-based turn scheduler (Section 5 & A04)."""
     phase = state["phase"]
@@ -53,7 +131,25 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
             return {"next_speaker": rev, "role": "reviewer", "reason": "독립 리뷰어 스냅샷 검토 예정"}
         return {"next_speaker": "user", "role": "user", "reason": "독립 리뷰어 미지정 — 사용자 확인 필요"}
 
+    if phase in ("discuss", "decide") and _awaiting_implementation_approval(state):
+        dec_id = (state.get("decision") or {}).get("decision_id", "")
+        return {
+            "next_speaker": "user",
+            "role": "user",
+            "reason": f"결정 {dec_id} 구현 진입 사용자 승인 대기",
+        }
+
     if phase == "decide":
+        active_p = active_participants(state)
+        directive = _pending_user_directive(state, active_p)
+        if directive is not None:
+            return {
+                "next_speaker": directive["speaker"],
+                "role": directive.get("role") or "participant",
+                "reason": directive.get("reason", directive.get("kind", "대기열 배정")),
+                "priority": 1,
+                "ref_seq": directive.get("ref_seq"),
+            }
         return {"next_speaker": state["moderator"], "role": "moderator", "reason": "중재자 결정 작성 및 담당자 지정"}
 
     # phase == "discuss"
@@ -173,6 +269,8 @@ def _suggest_command(session_id: str, status: dict[str, Any]) -> str | None:
         return status_command
     if status["status"] != "active":
         return None
+    if status.get("awaiting_user_approval"):
+        return f"roundtable phase {session_id} implement --user-approved --approval-ref <USER_INPUT_SEQ>"
 
     turn = status["next_turn"] or {}
     speaker = turn.get("next_speaker")
@@ -301,6 +399,7 @@ def _build_closing_recommendation(
         or closing.get("recommend_in_discuss") is False
         or state.get("status") != "active"
         or state.get("phase") != "discuss"
+        or _has_unapproved_full_decision(state)
     ):
         return None
 
