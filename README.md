@@ -1,10 +1,10 @@
 # Roundtable Agents
 
-**Roundtable Agents is a skill for Codex, Claude Code, and Antigravity to discuss code changes in local roundtables on Linux, macOS, or WSL, and natively on Windows, with one agent implementing each change and another reviewing it.**
+**Roundtable Agents is a skill for Codex, Claude Code, and Antigravity to discuss code changes in local roundtables, with one agent implementing each change and another reviewing it.**
 
 [Motivation](#motivation) · [Quick start](#quick-start) · [Example](#example-in-action) · [Commands](#commands) · [Hosts and roles](#hosts-and-roles) · [Skill guide](roundtable/SKILL.md) · [Command reference](docs/commands.md)
 
-<img src="docs/assets/roundtable-overview.svg" alt="Choose Antigravity, Codex, or Claude as the interactive host. Participants discuss, moderate, implement, and review through a shared roundtable workflow.">
+<img src="docs/assets/roundtable-overview.svg" alt="Antigravity, Codex, and Claude seated around a roundtable with one marked as HOST, actively discussing, implementing, and reviewing through a four-stage gated workflow. Any seated agent can host, implement, or review.">
 
 ## Motivation
 
