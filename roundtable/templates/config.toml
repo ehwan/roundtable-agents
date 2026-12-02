@@ -172,6 +172,18 @@
 # (type: str; default: unset; env: $ROUNDTABLE_CLAUDE_BIN)
 # claude_bin = "claude"
 
+# Environment assignments (NAME=value) for Antigravity subprocesses.
+# (type: str_list; default: unset)
+# agy_env = ["TZ=UTC"]
+
+# Environment assignments (NAME=value) for Codex subprocesses.
+# (type: str_list; default: unset)
+# codex_env = ["CODEX_HOME=/path/to/codex-home"]
+
+# Environment assignments (NAME=value) for Claude Code subprocesses.
+# (type: str_list; default: unset)
+# claude_env = ["CLAUDE_CONFIG_DIR=/path/to/claude-config"]
+
 # Override Codex token usage scope detection (per_call or session_cumulative). Unset auto-detects from the Codex CLI version.
 # (type: str; allowed: per_call | session_cumulative; default: unset; env: $ROUNDTABLE_CODEX_USAGE_SCOPE)
 # codex_usage_scope = "session_cumulative"

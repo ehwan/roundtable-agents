@@ -307,6 +307,21 @@ Roundtable creates `<repo>/.roundtable-tmp` with private permissions (`0700`) an
 
 Project-local state supports discussion, planning, review, and full meetings. `.roundtable-tmp` is forbidden in `allowed_paths`, and write turns verify immutable session artifacts before committing. Git cleanup with `git clean -x` can remove ignored state.
 
+### Per-CLI environment settings
+
+Set `cli.agy_env`, `cli.codex_env`, or `cli.claude_env` in the Roundtable user config at `~/.config/roundtable/config.toml`. Each list contains literal `NAME=value` strings. Roundtable overlays them on the inherited environment for that CLI's subprocess. The interactive host and commands started outside Roundtable keep their own environment.
+
+```toml
+[cli]
+codex_env = ["CODEX_HOME=D:/workspace/codex_auth"]
+# claude_env = ["CLAUDE_CONFIG_DIR=/path/to/claude-config"]
+# agy_env = ["TZ=UTC"]
+```
+
+To set a single assignment from the command line, use `roundtable config set cli.codex_env 'CODEX_HOME=D:/workspace/codex_auth'`. Use a TOML string array for multiple assignments. An empty value such as `NAME=` sets an empty environment value. Omit the key or use `roundtable config unset cli.codex_env` to restore inheritance. Roundtable rejects duplicate names, protected runtime variables, and credential-like names or values. These keys are available in the user config only.
+
+Create the Codex directory before using it and sign in through the official CLI with the same `CODEX_HOME`. Use an absolute path so direct login and Roundtable runs use the same directory from any project. Start a fresh meeting when moving to a Codex directory that lacks the previous native sessions. [Codex environment variables](https://learn.chatgpt.com/docs/config-file/environment-variables#core-locations) · [Codex credential storage](https://learn.chatgpt.com/docs/auth#credential-storage)
+
 ### `config init`
 
 Create a commented TOML template at `~/.config/roundtable/config.toml` (or `<repo>/.roundtable.toml` with `--repo`). Untouched files contribute zero overrides.

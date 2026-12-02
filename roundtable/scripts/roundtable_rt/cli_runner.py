@@ -17,7 +17,14 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import get_configured_cli_setting, validate_effort_level, validate_model_name
+from .config import (
+    CLI_HOST_ENV_NAMES,
+    CLI_HOST_ENV_PREFIXES,
+    get_configured_cli_environment,
+    get_configured_cli_setting,
+    validate_effort_level,
+    validate_model_name,
+)
 from .constants import redact_secrets, validate_speech_act
 from .platform_compat import (
     IS_WINDOWS,
@@ -95,6 +102,24 @@ def resolve_cli_binary(participant: str, *, repo_root: str | Path | None = None)
     if override:
         return resolve_safe_executable(override, repo_root=repo_root)
     return resolve_safe_executable(participant, repo_root=repo_root)
+
+
+def build_cli_environment(participant: str) -> dict[str, str]:
+    """Prepare an isolated child environment with the user's per-CLI overrides."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in CLI_HOST_ENV_NAMES and not key.startswith(CLI_HOST_ENV_PREFIXES)
+    }
+    env.update(get_configured_cli_environment(participant))
+    env["ROUNDTABLE_SUBCLI"] = "1"
+    env["ROUNDTABLE_PARTICIPANT"] = participant
+    if IS_WINDOWS:
+        # Stop cmd.exe/SearchPath from resolving bare commands in the repository cwd (INV-1).
+        guard = "NoDefaultCurrentDirectoryInExePath"
+        env.pop(guard.upper(), None)
+        env[guard] = "1"
+    return env
 
 
 def classify_cli_error(returncode: int, stderr: str, stdout: str) -> str:
@@ -603,10 +628,12 @@ def build_cli_command(
     raise ValueError(f"Unsupported participant: {participant}")
 
 
-_CODEX_USAGE_SCOPE_CACHE: dict[str, str] = {}
+_CODEX_USAGE_SCOPE_CACHE: dict[tuple[str, str | None], str] = {}
 
 
-def detect_codex_default_usage_scope(binary: str, repo_root: str | Path | None = None) -> str:
+def detect_codex_default_usage_scope(
+    binary: str, repo_root: str | Path | None = None, *, env: dict[str, str] | None = None
+) -> str:
     """Detect whether the resolved Codex binary emits session-cumulative turn.completed usage.
 
     Verified empirically: official `codex-cli` (e.g. 0.172.0) reports session-cumulative totals
@@ -616,7 +643,9 @@ def detect_codex_default_usage_scope(binary: str, repo_root: str | Path | None =
     configured_override = (get_configured_cli_setting("cli.codex_usage_scope") or "").strip().lower()
     if configured_override in ("per_call", "session_cumulative"):
         return configured_override
-    cached = _CODEX_USAGE_SCOPE_CACHE.get(binary)
+    # The standalone launcher can load a different Codex installation from each CODEX_HOME.
+    cache_key = (binary, (os.environ if env is None else env).get("CODEX_HOME"))
+    cached = _CODEX_USAGE_SCOPE_CACHE.get(cache_key)
     if cached:
         return cached
     base = os.path.basename(binary)
@@ -624,7 +653,7 @@ def detect_codex_default_usage_scope(binary: str, repo_root: str | Path | None =
         stem, ext = os.path.splitext(base)
         base = stem if ext.lower() in (".exe", ".cmd", ".bat", ".com") else base
     if base != "codex":
-        _CODEX_USAGE_SCOPE_CACHE[binary] = "per_call"
+        _CODEX_USAGE_SCOPE_CACHE[cache_key] = "per_call"
         return "per_call"
     scope = "per_call"
     try:
@@ -632,7 +661,7 @@ def detect_codex_default_usage_scope(binary: str, repo_root: str | Path | None =
         if IS_WINDOWS and Path(argv[0]).suffix.lower() in (".cmd", ".bat"):
             # Never run an unrecognised batch wrapper just to sniff a version string.
             raise ValueError("batch launcher")
-        proc = run_contained(argv, timeout=3)
+        proc = run_contained(argv, timeout=3, env=env)
         ver_out = (proc.stdout + b"\n" + proc.stderr).decode("utf-8", errors="replace").lower()
         m = re.search(r"codex-cli\s+(\d+)\.(\d+)\.(\d+)", ver_out)
         if proc.returncode == 0 and m:
@@ -642,7 +671,7 @@ def detect_codex_default_usage_scope(binary: str, repo_root: str | Path | None =
                 scope = "session_cumulative"
     except Exception:
         scope = "per_call"
-    _CODEX_USAGE_SCOPE_CACHE[binary] = scope
+    _CODEX_USAGE_SCOPE_CACHE[cache_key] = scope
     return scope
 
 
@@ -865,10 +894,11 @@ def run_sub_cli(
             if verified_binary is None
             else resolve_safe_executable(verified_binary, repo_root=repo_root)
         )
+        if not binary:
+            return unavailable(f"{participant} binary not found on PATH")
+        env = build_cli_environment(participant)
     except (PermissionError, ValueError) as exc:
         return unavailable(redact_secrets(str(exc)))
-    if not binary:
-        return unavailable(f"{participant} binary not found on PATH")
 
     tmp_last_msg: Path | None = None
     started = time.monotonic()
@@ -899,21 +929,6 @@ def run_sub_cli(
             effort=effort,
             schema_text=schema_text,
         )
-
-        # Drop inherited host markers while retaining the CLI's regular login environment.
-        host_markers = {"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_THREAD_ID"}
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if key not in host_markers
-            and not key.startswith("CODEX_SANDBOX")
-            and not key.startswith("ANTIGRAVITY_")
-        }
-        env["ROUNDTABLE_SUBCLI"] = "1"
-        env["ROUNDTABLE_PARTICIPANT"] = participant
-        if IS_WINDOWS:
-            # Stop cmd.exe/SearchPath from resolving bare commands in the repository cwd (INV-1).
-            env["NoDefaultCurrentDirectoryInExePath"] = "1"
 
         try:
             proc = spawn_contained(
@@ -986,7 +1001,8 @@ def run_sub_cli(
         stderr = stderr_b.decode("utf-8", errors="replace")
 
         if participant == "codex":
-            parsed = parse_codex_output(stdout, tmp_last_msg, default_usage_scope=detect_codex_default_usage_scope(binary, cwd))
+            default_scope = detect_codex_default_usage_scope(binary, cwd, env=env)
+            parsed = parse_codex_output(stdout, tmp_last_msg, default_usage_scope=default_scope)
         elif participant == "agy":
             parsed = parse_agy_output(stdout)
         else:

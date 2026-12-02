@@ -16,6 +16,7 @@ from tests._support import (
     SCHEMA_PATH,
     init_hermetic_git_repo,
     make_executable_script,
+    make_mock_cli,
 )
 
 from roundtable_rt.cli import (  # noqa: E402
@@ -197,6 +198,58 @@ class PromptsUnitTests(HermeticUnitTestCase):
 
 
 class CliRunnerUnitTests(HermeticUnitTestCase):
+    def test_subprocess_environment_is_scoped_to_each_cli(self) -> None:
+        self.config_file.parent.mkdir(parents=True, exist_ok=True)
+        self.config_file.write_text(
+            '[cli]\n'
+            'codex_env = ["RT_TEST_CHILD=codex", "CODEX_HOME=D:/test profile, team=two"]\n'
+            'claude_env = ["RT_TEST_CHILD=claude", "CLAUDE_CONFIG_DIR=/separate/claude"]\n'
+            'agy_env = ["RT_TEST_CHILD=agy", "TZ=UTC", "RT_TEST_EMPTY="]\n',
+            encoding="utf-8",
+        )
+        parent_values = {
+            "RT_TEST_CHILD": "host",
+            "RT_TEST_EMPTY": "inherited",
+            "TZ": "GMT",
+            "CODEX_HOME": str(self.tmp / "codex-home"),
+            "CLAUDE_CONFIG_DIR": str(self.tmp / "claude-home"),
+            "CLAUDECODE": "host-marker",
+        }
+        os.environ.update(parent_values)
+        probe_output = self.tmp / "child-env.json"
+        script = self.tmp / "env_probe.py"
+        script.write_text(
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "sys.stdin.read()\n"
+            "names = ('RT_TEST_CHILD', 'RT_TEST_EMPTY', 'TZ', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', "
+            "'CLAUDECODE', 'ROUNDTABLE_SUBCLI', 'ROUNDTABLE_PARTICIPANT')\n"
+            "Path(os.environ['RT_TEST_OUTPUT']).write_text("
+            "json.dumps({name: os.environ.get(name) for name in names}), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        probe = make_mock_cli(self.fake_bin / "env-probe.sh", {"RT_TEST_OUTPUT": str(probe_output)}, script)
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        for participant, overrides in (
+            ("codex", {"CODEX_HOME": "D:/test profile, team=two"}),
+            ("claude", {"CLAUDE_CONFIG_DIR": "/separate/claude"}),
+            ("agy", {"TZ": "UTC", "RT_TEST_EMPTY": ""}),
+        ):
+            with self.subTest(participant=participant):
+                run_sub_cli(participant, str(repo), "read-only", "Probe", 10, verified_binary=str(probe))
+                self.assertEqual(
+                    json.loads(probe_output.read_text(encoding="utf-8")),
+                    parent_values | overrides | {
+                        "RT_TEST_CHILD": participant,
+                        "CLAUDECODE": None,
+                        "ROUNDTABLE_SUBCLI": "1",
+                        "ROUNDTABLE_PARTICIPANT": participant,
+                    },
+                )
+                probe_output.unlink()
+        self.assertEqual({name: os.environ[name] for name in parent_values}, parent_values)
+
     def test_hermetic_provider_isolation_sentinel(self) -> None:
         """Under HermeticUnitTestCase, provider binaries resolve strictly inside self.fake_bin."""
         for cli in ("codex", "claude"):

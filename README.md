@@ -72,6 +72,8 @@ For `plan` and `brainstorm`, `step` reports `closing_recommendation` to help you
 
 At a project's first meeting, the skill checks `roundtable capabilities --json` and previews the profile, mode, and language defaults. [First-meeting setup](roundtable/SKILL.md#0-capability-check--first-meeting-setup) · [Workflow recipes](roundtable/SKILL.md#workflow-recipes) · [Install and invoke](roundtable/SKILL.md#install-and-invoke)
 
+Use the Roundtable user config to pass environment variables to individual CLI participants, such as a separate `CODEX_HOME` for Codex. [Per-CLI environment settings](docs/commands.md#per-cli-environment-settings)
+
 ## Hosts and Roles
 
 Choose which CLI to open as the interactive host. The host participates in discussion and launches the other configured CLIs.

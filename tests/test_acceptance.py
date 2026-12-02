@@ -2742,6 +2742,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         process = mock.Mock(returncode=1)
         with (
             mock.patch.object(cli_runner, "os", mock.Mock(environ={**host_env, **login_env})),
+            mock.patch.object(cli_runner, "get_configured_cli_environment", return_value={}),
             mock.patch.object(cli_runner, "resolve_cli_binary", return_value="mock-claude"),
             mock.patch.object(cli_runner, "spawn_contained", return_value=process) as spawn,
             mock.patch.object(cli_runner, "_stream_process", return_value=(b"", b"mock failure")),
@@ -2854,7 +2855,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             stub.write_text(
                 '#!/usr/bin/env bash\n'
                 f'if [[ "${{ROUNDTABLE_SUBCLI:-0}}" == 1 ]]; then exec {wrapped} "$@"; fi\n'
-                'printf "%s %s\\n" "${0##*/}" "$*" >> "$RT_VERIFY_PROBES"\n'
+                'printf "%s %s | %s\\n" "${0##*/}" "$*" "${CODEX_HOME:-}" >> "$RT_VERIFY_PROBES"\n'
                 'printf "mock %s\\n" "${0##*/}"\n'
             )
             stub.chmod(0o755)
@@ -2867,8 +2868,12 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             RT_VERIFY_PROBES=str(probe_log),
             CODEX_HOME=str(self.tmp / "codex-state"),
             CLAUDE_CONFIG_DIR=str(self.tmp / "claude-state"),
+            ROUNDTABLE_CONFIG=str(self.tmp / "verify-user.toml"),
         )
         Path(env["HOME"]).mkdir(parents=True, exist_ok=True)
+        codex_home = str(self.tmp / "configured-codex-state")
+        assignment = json.dumps(f"CODEX_HOME={codex_home}")
+        Path(env["ROUNDTABLE_CONFIG"]).write_text(f"[cli]\ncodex_env = [{assignment}]\n", encoding="utf-8")
         for host, flags, expected, sub_clis in (
             ("codex", ["--host", "codex"], {"agy", "codex", "claude"}, {"agy", "claude"}),
             ("claude", ["--host", "claude", "--participants", "claude,codex"], {"claude", "codex"}, {"codex"}),
@@ -2883,6 +2888,9 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 _, stdout, _ = self._run(verify, [*flags, "--smoke"], env=env)
                 probes = probe_log.read_text().splitlines()
                 self.assertEqual({line.split()[0] for line in probes}, expected)
+                if "codex" in expected:
+                    expected_home = env["CODEX_HOME"] if host == "codex" else codex_home
+                    self.assertIn(f"codex --version | {expected_home}", probes)
                 self.assertIn(f"Host / participants: {host} /", stdout)
                 self.assertIn("Roundtable state:", stdout)
                 for sub_cli in sub_clis:
