@@ -1090,6 +1090,7 @@ def main(argv: list[str] | None = None) -> int:
                     "self-rollback",
                     "recipes-tier1",
                     "agy-subcli-parity",
+                    "per-cli-environment",
                 ],
                 "runtime_path": str(get_runtime_path()),
                 "is_zipapp": is_zipapp_runtime(),

@@ -205,6 +205,23 @@ for cli in "${SELECTED[@]}"; do
   if [[ "$cli" != "$HOST" ]]; then SUB_CLIS+=("$cli"); fi
 done
 
+run_cli_diagnostic() {
+  local cli="$1" binary="$2"
+  shift 2
+  if [[ "$cli" == "$HOST" ]]; then
+    "$binary" "$@"
+  else
+    "$BOOTSTRAP_PYTHON" -I -B - "$SCRIPT_DIR" "$cli" "$binary" "$@" <<'PY'
+import os
+import sys
+sys.path.insert(0, os.path.realpath(sys.argv[1]))
+from roundtable_rt.cli_runner import build_cli_environment
+
+os.execve(sys.argv[3], sys.argv[3:], build_cli_environment(sys.argv[2], include_subcli_markers=False))
+PY
+  fi
+}
+
 echo "=== Roundtable Environment Check ==="
 echo "Skill directory : ${SKILL_DIR}"
 echo "State directory : ${STATE_DIR}"
@@ -251,14 +268,14 @@ echo "--- Versions ---"
 for cli in "${SELECTED[@]}"; do
   cbin="$(safe_bin_for "$cli")"
   if [[ -n "$cbin" ]]; then
-    printf '  %-8s: %s\n' "$cli" "$("$cbin" --version 2>/dev/null | /usr/bin/head -n 1 || echo unknown)"
+    printf '  %-8s: %s\n' "$cli" "$(run_cli_diagnostic "$cli" "$cbin" --version 2>/dev/null | /usr/bin/head -n 1 || echo unknown)"
   fi
 done
 echo ""
 
 echo "--- CLI Capability Checks ---"
 if selected agy && [[ -n "$SAFE_AGY" ]]; then
-  AGY_HELP="$("$SAFE_AGY" --help 2>&1 || true)"
+  AGY_HELP="$(run_cli_diagnostic agy "$SAFE_AGY" --help 2>&1 || true)"
   for flag in "--print" "--input-format" "--output-format" "--json-schema" "--conversation" "--mode" "--model" "--effort" "--sandbox" "--settings" "--disable-slash-commands"; do
     if [[ "$AGY_HELP" == *"$flag"* ]]; then
       echo "  [OK]   agy supports $flag"
@@ -269,7 +286,7 @@ if selected agy && [[ -n "$SAFE_AGY" ]]; then
 fi
 
 if selected codex && [[ -n "$SAFE_CODEX" ]]; then
-  if "$SAFE_CODEX" exec -s read-only -C /tmp resume --help >/dev/null 2>&1; then
+  if run_cli_diagnostic codex "$SAFE_CODEX" exec -s read-only -C /tmp resume --help >/dev/null 2>&1; then
     echo "  [OK]   codex exec -s read-only -C <dir> resume supported"
   else
     echo "  [WARN] codex exec resume flag ordering check failed; inspect 'codex exec --help'"
@@ -277,7 +294,7 @@ if selected codex && [[ -n "$SAFE_CODEX" ]]; then
 fi
 
 if selected claude && [[ -n "$SAFE_CLAUDE" ]]; then
-  CLAUDE_HELP="$("$SAFE_CLAUDE" --help 2>/dev/null || true)"
+  CLAUDE_HELP="$(run_cli_diagnostic claude "$SAFE_CLAUDE" --help 2>/dev/null || true)"
   for flag in "--print" "--output-format" "--resume" "--json-schema" "--restricted" "--tools" "--disallowedTools" "--permission-mode" "--permission-prompts" "--strict-mcp-config" "--disable-slash-commands"; do
     if [[ "$CLAUDE_HELP" == *"$flag"* ]]; then
       echo "  [OK]   claude supports $flag"
@@ -290,42 +307,69 @@ echo ""
 
 echo "--- Persistence & Environment Guards ---"
 if selected claude; then
-  if [[ -n "${CLAUDE_CODE_SKIP_PROMPT_HISTORY:-}" ]]; then
-    echo "  [WARN] CLAUDE_CODE_SKIP_PROMPT_HISTORY is set; Claude session persistence may be affected"
-  else
-    echo "  [OK]   CLAUDE_CODE_SKIP_PROMPT_HISTORY is unset"
-  fi
+  "$BOOTSTRAP_PYTHON" -I -B - "$SCRIPT_DIR" "$HOST" <<'PY'
+import os
+import sys
+sys.path.insert(0, os.path.realpath(sys.argv[1]))
+from roundtable_rt.cli_runner import build_cli_environment
+
+env = os.environ if sys.argv[2] == "claude" else build_cli_environment("claude", include_subcli_markers=False)
+if env.get("CLAUDE_CODE_SKIP_PROMPT_HISTORY"):
+    print("  [WARN] CLAUDE_CODE_SKIP_PROMPT_HISTORY is set; Claude session persistence may be affected")
+else:
+    print("  [OK]   CLAUDE_CODE_SKIP_PROMPT_HISTORY is unset")
+PY
 fi
-"$BOOTSTRAP_PYTHON" -I -B - "$STATE_DIR" "${SUB_CLIS[@]}" <<'PY'
+"$BOOTSTRAP_PYTHON" -I -B - "$SCRIPT_DIR" "$STATE_DIR" "${SUB_CLIS[@]}" <<'PY'
 import os
 import sys
 import tempfile
 from pathlib import Path
+sys.path.insert(0, os.path.realpath(sys.argv[1]))
+from roundtable_rt.config import get_configured_cli_environment
 
 
-def check(label, path):
-    path = Path(path).expanduser()
-    parent = path
+def check(label, path, *, expand_user=True):
+    p = Path(path).expanduser() if expand_user else Path(path)
+    parent = p
     while not parent.exists():
         parent = parent.parent
     try:
         with tempfile.TemporaryFile(dir=parent):
             pass
     except OSError as exc:
-        print(f"  [WARN] {label}: {path} is not writable ({exc.strerror})")
+        print(f"  [WARN] {label}: {p} is not writable ({exc.strerror})")
     else:
-        print(f"  [OK]   {label}: {path} (write probe in {parent})")
+        print(f"  [OK]   {label}: {p} (write probe in {parent})")
 
 
-check("Roundtable state", sys.argv[1])
+check("Roundtable state", sys.argv[2])
 state_dirs = {
     "agy": (None, "~/.gemini/antigravity-cli"),
     "codex": ("CODEX_HOME", "~/.codex"),
     "claude": ("CLAUDE_CONFIG_DIR", "~/.claude"),
 }
-for cli in sys.argv[2:]:
+for cli in sys.argv[3:]:
     env_var, default = state_dirs[cli]
-    check(f"{cli} state", (os.environ.get(env_var) if env_var else None) or default)
+    configured_env = get_configured_cli_environment(cli) if env_var else {}
+    if env_var and env_var in configured_env:
+        configured_val = configured_env[env_var]
+        if configured_val:
+            if not os.path.isabs(configured_val):
+                print(
+                    f"  [WARN] {cli} state: configured {env_var}={configured_val!r} is not an absolute path "
+                    "(Roundtable passes values literally without ~ or shell expansion; skipping write probe)"
+                )
+                continue
+            check(f"{cli} state", configured_val, expand_user=False)
+        else:
+            check(f"{cli} state", default)
+    else:
+        inherited_val = os.environ.get(env_var) if env_var else None
+        if inherited_val:
+            check(f"{cli} state", inherited_val, expand_user=False)
+        else:
+            check(f"{cli} state", default)
 PY
 case "$HOST" in
   agy)
@@ -368,14 +412,14 @@ if [[ "$CHECK_AUTH" -eq 1 ]]; then
     echo "  [INFO] agy auth: uses cached local login (use --smoke to verify headless auth)"
   fi
   if selected codex && [[ -n "$SAFE_CODEX" ]]; then
-    if "$SAFE_CODEX" login status >/dev/null 2>&1; then
+    if run_cli_diagnostic codex "$SAFE_CODEX" login status >/dev/null 2>&1; then
       echo "  [OK]   codex login status: logged in"
     else
       echo "  [WARN] codex login status: not logged in or unavailable"
     fi
   fi
   if selected claude && [[ -n "$SAFE_CLAUDE" ]]; then
-    if "$SAFE_CLAUDE" auth status >/dev/null 2>&1; then
+    if run_cli_diagnostic claude "$SAFE_CLAUDE" auth status >/dev/null 2>&1; then
       echo "  [OK]   claude auth status: logged in"
     else
       echo "  [WARN] claude auth status: not logged in or unavailable"

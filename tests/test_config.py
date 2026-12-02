@@ -43,6 +43,7 @@ from roundtable_rt.config import (  # noqa: E402
     resolve_effective_config,
     set_config_value,
     unset_config_value,
+    validate_config_entry,
     validate_state_root,
 )
 from roundtable_rt.git_ops import capture_git_snapshot  # noqa: E402
@@ -490,14 +491,18 @@ class RoundtableConfigTests(unittest.TestCase):
         )
 
         # 1) Trust policy matrix: forbidden keys fail even with trust_repo_config=True
-        for forbidden_key, sample_val in (
-            ("storage.state_dir", "/tmp/evil"),
-            ("cli.codex_bin", "/tmp/evil"),
-            ("cli.claude_bin", "/tmp/evil"),
-            ("cli.codex_usage_scope", "per_call"),
+        for forbidden_key, sample_val, expected_hint in (
+            ("storage.state_dir", "/tmp/evil", "set in user config or env instead"),
+            ("cli.codex_bin", "/tmp/evil", "set in user config or env instead"),
+            ("cli.claude_bin", "/tmp/evil", "set in user config or env instead"),
+            ("cli.codex_usage_scope", "per_call", "set in user config or env instead"),
+            ("cli.agy_env", ["TZ=UTC"], "set in user config instead"),
+            ("cli.codex_env", ["CODEX_HOME=/tmp/codex"], "set in user config instead"),
+            ("cli.claude_env", ["CLAUDE_CONFIG_DIR=/tmp/claude"], "set in user config instead"),
         ):
             _, errs = validate_config_dict({forbidden_key: sample_val}, is_repo_config=True, trust_repo_config=True)
             self.assertTrue(any(forbidden_key in e for e in errs), f"{forbidden_key} must stay forbidden even when trusted")
+            self.assertTrue(any(expected_hint in e for e in errs), f"{forbidden_key} error should include {expected_hint!r}: {errs}")
 
         # 2) trusted_only blocked untrusted, allowed trusted
         for key, val in (
@@ -550,6 +555,35 @@ class RoundtableConfigTests(unittest.TestCase):
 
 
 class RoundtableSetupTests(HermeticUnitTestCase):
+    def test_cli_environment_round_trips_literal_values(self) -> None:
+        assignment = "CODEX_HOME=D:/CLI profile, team=two"
+        result = set_config_value(key="cli.codex_env", raw_value=assignment)
+        self.assertEqual(result["value"], [assignment])
+        effective = resolve_effective_config()
+        self.assertEqual(effective["values"]["cli.codex_env"], [assignment])
+        self.assertEqual(effective["sources"]["cli.codex_env"], "user")
+        self.assertIsNone(effective["values"]["cli.claude_env"])
+
+    def test_cli_environment_rejects_invalid_and_protected_assignments(self) -> None:
+        for assignments, error in (
+            (["CODEX_HOME"], "expected NAME=value"),
+            (["CODEX HOME=/tmp/codex"], "expected NAME=value"),
+            (["CODEX_HOME=a\0b"], "expected NAME=value"),
+            (["CODEX_HOME=a", "CODEX_HOME=b"], "duplicate"),
+            (["path=/tmp/bin"], "protected"),
+            (["CODEX_SANDBOX_NETWORK_DISABLED=0"], "protected"),
+            (["ROUNDTABLE_SUBCLI=0"], "protected"),
+            (["NODE_OPTIONS=--require example"], "protected"),
+            (["CODEX_ACCESS_TOKEN=fixture"], "SECRET_VALUE_FORBIDDEN"),
+            (["CUSTOM=sk-fixture00000000000000000"], "SECRET_VALUE_FORBIDDEN"),
+        ):
+            with self.subTest(error=error, variable=assignments[0].split("=")[0]):
+                with self.assertRaisesRegex(ValueError, error):
+                    validate_config_entry("cli.codex_env", assignments)
+        if IS_WINDOWS:
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                validate_config_entry("cli.codex_env", ["CODEX_HOME=a", "codex_home=b"])
+
     def _run_config(self, repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [*entrypoint_argv(SCRIPTS_DIR / "config.sh"), *args],

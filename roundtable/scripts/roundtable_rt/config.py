@@ -64,6 +64,17 @@ SUPPORTED_SYNTAX_NOTE = (
     "integers, floats, booleans (true/false), and single-line string arrays."
 )
 
+CLI_HOST_ENV_NAMES = frozenset({"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_THREAD_ID"})
+CLI_HOST_ENV_PREFIXES = ("CODEX_SANDBOX", "ANTIGRAVITY_")
+_CLI_ENV_KEYS = frozenset(f"cli.{cli}_env" for cli in PARTICIPANTS)
+_CLI_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_CLI_SECRET_ENV_NAME = re.compile(r"(?:^|_)(?:KEY|TOKEN|PASSWORD|SECRET|CREDENTIALS?)(?:_|$)")
+_CLI_ENV_PROTECTED_NAMES = CLI_HOST_ENV_NAMES | {
+    "APPDATA", "BASH_ENV", "COMSPEC", "ENV", "HOME", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA",
+    "NODEFAULTCURRENTDIRECTORYINEXEPATH", "PATH", "PATHEXT", "SYSTEMROOT", "USERPROFILE", "WINDIR",
+}
+_CLI_ENV_PROTECTED_PREFIXES = CLI_HOST_ENV_PREFIXES + ("ROUNDTABLE_", "LD_", "DYLD_", "NODE_", "PYTHON")
+
 
 @dataclass(frozen=True)
 class ConfigOption:
@@ -520,6 +531,36 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         repo_policy="forbidden",
         example="claude",
         env_var="ROUNDTABLE_CLAUDE_BIN",
+    ),
+    ConfigOption(
+        key="cli.agy_env",
+        section="cli",
+        name="agy_env",
+        value_type="str_list",
+        default=None,
+        description="Environment assignments (NAME=value) for Antigravity subprocesses.",
+        repo_policy="forbidden",
+        example=["TZ=UTC"],
+    ),
+    ConfigOption(
+        key="cli.codex_env",
+        section="cli",
+        name="codex_env",
+        value_type="str_list",
+        default=None,
+        description="Environment assignments (NAME=value) for Codex subprocesses.",
+        repo_policy="forbidden",
+        example=["CODEX_HOME=/path/to/codex-home"],
+    ),
+    ConfigOption(
+        key="cli.claude_env",
+        section="cli",
+        name="claude_env",
+        value_type="str_list",
+        default=None,
+        description="Environment assignments (NAME=value) for Claude Code subprocesses.",
+        repo_policy="forbidden",
+        example=["CLAUDE_CONFIG_DIR=/path/to/claude-config"],
     ),
     ConfigOption(
         key="cli.codex_usage_scope",
@@ -1322,8 +1363,28 @@ def parse_cli_config_value(key: str, raw_value: str) -> Any:
             if not isinstance(parsed, list):
                 raise ValueError(f"{key}: expected string array or comma-separated list")
             return parsed
+        if key in _CLI_ENV_KEYS:
+            return [raw_value]
         return [part.strip() for part in raw_value.split(",")]
     raise ValueError(f"Unsupported schema type for {key}: {opt.value_type}")
+
+
+def _parse_cli_environment(key: str, assignments: list[str]) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for assignment in assignments:
+        name, separator, value = assignment.partition("=")
+        if not separator or not _CLI_ENV_NAME.fullmatch(name) or "\0" in value:
+            raise ValueError(f"{key}: expected NAME=value without NUL characters")
+        upper_name = name.upper()
+        if upper_name in _CLI_ENV_PROTECTED_NAMES or upper_name.startswith(_CLI_ENV_PROTECTED_PREFIXES):
+            raise ValueError(f"{key}: protected environment variable {name}")
+        if _CLI_SECRET_ENV_NAME.search(upper_name) or _contains_secret(assignment):
+            raise ValueError(f"{key}: SECRET_VALUE_FORBIDDEN (credential-like environment assignment)")
+        env_name = upper_name if IS_WINDOWS else name
+        if env_name in env:
+            raise ValueError(f"{key}: duplicate environment variable {name}")
+        env[env_name] = value
+    return env
 
 
 def validate_config_entry(key: str, value: Any) -> Any:
@@ -1376,6 +1437,9 @@ def validate_config_entry(key: str, value: Any) -> Any:
     if opt.value_type == "str_list":
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
             raise ValueError(f"{key}: expected array of strings")
+        if key in _CLI_ENV_KEYS:
+            _parse_cli_environment(key, value)
+            return value
         cleaned_list = [item.strip() for item in value]
         if not cleaned_list:
             raise ValueError(f"{key}: array cannot be empty")
@@ -1432,8 +1496,9 @@ def validate_config_dict(
             continue
         if is_repo_config:
             if opt.repo_policy == "forbidden":
+                target = "user config or env" if opt.env_var else "user config"
                 errors.append(
-                    f"{key}: forbidden in repository config ({REPO_CONFIG_FILENAME}); set in user config or env instead"
+                    f"{key}: forbidden in repository config ({REPO_CONFIG_FILENAME}); set in {target} instead"
                 )
                 continue
             if opt.repo_policy == "trusted_only" and not trust_repo_config:
@@ -1515,6 +1580,12 @@ def get_configured_cli_setting(key: str) -> str | None:
     cfg = _load_trusted_user_config_silent()
     val = cfg.get(key)
     return str(val) if val is not None else None
+
+
+def get_configured_cli_environment(participant: str) -> dict[str, str]:
+    """Read the subprocess environment overrides for one CLI from trusted user config."""
+    key = f"cli.{participant}_env"
+    return _parse_cli_environment(key, _load_trusted_user_config_silent().get(key) or [])
 
 
 def validate_recipe_name(recipe: str | None) -> str | None:

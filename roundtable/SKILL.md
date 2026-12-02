@@ -67,6 +67,8 @@ On native Windows, run the installer with `python` (or `py -3`) from PowerShell.
 | Codex CLI | `~/.agents/skills/roundtable` | `$roundtable`. Restart Codex if the skill does not appear |
 | Claude Code | `~/.claude/skills/roundtable` | `/roundtable`. Open a new session and check project trust if the skill does not appear |
 
+The user config at `~/.config/roundtable/config.toml` accepts `cli.agy_env`, `cli.codex_env`, and `cli.claude_env` as arrays of `NAME=value` strings. Roundtable applies each list to the corresponding sub-CLI. To use Codex with a separate existing login, set `cli.codex_env` to a list containing `CODEX_HOME` with that Codex directory's absolute path. [Per-CLI environment settings](https://github.com/ehwan/roundtable-agents/blob/main/docs/commands.md#per-cli-environment-settings)
+
 Open your chosen host inside the project and invoke the skill. For example, launch Codex in the project and enter `$roundtable Discuss and implement CSV export, then ask Claude to review.`
 
 ### Workflow Recipes
