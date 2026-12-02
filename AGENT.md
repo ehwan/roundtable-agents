@@ -25,6 +25,12 @@ Prefer additive changes with stable defaults and discoverable capabilities. For 
 
 Verify affected contracts against fixtures from a prior supported release. Cover mixed skill and runtime versions, session recovery, and rollback where applicable.
 
+## Cross-Platform Parity (Windows and Unix)
+
+When changing a specification, CLI contract, or feature, keep user-visible behavior as consistent as possible across supported Windows and Unix platforms (Linux, macOS, WSL). Preserve matching commands, flags, structured outputs, exit codes, and core workflows; keep platform-specific implementations (such as launchers, path handling, or permission checks) internal behind shared policies.
+
+Verify affected behavior on both platforms when feasible, cover shared contracts in cross-platform tests (such as `tests/test_shared_policy.py` and `tests/test_platform_compat.py`), and document unavoidable platform differences and their reasons.
+
 ## Documentation & README Maintenance Rule
 
 All public repository files (`README.md`, `AGENT.md`, `docs/`, `roundtable/SKILL.md`, `roundtable/rules/`, `roundtable/prompts/`, `roundtable/templates/`, and helper scripts) MUST be written in concise, clear English. Runtime meeting artifacts and outputs continue to follow the user's configured language.
@@ -45,7 +51,7 @@ Treat `README.md` as a **concise abstract and landing page** modeled after top h
 
 1. **README.md**: Update the highlights, visual/workflow diagram, quick start, or at-a-glance command table when user-facing capabilities change — without bloating the abstract.
 2. **Command reference (`docs/commands.md`)**: Ensure every CLI subcommand in `roundtable/scripts/roundtable_rt/cli.py` and wrapper script is documented with concrete examples and realistic sample outputs.
-3. **Skill sync & parity tests**: When `roundtable/` changes, refresh the global developer install via `./scripts/dev_sync.sh` when no active session blocks sync, and ensure `tests/test_docs.py` passes.
+3. **Skill sync & contract tests**: When `roundtable/` changes, refresh the global developer install via `./scripts/dev_sync.sh` when no active session blocks sync, and ensure `tests/test_skill_contract.py` passes.
 
 ## Developer Notes (`.dev-notes/`)
 
@@ -55,7 +61,7 @@ Treat `README.md` as a **concise abstract and landing page** modeled after top h
 
 All features, security boundaries, and core library modules MUST remain covered by automated, hermetic tests. Follow these rules on every change:
 
-1. **New features require unit tests**: Whenever you add a new feature, command, option, or module behavior, add focused unit tests in the same change at the lowest practical layer (`tests/test_unit_<module>.py`, `tests/test_config.py`, `tests/test_docs.py`; reserve `tests/test_acceptance.py` for end-to-end cross-module workflows).
+1. **New features require unit tests**: Whenever you add a new feature, command, option, or module behavior, add focused unit tests in the same change at the lowest practical layer (`tests/test_unit_<module>.py`, `tests/test_config.py`, `tests/test_skill_contract.py`; reserve `tests/test_acceptance.py` for end-to-end cross-module workflows).
 2. **Spec changes update tests**: When a feature's specification intentionally changes, update the affected tests in the same change to assert the new contract cleanly.
 3. **Bug fixes require regression tests**: Every bug fix MUST include a regression test that would fail before the fix and passes after.
 4. **Security boundaries test both sides**: Changes to access controls, path scopes, redaction, or trust boundaries MUST verify both allowed and rejected cases.

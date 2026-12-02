@@ -778,11 +778,11 @@ Sample output (`decide`, excerpt):
 
 ---
 
-## 5. Implementation, Testing, Independent Review & Worktree Apply
+## 5. Implementation, Testing, and Independent Review
 
 ### `roundtable phase`
 
-Transition between `discuss`, `decide`, `implement`, `review`, `complete`, `paused`, and `aborted` with full safety guards. Initial `implement` entry requires `--user-approved` and rejects a dirty Git checkout (`DIRTY_WORKING_TREE`) unless `--allow-dirty` is passed; run `full`-mode meetings in a host- or user-prepared branch or external `git worktree`.
+Transition between `discuss`, `decide`, `implement`, `review`, `complete`, `paused`, and `aborted` with full safety guards. Initial `implement` entry operates directly in the invoked checkout, requires `--user-approved`, and rejects a dirty Git checkout (`DIRTY_WORKING_TREE`) unless `--allow-dirty` is passed.
 
 ```bash
 roundtable phase RT-20261130-101012-a8c4 implement --user-approved

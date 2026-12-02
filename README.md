@@ -63,7 +63,7 @@ Use `$roundtable` in Codex and `/roundtable` in Claude Code and Antigravity.
 
 | Command | What it does |
 | --- | --- |
-| `$roundtable <task>` | Run the default full workflow. After a read-only discussion and decision, you approve implementation. One participant implements in the active checkout, the host runs tests, and another participant reviews the exact tested snapshot. For isolated edits, launch the host in a branch or external Git worktree. |
+| `$roundtable <task>` | Run the default full workflow. After a read-only discussion and decision, you approve implementation. One participant implements in the active checkout, the host runs tests, and another participant reviews the exact tested snapshot. |
 | `$roundtable review [focus]` | Get an independent review against `HEAD` by default, including uncommitted changes and untracked files. Use `--base <ref>` for a committed branch diff. |
 | `$roundtable plan <task>` | Discuss the design in read-only mode and record a `DECISION` with proposed paths and acceptance criteria. |
 | `$roundtable brainstorm <topic>` | Explore options and trade-offs in a fast, read-only discussion with an eight-call budget. |
@@ -97,7 +97,7 @@ flowchart LR
     Review -- "REDESIGN" --> Discuss
 ```
 
-Full mode runs directly in the invoked checkout (start your host in a branch or external Git worktree when you want workspace isolation). The host records the test result and the reviewer binds their verdict to the tested snapshot. Use `roundtable status --watch` to follow turns in a separate terminal, `roundtable view` to inspect the saved discussion and verdict, or `roundtable self rollback` to revert a runtime upgrade. [Command reference](docs/commands.md)
+Full mode runs directly in the invoked checkout; workspace isolation and merging are left to the host or user. The host records the test result and the reviewer binds their verdict to the tested snapshot. Use `roundtable status --watch` to follow turns in a separate terminal, `roundtable view` to inspect the saved discussion and verdict, or `roundtable self rollback` to revert a runtime upgrade. [Command reference](docs/commands.md)
 
 ## Three-Agent Example
 
