@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .constants import get_skill_dir
+from .platform_compat import private_temp_dir
 
 _ROLE_PROMPT_FILES: dict[str, str] = {
     "moderator": "moderator.md",
@@ -78,7 +79,7 @@ def load_manifest() -> dict[str, Any] | None:
 def materialize_schema_file() -> Iterator[Path]:
     """Write the bundled speech-act JSON schema to a private 0600 temp file and clean it up on exit."""
     schema_bytes = load_schema_text().encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix="rt-schema-", suffix=".json")
+    fd, tmp_name = tempfile.mkstemp(prefix="rt-schema-", suffix=".json", dir=private_temp_dir())
     tmp_path = Path(tmp_name)
     try:
         os.chmod(tmp_name, 0o600)

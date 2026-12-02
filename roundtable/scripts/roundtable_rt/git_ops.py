@@ -11,6 +11,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from .platform_compat import O_BINARY, SUPPORTS_DIR_FD, is_link_like
+from .platform_compat import lstat_is_link_like  # Junction-aware on Windows
 from .security import resolve_safe_executable
 from .storage import atomic_write_json, ensure_private_dir, read_json, session_dir, utc_now
 
@@ -31,7 +33,7 @@ class GitUnavailableError(RuntimeError):
 
 
 def _is_git_marker(marker: Path) -> bool:
-    if marker.is_symlink():
+    if lstat_is_link_like(marker):
         return True
     try:
         with os.scandir(marker) as entries:
@@ -118,6 +120,9 @@ def _open_safe_worktree_fd(root: Path, rel: str) -> tuple[int | None, str | None
     if not parts or any(p == ".." for p in parts):
         return None, "invalid_path"
 
+    if not SUPPORTS_DIR_FD:
+        return _open_safe_worktree_fd_by_path(root, parts)
+
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     leaf_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
@@ -172,6 +177,53 @@ def _open_safe_worktree_fd(root: Path, rel: str) -> tuple[int | None, str | None
     finally:
         if dfd is not None:
             os.close(dfd)
+
+
+def _open_safe_worktree_fd_by_path(root: Path, parts: list[str]) -> tuple[int | None, str | None]:
+    """Windows variant: lstat every component, reject links/junctions, then re-check after opening."""
+    current = Path(os.path.realpath(str(root)))
+    for part in parts[:-1]:
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return None, None
+        except OSError as exc:
+            return None, f"ancestor_blocked ({part}: {exc.strerror or exc})"
+        if is_link_like(info):
+            return None, f"symlink_ancestor ({part})"
+        if not stat.S_ISDIR(info.st_mode):
+            return None, None
+
+    leaf = current / parts[-1]
+    try:
+        st_leaf = os.lstat(leaf)
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        return None, f"stat_blocked ({exc.strerror or exc})"
+    if is_link_like(st_leaf):
+        try:
+            target = os.readlink(leaf)
+        except OSError:
+            target = "<unreadable>"
+        return None, f"symlink -> {target}"
+    if stat.S_ISDIR(st_leaf.st_mode):
+        return None, "directory"
+    if not stat.S_ISREG(st_leaf.st_mode):
+        return None, "non_regular_file"
+    try:
+        fd = os.open(leaf, os.O_RDONLY | O_BINARY)
+    except OSError as exc:
+        return None, f"open_blocked ({exc.strerror or exc})"
+    st_open = os.fstat(fd)
+    if (
+        not stat.S_ISREG(st_open.st_mode)
+        or (st_leaf.st_ino and st_open.st_ino and st_leaf.st_ino != st_open.st_ino)
+    ):
+        os.close(fd)
+        return None, "non_regular_file"
+    return fd, None
 
 
 def _read_safe_worktree_bytes(root: Path, rel: str, max_bytes: int | None = None) -> tuple[bytes | None, str | None]:
@@ -268,7 +320,7 @@ def _file_sha256_safe(root: Path, rel: str) -> str:
 
 
 def _file_sha256(path: Path) -> str:
-    if path.is_symlink():
+    if lstat_is_link_like(path):
         target = os.readlink(path)
         return "symlink:" + hashlib.sha256(target.encode("utf-8")).hexdigest()
     if not path.exists():

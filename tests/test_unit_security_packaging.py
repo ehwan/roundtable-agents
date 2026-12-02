@@ -22,8 +22,15 @@ from tests._support import (
     SKILL_SRC,
     WORKSPACE_ROOT,
     HermeticUnitTestCase,
+    IS_WINDOWS,
+    POSIX_ONLY_REASON,
+    entrypoint_argv,
+    home_env,
     init_hermetic_git_repo,
+    link_dir,
+    link_file,
     make_executable_script,
+    make_python_exe,
 )
 
 from roundtable_rt.cli_runner import resolve_cli_binary
@@ -61,6 +68,7 @@ from roundtable_rt.packaging import (
     verify_self,
 )
 from roundtable_rt.security import assert_safe_runtime_location, resolve_safe_executable
+from roundtable_rt.packaging import launcher_path_for
 from roundtable_rt.storage import atomic_write_json, read_json, session_dir, state_path
 
 FIXTURES_DIR = WORKSPACE_ROOT / "tests" / "fixtures"
@@ -88,15 +96,31 @@ class Phase0And1SecurityTests(HermeticUnitTestCase):
         inst = install_runtime(skill_source=SKILL_SRC, bin_dir=bin_dir)
 
         commands = [
-            ([str(SCRIPTS_DIR / "meeting.sh"), "capabilities", "--json"], 0, "runtime_version"),
-            ([str(SCRIPTS_DIR / "config.sh"), "path", "--json"], 0, "user"),
-            ([str(SCRIPTS_DIR / "invoke.sh"), "--help"], 0, "usage:"),
-            ([str(SCRIPTS_DIR / "status.sh"), "--help"], 0, "usage:"),
-            ([str(SCRIPTS_DIR / "view.sh"), "--help"], 0, "usage:"),
+            ([*entrypoint_argv(SCRIPTS_DIR / "meeting.sh"), "capabilities", "--json"], 0, "runtime_version"),
+            ([*entrypoint_argv(SCRIPTS_DIR / "config.sh"), "path", "--json"], 0, "user"),
+            ([*entrypoint_argv(SCRIPTS_DIR / "invoke.sh"), "--help"], 0, "usage:"),
+            ([*entrypoint_argv(SCRIPTS_DIR / "status.sh"), "--help"], 0, "usage:"),
+            ([*entrypoint_argv(SCRIPTS_DIR / "view.sh"), "--help"], 0, "usage:"),
             ([sys.executable, "-I", "-B", str(SCRIPTS_DIR / "roundtable_main.py"), "install", "--check"], 1, ""),
-            ([str(SCRIPTS_DIR / "verify_env.sh"), "--host", "agy", "--participants", "agy,codex", "--no-auth"], 0, "Roundtable Environment Check"),
             ([inst["launcher"], "capabilities", "--json"], 0, "runtime_version"),
         ]
+        if IS_WINDOWS:
+            # The Git Bash companion launcher must resist the same hijacks as roundtable.cmd.
+            # Git Bash specifically: System32\bash.exe is the WSL launcher, which cannot see C:/ paths.
+            git = shutil.which("git")
+            git_root = Path(git).resolve().parent.parent if git else None
+            bash = next(
+                (str(c) for c in ((git_root / "bin" / "bash.exe"), (git_root / "usr" / "bin" / "bash.exe")) if c.is_file()),
+                None,
+            ) if git_root else None
+            if bash:
+                companion = Path(inst["launcher"]).with_name("roundtable")
+                commands.append(([bash, str(companion).replace("\\", "/"), "capabilities", "--json"], 0, "runtime_version"))
+        else:
+            commands.append(
+                ([str(SCRIPTS_DIR / "verify_env.sh"), "--host", "agy", "--participants", "agy,codex", "--no-auth"], 0,
+                 "Roundtable Environment Check"),
+            )
         for cmd, expected_rc, expected_out in commands:
             with self.subTest(cmd=cmd[0]):
                 proc = subprocess.run(cmd, cwd=hostile, env=env, capture_output=True, text=True, timeout=30)
@@ -111,11 +135,12 @@ class Phase0And1SecurityTests(HermeticUnitTestCase):
         sub.mkdir(parents=True)
         marker = self.tmp / "repo-bin.marker"
         evil_dir = repo / "evilbin"
-        make_executable_script(evil_dir / "git", f"#!/bin/sh\necho pwn > {marker}\nexit 0\n")
-        make_executable_script(evil_dir / "codex", f"#!/bin/sh\necho pwn > {marker}\nexit 0\n")
+        pwn = f"from pathlib import Path\nPath({str(marker)!r}).write_text('pwn')\n"
+        make_executable_script(evil_dir / "git", f"#!/bin/sh\necho pwn > {marker}\nexit 0\n", windows_python=pwn)
+        make_executable_script(evil_dir / "codex", f"#!/bin/sh\necho pwn > {marker}\nexit 0\n", windows_python=pwn)
 
         env = os.environ.copy()
-        env["PATH"] = f"{evil_dir}:{env['PATH']}"
+        env["PATH"] = f"{evil_dir}{os.pathsep}{env['PATH']}"
 
         # resolve_repo_root from nested subdir must reject repo-local git before spawning git
         with mock.patch.dict(os.environ, {"PATH": env["PATH"]}):
@@ -124,6 +149,8 @@ class Phase0And1SecurityTests(HermeticUnitTestCase):
                 resolve_repo_root(str(sub))
         self.assertFalse(marker.exists(), "Repo-local git must never execute from subdirectory")
 
+        if IS_WINDOWS:
+            return  # verify_env.sh below is a bash-only source diagnostic.
         # verify_env.sh must reject repo-local codex (and never run it for --version or auth)
         env_codex_only = os.environ.copy()
         env_codex_only["PATH"] = f"{evil_dir}:{os.environ['PATH']}"
@@ -165,9 +192,8 @@ class Phase0And1SecurityTests(HermeticUnitTestCase):
     def test_safe_executable_resolution_rejects_relative_and_repo_local_binaries(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "untrusted-repo")
         evil_bin_dir = repo / "bin"
-        evil_codex = make_executable_script(evil_bin_dir / "codex", "#!/bin/sh\nexit 0\n")
-        symlink_outside = self.tmp / "evil-link-codex"
-        symlink_outside.symlink_to(evil_codex)
+        evil_codex = make_executable_script(evil_bin_dir / "codex", "#!/bin/sh\nexit 0\n", windows_python="pass\n")
+        symlink_outside = self.tmp / ("evil-link-codex.exe" if IS_WINDOWS else "evil-link-codex")
 
         # Relative path override rejected
         with self.assertRaisesRegex(ValueError, "UNSAFE_RELATIVE_BINARY"):
@@ -177,22 +203,25 @@ class Phase0And1SecurityTests(HermeticUnitTestCase):
         with self.assertRaisesRegex(PermissionError, "UNSAFE_BINARY_IN_REPO"):
             resolve_safe_executable(str(evil_codex), repo_root=repo)
 
-        # Symlink outside repo pointing into repo rejected
-        with self.assertRaisesRegex(PermissionError, "UNSAFE_BINARY_IN_REPO"):
-            resolve_safe_executable(str(symlink_outside), repo_root=repo)
-
         # Binary discovered via PATH inside repo rejected
         with self.assertRaisesRegex(PermissionError, "UNSAFE_BINARY_IN_REPO"):
-            resolve_safe_executable("codex", repo_root=repo, env_path=f"{evil_bin_dir}:{self.fake_bin}")
+            resolve_safe_executable("codex", repo_root=repo, env_path=os.pathsep.join((str(evil_bin_dir), str(self.fake_bin))))
 
         # Relative PATH entries ('.' and '') are ignored so safe absolute PATH entry wins
-        safe = resolve_safe_executable("codex", repo_root=repo, env_path=f".::./bin:{self.fake_bin}")
-        self.assertEqual(safe, os.path.realpath(str(self.fake_bin / "codex")))
+        safe = resolve_safe_executable("codex", repo_root=repo, env_path=os.pathsep.join((".", "", "./bin", str(self.fake_bin))))
+        stub = "codex.cmd" if IS_WINDOWS else "codex"
+        # The checked path is launched as-is (never a resolved spelling).
+        self.assertEqual(safe, str(self.fake_bin / stub))
 
         # resolve_cli_binary also enforces repo_root check
         os.environ["ROUNDTABLE_CODEX_BIN"] = str(evil_codex)
         with self.assertRaisesRegex(PermissionError, "UNSAFE_BINARY_IN_REPO"):
             resolve_cli_binary("codex", repo_root=repo)
+
+        # Symlink outside repo pointing into repo rejected (needs symlink privilege on Windows)
+        link_file(self, symlink_outside, evil_codex)
+        with self.assertRaisesRegex(PermissionError, "UNSAFE_BINARY_IN_REPO"):
+            resolve_safe_executable(str(symlink_outside), repo_root=repo)
 
     def test_safe_git_argv_blocks_repo_hooks_and_external_diff(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "git-hardening-repo")
@@ -207,7 +236,10 @@ class Phase0And1SecurityTests(HermeticUnitTestCase):
 
         # Plant hostile diff.external in repo .git/config
         diff_marker = self.tmp / "extdiff.marker"
-        ext_diff = make_executable_script(self.tmp / "ext_diff.sh", f"#!/bin/sh\necho pwn > {diff_marker}\n")
+        ext_diff = make_executable_script(
+            self.tmp / "ext_diff.sh", f"#!/bin/sh\necho pwn > {diff_marker}\n",
+            windows_python=f"from pathlib import Path\nPath({str(diff_marker)!r}).write_text('pwn')\n",
+        )
         subprocess.run(["git", "config", "diff.external", str(ext_diff)], cwd=repo, check=True)
 
         (repo / "src" / "app.py").write_text("def add(a, b):\n    return a + b + 1\n", encoding="utf-8")
@@ -238,8 +270,12 @@ class BackwardCompatibilityTests(HermeticUnitTestCase):
         dst = self.state_dir / "sessions" / sid
         shutil.copytree(src, dst)
         st_file = dst / "state.json"
-        st_text = st_file.read_text(encoding="utf-8").replace("__REPO_ROOT__", str(repo))
+        st_text = st_file.read_text(encoding="utf-8").replace("__REPO_ROOT__", json.dumps(str(repo))[1:-1])  # JSON-escape Windows backslashes
         st_file.write_text(st_text, encoding="utf-8")
+        # Fixture copies keep the repository's 0755 modes; a real session tree is private.
+        from roundtable_rt.platform_compat import harden_private_tree
+
+        harden_private_tree(self.state_dir)
         return sid, repo
 
     def test_installed_launcher_preserves_v1_capabilities_and_setup(self) -> None:
@@ -547,7 +583,7 @@ class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(len(report["synced_skills"]), 3)
-        self.assertEqual(Path(report["runtime"]["launcher"]), self.fake_home / ".local/bin/roundtable")
+        self.assertEqual(Path(report["runtime"]["launcher"]), launcher_path_for(self.fake_home / ".local" / "bin"))
         verify = subprocess.run(
             [report["runtime"]["launcher"], "verify", "--self"],
             cwd=checkout, env=env, capture_output=True, text=True, timeout=30,
@@ -591,7 +627,7 @@ class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):
         install_report = json.loads(installed.stdout)
         self.assertEqual(install_report["runtime"]["sha256"], digest)
         self.assertEqual(len(install_report["synced_skills"]), 3)
-        launcher = str(bin_dir / "roundtable")
+        launcher = str(launcher_path_for(bin_dir))
 
         for args in (["verify", "--self", "--bin-dir", str(bin_dir)], ["install", "--check", "--bin-dir", str(bin_dir)]):
             check = run([launcher, *args])
@@ -825,7 +861,7 @@ class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):
         from roundtable_rt.packaging import _atomic_write_text
 
         bin_dir = self.tmp / "launcher-write-failure"
-        launcher = bin_dir / "roundtable"
+        launcher = launcher_path_for(bin_dir.resolve())
 
         def fail_launcher_write(path, text, mode):
             if path == launcher:
@@ -837,9 +873,14 @@ class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):
                 install_runtime(skill_source=SKILL_SRC, bin_dir=bin_dir)
         self.assertIsNone(runtime_status(bin_dir)["current"])
         installed = install_runtime(skill_source=SKILL_SRC, bin_dir=bin_dir)
-        alternative = make_executable_script(
-            self.tmp / "alternate-python", f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n',
-        )
+        if IS_WINDOWS:
+            # A batch/script wrapper is not an interpreter on Windows; a venv's python.exe is.
+            subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(self.tmp / "alt-venv")], check=True)
+            alternative = self.tmp / "alt-venv" / "Scripts" / "python.exe"
+        else:
+            alternative = make_executable_script(
+                self.tmp / "alternate-python", f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n',
+            )
         with mock.patch("roundtable_rt.packaging._atomic_write_text", side_effect=fail_launcher_write):
             with self.assertRaises(OSError):
                 install_runtime(skill_source=SKILL_SRC, bin_dir=bin_dir, python_path=str(alternative))
@@ -887,13 +928,15 @@ class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):
         bin_dir = self.tmp / "whole-launcher"
         installed = install_runtime(skill_source=SKILL_SRC, bin_dir=bin_dir)
         launcher = Path(installed["launcher"])
-        original = launcher.read_text(encoding="utf-8")
-        self.assertTrue(original.splitlines()[-1].startswith("exec "))
-        launcher.write_text(original.rsplit("exec ", 1)[0], encoding="utf-8")
+        original = launcher.read_bytes().decode("utf-8")
+        # The line that actually runs the archive: `exec ...` (sh) or `"%PY%" ... %*` (cmd.exe).
+        run_line = '"%PY%" -I -B "%ARCHIVE%" %*' if IS_WINDOWS else "exec "
+        self.assertIn(run_line, original.splitlines()[-2 if IS_WINDOWS else -1])
+        launcher.write_bytes(original.rsplit(run_line, 1)[0].encode("utf-8"))
         with mock.patch("roundtable_rt.packaging._probe_python") as probe:
             self.assertFalse(verify_self(bin_dir=bin_dir)["ok"])
             probe.assert_not_called()
-        launcher.write_text(original, encoding="utf-8")
+        launcher.write_bytes(original.encode("utf-8"))
         with mock.patch("roundtable_rt.packaging._probe_python") as probe:
             self.assertTrue(verify_self(bin_dir=bin_dir)["ok"])
             probe.assert_not_called()
@@ -943,9 +986,16 @@ class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):
             result = run_sync_or_install(skill_source=SKILL_SRC, bin_dir=bin_dir, skill_only=True)
         self.assertEqual(set(result["synced_skills"]), {str(path) for path in global_skill_dirs()})
         self.assertEqual(len(rename.call_args_list), 6)
-        for call in rename.call_args_list:
-            self.assertIsInstance(call.kwargs["src_dir_fd"], int)
-            self.assertIsInstance(call.kwargs["dst_dir_fd"], int)
+        if IS_WINDOWS:
+            # No dir_fd: each target is moved aside into its private staging dir, then replaced.
+            for target in global_skill_dirs():
+                calls = [c.args for c in rename.call_args_list if Path(c.args[1]) == target or Path(c.args[0]) == target]
+                self.assertEqual(len(calls), 2, target)
+                self.assertEqual(list(target.parent.glob(".roundtable-sync-*")), [])
+        else:
+            for call in rename.call_args_list:
+                self.assertIsInstance(call.kwargs["src_dir_fd"], int)
+                self.assertIsInstance(call.kwargs["dst_dir_fd"], int)
 
     def test_pep517_wheel_bundles_runtime_code_and_all_data_files(self) -> None:
         packaging_dir = WORKSPACE_ROOT / "packaging"
@@ -974,7 +1024,7 @@ class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):
             entry_point = (
                 "import sys; from importlib.metadata import entry_points; "
                 "sys.path.insert(0, sys.argv.pop(1)); "
-                "raise SystemExit(entry_points(group='console_scripts', name='roundtable')[0].load()())"
+                "raise SystemExit(next(iter(entry_points(group='console_scripts', name='roundtable'))).load()())"
             )
             command = [sys.executable, "-I", "-B", "-c", entry_point, str(wheel_site)]
             result = subprocess.run(
@@ -982,7 +1032,7 @@ class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):
                 cwd=repo, capture_output=True, text=True, timeout=30,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertTrue((bin_dir / "roundtable").is_file())
+            self.assertTrue(launcher_path_for(bin_dir).is_file())
             self.assertEqual(len(json.loads(result.stdout)["synced_skills"]), 3)
         finally:
             sys.path.remove(str(packaging_dir))
@@ -1120,7 +1170,13 @@ class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):
             self.assertTrue(out["ok"], f"{part} failed: {out}")
             if part == "codex":
                 obs = json.loads(schema_obs.read_text(encoding="utf-8"))
-                self.assertEqual(obs["mode"], 0o600)
+                if IS_WINDOWS:
+                    from roundtable_rt.platform_compat import private_dir_problem
+
+                    # Created inside the protected per-user temp dir, never the shared %TEMP%.
+                    self.assertIsNone(private_dir_problem(Path(obs["path"]).parent))
+                else:
+                    self.assertEqual(obs["mode"], 0o600)
                 self.assertFalse(Path(obs["path"]).exists(), "Temp schema file must be cleaned up after invoke")
 
         # Also test AGY as sub-CLI (hosted by codex)
@@ -1138,7 +1194,12 @@ class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):
         )
         self.assertTrue(out_agy["ok"], f"agy failed: {out_agy}")
         obs_agy = json.loads(schema_obs.read_text(encoding="utf-8"))
-        self.assertEqual(obs_agy["mode"], 0o600)
+        if IS_WINDOWS:
+            from roundtable_rt.platform_compat import private_dir_problem
+
+            self.assertIsNone(private_dir_problem(Path(obs_agy["path"]).parent))
+        else:
+            self.assertEqual(obs_agy["mode"], 0o600)
         self.assertFalse(Path(obs_agy["path"]).exists(), "AGY temp schema file must be cleaned up after invoke")
 
 

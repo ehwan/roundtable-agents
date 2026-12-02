@@ -43,6 +43,7 @@ from .constants import (
 )
 from .packaging import (
     default_bin_dir,
+    launcher_path_for,
     rollback_runtime,
     run_sync_or_install,
     runtime_status,
@@ -149,6 +150,67 @@ def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
+MAX_TEXT_FILE_BYTES = 1024 * 1024
+_TEXT_FILE_DESTS: dict[str, tuple[str, bool]] = {}
+
+
+def _add_text_arg(parser: argparse.ArgumentParser, flag: str, *, required: bool = False, default: Any = None, append: bool = False) -> None:
+    """Add ``--x`` plus ``--x-file PATH`` (UTF-8, ``-`` = stdin).
+
+    Windows PowerShell and the ``roundtable.cmd`` launcher cannot carry newlines or embedded
+    double quotes in native-command arguments, so host-authored text needs a file channel.
+    """
+    dest = flag.lstrip("-").replace("-", "_")
+    file_dest = f"{dest}_file"
+    _TEXT_FILE_DESTS[file_dest] = (dest, append)
+    if append:
+        parser.add_argument(flag, dest=dest, action="append", default=[])
+        parser.add_argument(f"{flag}-file", dest=file_dest, action="append", default=[], metavar="PATH",
+                            help=f"Read one {flag} entry from a UTF-8 file ('-' for stdin); repeatable")
+        return
+    group = parser.add_mutually_exclusive_group(required=required)
+    group.add_argument(flag, dest=dest, default=default)
+    group.add_argument(f"{flag}-file", dest=file_dest, default=None, metavar="PATH",
+                       help=f"Read {flag} from a UTF-8 file ('-' for stdin)")
+
+
+def _read_text_file_arg(path: str, flag: str, stdin_used: list[bool]) -> str:
+    if not path:
+        raise ValueError(f"--{flag}-file: path must not be empty")
+    if path == "-":
+        if stdin_used[0]:
+            raise ValueError(f"--{flag}-file: stdin ('-') can only be used once per command")
+        stdin_used[0] = True
+        data = sys.stdin.buffer.read(MAX_TEXT_FILE_BYTES + 1)
+    else:
+        with open(path, "rb") as handle:
+            data = handle.read(MAX_TEXT_FILE_BYTES + 1)
+    if len(data) > MAX_TEXT_FILE_BYTES:
+        raise ValueError(f"--{flag}-file exceeds {MAX_TEXT_FILE_BYTES} bytes: {path}")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"--{flag}-file must be UTF-8 text: {path}") from exc
+    # Normalise Windows line endings and drop the single trailing newline editors append.
+    text = text.replace("\r\n", "\n")
+    return text[:-1] if text.endswith("\n") else text
+
+
+def _resolve_text_file_args(args: argparse.Namespace) -> None:
+    stdin_used = [False]
+    for file_dest, (dest, append) in _TEXT_FILE_DESTS.items():
+        value = getattr(args, file_dest, None)
+        if value is None or (append and not value):
+            continue
+        flag = dest.replace("_", "-")
+        if append:
+            current = list(getattr(args, dest, None) or [])
+            current.extend(_read_text_file_arg(path, flag, stdin_used) for path in value)
+            setattr(args, dest, current)
+        else:
+            setattr(args, dest, _read_text_file_arg(value, flag, stdin_used))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="roundtable", description="Roundtable Agent Skill engine")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -157,9 +219,9 @@ def main(argv: list[str] | None = None) -> int:
     p_init = sub.add_parser("init", help="Start a new isolated roundtable session")
     p_init.add_argument("--repo", required=True)
     p_init.add_argument("--title", required=True)
-    p_init.add_argument("--agenda", required=True)
-    p_init.add_argument("--scope", default="")
-    p_init.add_argument("--acceptance", action="append", default=[])
+    _add_text_arg(p_init, "--agenda", required=True)
+    _add_text_arg(p_init, "--scope", default="")
+    _add_text_arg(p_init, "--acceptance", append=True)
     p_init.add_argument("--mode", default=None, choices=["full", "discuss", "plan", "review"])
     p_init.add_argument("--profile", default=None, choices=["fast", "balanced", "deep"])
     p_init.add_argument("--recipe", default=None, choices=RECIPES)
@@ -238,8 +300,8 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument("--speaker", required=True)
     p_rec.add_argument("--role", required=True)
     p_rec.add_argument("--type", dest="entry_type", required=True)
-    p_rec.add_argument("--summary", required=True)
-    p_rec.add_argument("--content", required=True)
+    _add_text_arg(p_rec, "--summary", required=True)
+    _add_text_arg(p_rec, "--content", required=True)
     p_rec.add_argument("--target", default=None)
     p_rec.add_argument("--reply-to", type=int, default=None)
     p_rec.add_argument("--evidence", action="append", default=[])
@@ -256,31 +318,31 @@ def main(argv: list[str] | None = None) -> int:
     p_unb.add_argument("session_id")
     p_unb.add_argument("--block-seq", type=int, required=True)
     p_unb.add_argument("--by", required=True)
-    p_unb.add_argument("--reason", required=True)
+    _add_text_arg(p_unb, "--reason", required=True)
 
     # moderator-check
     p_mc = sub.add_parser("moderator-check", help="Record moderator progress/stall check")
     p_mc.add_argument("session_id")
     p_mc.add_argument("--by", required=True)
     p_mc.add_argument("--made-progress", required=True, choices=["true", "false"])
-    p_mc.add_argument("--evidence", default="")
-    p_mc.add_argument("--summary", default="")
+    _add_text_arg(p_mc, "--evidence", default="")
+    _add_text_arg(p_mc, "--summary", default="")
 
     # decide
     p_dec = sub.add_parser("decide", help="Record moderator DECISION and assign implementer/reviewer")
     p_dec.add_argument("session_id")
     p_dec.add_argument("--by", required=True)
     p_dec.add_argument("--decision-id", required=True)
-    p_dec.add_argument("--chosen", required=True)
-    p_dec.add_argument("--rationale", required=True)
-    p_dec.add_argument("--scope", required=True)
+    _add_text_arg(p_dec, "--chosen", required=True)
+    _add_text_arg(p_dec, "--rationale", required=True)
+    _add_text_arg(p_dec, "--scope", required=True)
     p_dec.add_argument("--implementer", default=None)
     p_dec.add_argument("--reviewer", default=None)
     p_dec.add_argument("--allowed-path", action="append", default=[])
     p_dec.add_argument("--risk", action="append", default=[])
-    p_dec.add_argument("--dissent", action="append", default=[])
-    p_dec.add_argument("--criteria", action="append", default=[])
-    p_dec.add_argument("--summary", default="")
+    _add_text_arg(p_dec, "--dissent", append=True)
+    _add_text_arg(p_dec, "--criteria", append=True)
+    _add_text_arg(p_dec, "--summary", default="")
 
     # phase
     p_ph = sub.add_parser("phase", help="Transition session phase with safety guards")
@@ -328,7 +390,7 @@ def main(argv: list[str] | None = None) -> int:
     p_stp = sub.add_parser("step", help="Inspect next turn + status, optionally executing the next sub-CLI turn")
     p_stp.add_argument("session_id")
     p_stp.add_argument("--execute", action="store_true")
-    p_stp.add_argument("--task", default="")
+    _add_text_arg(p_stp, "--task", default="")
 
     # record-review
     p_rev = sub.add_parser("record-review", help="Record independent review verdict bound to snapshot")
@@ -337,21 +399,21 @@ def main(argv: list[str] | None = None) -> int:
     p_rev.add_argument("--verdict", required=True, choices=["APPROVE", "REQUEST_CHANGES", "REDESIGN"])
     p_rev.add_argument("--snapshot-id", required=True)
     p_rev.add_argument("--severity", default="none", choices=["none", "low", "medium", "high", "critical"])
-    p_rev.add_argument("--summary", required=True)
-    p_rev.add_argument("--content", required=True)
+    _add_text_arg(p_rev, "--summary", required=True)
+    _add_text_arg(p_rev, "--content", required=True)
     p_rev.add_argument("--unverified", action="append", default=[])
-    p_rev.add_argument("--finding", action="append", default=[])
+    _add_text_arg(p_rev, "--finding", append=True)
 
     # knowledge
     p_kn = sub.add_parser("knowledge", help="Append verified repository fact to session knowledge.md")
     p_kn.add_argument("session_id")
-    p_kn.add_argument("--add", required=True)
+    _add_text_arg(p_kn, "--add", required=True)
     p_kn.add_argument("--source", default="host")
 
     # summary
     p_sum = sub.add_parser("summary", help="Write/update session summary.md with #seq watermark")
     p_sum.add_argument("session_id")
-    p_sum.add_argument("--content", required=True)
+    _add_text_arg(p_sum, "--content", required=True)
     p_sum.add_argument("--watermark-seq", type=int, default=None)
 
     # override-limit
@@ -383,7 +445,7 @@ def main(argv: list[str] | None = None) -> int:
     p_inv.add_argument("--participant", required=True, choices=PARTICIPANTS)
     p_inv.add_argument("--role", default="participant", choices=["participant", "moderator", "implementer", "reviewer"])
     p_inv.add_argument("--mode", default="read-only", choices=["read-only", "write"])
-    p_inv.add_argument("--task", default="")
+    _add_text_arg(p_inv, "--task", default="")
     p_inv.add_argument("--allowed-path", action="append", default=[])
     p_inv.add_argument("--snapshot-id", default=None)
     p_inv.add_argument("--model", default=None)
@@ -471,6 +533,10 @@ def main(argv: list[str] | None = None) -> int:
     p_self_rb.add_argument("--json", dest="as_json", action="store_true")
 
     args = parser.parse_args(argv)
+    try:
+        _resolve_text_file_args(args)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
     try:
         if args.cmd in ("status", "view", "export", "config", "install", "self", "verify") and os.environ.get("ROUNDTABLE_SUBCLI") == "1":
@@ -1027,7 +1093,7 @@ def main(argv: list[str] | None = None) -> int:
                 ],
                 "runtime_path": str(get_runtime_path()),
                 "is_zipapp": is_zipapp_runtime(),
-                "launcher_default": str(default_bin_dir() / "roundtable"),
+                "launcher_default": str(launcher_path_for(default_bin_dir())),
                 "python_version": f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}",
             }
             if args.as_json:

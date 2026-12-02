@@ -14,8 +14,10 @@ from .config import scoped_repo_root, validate_configured_state_root
 from .constants import redact_secrets, redact_secrets_deep
 from .engine_state import _load_state, validate_state_schema, work_root
 from .git_ops import git_path_is_tracked, is_git_repo, resolve_repo_root
+from .platform_compat import O_BINARY, SUPPORTS_DIR_FD, is_link_like, private_dir_problem, read_is_ignore_all, replace_file
+from .platform_compat import lstat_is_link_like  # Junction-aware on Windows
 from .security import assert_safe_runtime_location
-from .storage import get_state_root, read_json, read_transcript, session_dir
+from .storage import check_state_access, get_state_root, read_json, read_transcript, session_dir
 
 
 def list_sessions(repo: str | None = None) -> list[dict[str, Any]]:
@@ -23,13 +25,24 @@ def list_sessions(repo: str | None = None) -> list[dict[str, Any]]:
     scoped_target = resolve_repo_root(os.path.expanduser(repo)) if repo is not None else None
     assert_safe_runtime_location(scoped_target)
     with scoped_repo_root(scoped_target):
-        project_storage = validate_configured_state_root(scoped_target)
+        validate_configured_state_root(scoped_target)
         sroot = get_state_root(scoped_target) / "sessions"
+        check_state_access()  # Same non-mutating root/sessions checks as status and view.
         if not sroot.exists():
             return []
         out: list[dict[str, Any]] = []
         for child in sorted(sroot.iterdir()):
-            if not child.is_dir() or (project_storage and child.is_symlink()):
+            # Classify with lstat before touching metadata: never follow a linked session directory.
+            try:
+                info = os.lstat(child)
+            except FileNotFoundError:
+                continue
+            if is_link_like(info) or not stat.S_ISDIR(info.st_mode):
+                continue
+            problem = private_dir_problem(child, require_protected=False)
+            if problem is not None:
+                if repo is None:
+                    out.append({"id": child.name, "unsafe": True, "error": f"not private: {problem}"})
                 continue
             sp = child / "state.json"
             if not sp.exists():
@@ -166,6 +179,102 @@ def _write_export_file(directory: int, name: str, text: str) -> None:
             pass
 
 
+def _assert_stable_export_dir(directory: Path, expected: os.stat_result) -> None:
+    """Fail if the export directory was swapped for a link/junction or another directory meanwhile."""
+    info = os.lstat(directory)
+    if (
+        is_link_like(info)
+        or not stat.S_ISDIR(info.st_mode)
+        or (expected.st_ino and info.st_ino and (info.st_ino, info.st_dev) != (expected.st_ino, expected.st_dev))
+    ):
+        raise ValueError(f"Export refused: {directory.name!r} changed while exporting")
+
+
+def _write_export_file_by_path(directory: Path, name: str, text: str, expected: os.stat_result | None = None) -> None:
+    # ``expected`` is the identity verified by the directory walk, so a swap after the walk is caught too.
+    expected = expected or os.lstat(directory)
+    _assert_stable_export_dir(directory, expected)
+    temporary = directory / f".export-{uuid.uuid4().hex}.tmp"
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | O_BINARY, 0o600)
+    identity = os.fstat(fd)
+
+    def still_ours() -> bool:
+        """The pathname still names the very file we created (never act on a replacement)."""
+        try:
+            placed = os.lstat(temporary)
+        except FileNotFoundError:
+            return False
+        if is_link_like(placed) or not stat.S_ISREG(placed.st_mode):
+            return False
+        return not identity.st_ino or (placed.st_dev, placed.st_ino) == (identity.st_dev, identity.st_ino)
+
+    published = False
+    try:
+        # Before writing any content, prove the new file really sits in the verified directory.
+        try:
+            _assert_stable_export_dir(directory, expected)
+            if not still_ours():
+                raise ValueError(f"Export refused: {name} temporary file changed while exporting")
+        except BaseException:
+            os.close(fd)
+            raise
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        _assert_stable_export_dir(directory, expected)
+        if not still_ours():
+            raise ValueError(f"Export refused: {name} temporary file changed while exporting")
+        replace_file(temporary, directory / name)
+        published = True
+    finally:
+        # Remove only our own leftover; a replaced pathname is left untouched for inspection.
+        if not published and still_ours():
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+
+
+def _export_documents_by_path(root: Path, parts: tuple[str, ...], documents: dict[str, str]) -> None:
+    """Windows variant of the export walk: reject links/junctions at every level by lstat."""
+    directory = root
+    for depth, part in enumerate((".roundtable", *parts)):
+        directory = directory / part
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            pass
+        info = os.lstat(directory)
+        if is_link_like(info) or not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"Export refused: {part!r} must be a real directory (no symlinks)")
+        entries = os.listdir(directory)
+        if ".git" in entries:
+            raise ValueError("Export refused: destination is inside a nested Git repository")
+        if depth == 0:
+            if ".gitignore" not in entries:
+                if entries:
+                    raise ValueError("Export refused: existing .roundtable has no export ignore file")
+                _write_export_file_by_path(directory, ".gitignore", "*\n", info)
+            else:
+                ignore = directory / ".gitignore"
+                ignore_info = os.lstat(ignore)
+                valid = not is_link_like(ignore_info) and stat.S_ISREG(ignore_info.st_mode)
+                if valid:
+                    with open(ignore, "rb") as handle:
+                        valid = read_is_ignore_all(handle)
+                if not valid:
+                    raise ValueError("Export refused: existing .roundtable/.gitignore must contain only '*'")
+    destination = info
+    for name in documents:
+        try:
+            existing = os.lstat(directory / name)
+        except FileNotFoundError:
+            continue
+        if is_link_like(existing) or not stat.S_ISREG(existing.st_mode):
+            raise ValueError(f"Export refused: {name} must be a regular file")
+    for name, text in documents.items():
+        _write_export_file_by_path(directory, name, text + "\n", destination)
+
+
 def export_session_to_repo(session_id: str, out: str | None = None) -> dict[str, Any]:
     """Write only redacted Markdown beneath the original repository's ignored directory."""
     state = _load_state(session_id)
@@ -195,6 +304,10 @@ def export_session_to_repo(session_id: str, out: str | None = None) -> dict[str,
     for name in ("summary", "decision", "review"):
         documents[f"{name}.md"] = view_session(session_id, name)["formatted"]
 
+    if not SUPPORTS_DIR_FD:
+        _export_documents_by_path(root, parts, documents)
+        return {"session_id": session_id, "out": str(destination), "files": list(documents)}
+
     with ExitStack() as stack:
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         directory = os.open(root, flags)
@@ -220,7 +333,7 @@ def export_session_to_repo(session_id: str, out: str | None = None) -> dict[str,
                 else:
                     ignore_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
                     with os.fdopen(os.open(".gitignore", ignore_flags, dir_fd=directory), "rb") as handle:
-                        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode) or handle.read(16) not in (b"*", b"*\n", b"*\r\n"):
+                        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode) or not read_is_ignore_all(handle):
                             raise ValueError("Export refused: existing .roundtable/.gitignore must contain only '*'")
         for name in documents:
             try:

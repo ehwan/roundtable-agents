@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import fcntl
 import hashlib
 import json
 import os
@@ -16,6 +15,22 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .config import validate_configured_state_root
+from .platform_compat import (
+    IS_WINDOWS,
+    O_BINARY,
+    O_NOFOLLOW,
+    O_NONBLOCK,
+    fchmod_if_supported,
+    harden_private_dir,
+    is_link_like,
+    is_pid_alive,
+    lock_fd,
+    lstat_is_link_like,
+    private_dir_problem,
+    replace_file,
+    unlock_fd,
+    validate_session_id,
+)
 from .constants import MAX_STATE_SCHEMA_VERSION, MIN_STATE_SCHEMA_VERSION, get_state_root, redact_secrets
 
 
@@ -60,11 +75,24 @@ def unix_now() -> float:
 
 
 def ensure_private_dir(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
+    """Create ``path`` private (POSIX 0700; Windows owner-only protected DACL).
+
+    Existing directories are left as they are on every platform: ordinary writes never repair
+    permissions (only ``init`` does), and the access checks refuse a non-private state tree.
+    """
+    # Create every missing component (top-down) private, not just the leaf: mkdir(parents=True)
+    # would give intermediate directories such as ``sessions`` the umask default on POSIX.
+    missing: list[Path] = []
+    probe = path
+    while not probe.exists() and probe != probe.parent:
+        missing.append(probe)
+        probe = probe.parent
+    for component in reversed(missing):
+        try:
+            component.mkdir(mode=0o700)
+        except FileExistsError:
+            continue  # Created concurrently; the access checks decide whether it is acceptable.
+        harden_private_dir(component)
     return path
 
 
@@ -78,7 +106,7 @@ def atomic_write_text(path: Path, text: str) -> None:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
+        replace_file(tmp_name, path)
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -98,9 +126,65 @@ def read_json(path: Path) -> Any:
 
 
 def session_dir(session_id: str) -> Path:
-    if not session_id or "/" in session_id or "\\" in session_id or ".." in session_id:
-        raise ValueError(f"Invalid session_id: {session_id!r}")
-    return get_state_root() / "sessions" / session_id
+    validate_session_id(session_id)
+    path = get_state_root() / "sessions" / session_id
+    # Readers such as status/view never take the session lock, so the access checks live here, on
+    # the one path every session access resolves through (same policy on every platform).
+    check_state_access(path)
+    return path
+
+
+def check_state_access(session_path: Path | None = None) -> None:
+    """Non-mutating access check shared by readers, writers and listings on every platform.
+
+    The configured state root must be a real, private directory (see ``_state_root_guard``), and
+    ``sessions`` plus the given session directory, when they exist, must be real (no symlink or
+    junction) and private (they may only inherit from the root on Windows). Nothing is repaired
+    here; only ``init`` repairs state permissions.
+    """
+    _state_root_guard()
+    sessions = get_state_root() / "sessions"
+    for component in (sessions, session_path):
+        if component is None:
+            continue
+        try:
+            info = os.lstat(component)
+        except FileNotFoundError:
+            continue
+        if is_link_like(info) or not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"UNSAFE_STATE_DIR: {component} must be a real directory, not a link or junction")
+        problem = private_dir_problem(component, require_protected=False)
+        if problem is not None:
+            raise ValueError(
+                f"UNSAFE_STATE_DIR: {component} is not private to the current user ({problem}). "
+                "Run 'roundtable init' once to repair it."
+            )
+
+
+def _state_root_guard() -> None:
+    """The *configured* (unresolved) state root must be a real, private directory.
+
+    ``get_state_root()`` canonicalises the path, which would hide a symlink or junction at the root
+    itself, so the unresolved path is checked. The check is deliberately not cached: long-running
+    readers such as ``status --watch`` must notice a root whose permissions are widened or which is
+    swapped for a link between refreshes. A root that does not exist yet has nothing to protect
+    (init creates it privately).
+    """
+    from .config import get_configured_state_root
+
+    configured = get_configured_state_root(resolve=False)
+    try:
+        info = os.lstat(configured)
+    except FileNotFoundError:
+        return
+    if is_link_like(info) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"UNSAFE_STATE_DIR: {configured} must be a real directory, not a link or junction")
+    problem = private_dir_problem(configured)
+    if problem is not None:
+        raise ValueError(
+            f"UNSAFE_STATE_DIR: {configured} is not private to the current user ({problem}). "
+            "Run 'roundtable init' once to repair it."
+        )
 
 
 def state_path(session_id: str) -> Path:
@@ -113,12 +197,14 @@ def transcript_path(session_id: str) -> Path:
 
 def append_live_event(session_id: str, event: dict[str, Any]) -> None:
     path = session_dir(session_id) / "live_events.jsonl"
-    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    if lstat_is_link_like(path):
+        raise OSError("Activity log is not a regular file")
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_BINARY
     fd = os.open(path, flags, 0o600)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError("Activity log is not a regular file")
-        os.fchmod(fd, 0o600)
+        fchmod_if_supported(fd, 0o600)
         os.write(fd, (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8"))
     finally:
         os.close(fd)
@@ -128,7 +214,9 @@ def read_recent_live_events(session_id: str) -> list[dict[str, Any]]:
     """Read a bounded tail and skip any partial append, without taking a lock."""
     path = session_dir(session_id) / "live_events.jsonl"
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        if lstat_is_link_like(path):
+            return []
+        fd = os.open(path, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_BINARY)
         with os.fdopen(fd, "rb") as handle:
             info = os.fstat(handle.fileno())
             if not stat.S_ISREG(info.st_mode):
@@ -171,19 +259,18 @@ def write_diagnostic_log(session_id: str, name: str, payload: dict[str, Any]) ->
 @contextlib.contextmanager
 def session_lock(session_id: str, timeout_sec: float = 15.0) -> Iterator[None]:
     """Exclusive per-session lock stored outside the session dir so deletion stays serialized."""
-    if not session_id or "/" in session_id or "\\" in session_id or ".." in session_id:
-        raise ValueError(f"Invalid session_id: {session_id!r}")
-    if validate_configured_state_root(require_initialized=True) and session_dir(session_id).is_symlink():
+    validate_session_id(session_id)
+    if validate_configured_state_root(require_initialized=True) and lstat_is_link_like(session_dir(session_id)):
         raise ValueError(f"UNSAFE_REPO_STATE_DIR: session {session_id} must be a real directory")
     ldir = ensure_private_dir(get_state_root() / "locks")
     digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:24]
     lpath = ldir / f"session-{digest}.flock"
-    fd = os.open(str(lpath), os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(str(lpath), os.O_CREAT | os.O_RDWR | O_BINARY, 0o600)
     deadline = time.monotonic() + timeout_sec
     try:
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_fd(fd, blocking=False)
                 break
             except OSError as exc:
                 if exc.errno not in (errno.EACCES, errno.EAGAIN):
@@ -194,23 +281,9 @@ def session_lock(session_id: str, timeout_sec: float = 15.0) -> Iterator[None]:
         yield
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            unlock_fd(fd)
         finally:
             os.close(fd)
-
-
-def is_pid_alive(pid: int | None) -> bool:
-    if not pid or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
 
 
 def worktree_lock_paths(repo_root: str) -> tuple[Path, Path]:
@@ -242,9 +315,9 @@ def acquire_worktree_write_lock(
 ) -> dict[str, Any]:
     """Acquire persistent single-writer lock for a repository worktree across all sessions."""
     flock_path, meta_path = worktree_lock_paths(repo_root)
-    fd = os.open(str(flock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(str(flock_path), os.O_CREAT | os.O_RDWR | O_BINARY, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        lock_fd(fd)
         if meta_path.exists():
             try:
                 existing = read_json(meta_path)
@@ -296,7 +369,7 @@ def acquire_worktree_write_lock(
         atomic_write_json(meta_path, meta)
         return meta
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        unlock_fd(fd)
         os.close(fd)
 
 
@@ -308,9 +381,9 @@ def update_worktree_lock_pid(
     expected_invocation_id: str | None = None,
 ) -> bool:
     flock_path, meta_path = worktree_lock_paths(repo_root)
-    fd = os.open(str(flock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(str(flock_path), os.O_CREAT | os.O_RDWR | O_BINARY, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        lock_fd(fd)
         if not meta_path.exists():
             return False
         meta = read_json(meta_path)
@@ -324,15 +397,15 @@ def update_worktree_lock_pid(
         atomic_write_json(meta_path, meta)
         return True
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        unlock_fd(fd)
         os.close(fd)
 
 
 def release_worktree_write_lock(repo_root: str, session_id: str, force: bool = False) -> bool:
     flock_path, meta_path = worktree_lock_paths(repo_root)
-    fd = os.open(str(flock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(str(flock_path), os.O_CREAT | os.O_RDWR | O_BINARY, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        lock_fd(fd)
         if not meta_path.exists():
             return False
         try:
@@ -351,7 +424,7 @@ def release_worktree_write_lock(repo_root: str, session_id: str, force: bool = F
         meta_path.unlink(missing_ok=True)
         return True
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        unlock_fd(fd)
         os.close(fd)
 
 
@@ -432,7 +505,7 @@ def append_transcript_entry(session_id: str, entry: dict[str, Any]) -> dict[str,
     committed.setdefault("ts", utc_now())
 
     line = json.dumps(committed, ensure_ascii=False) + "\n"
-    fd = os.open(str(tpath), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+    fd = os.open(str(tpath), os.O_CREAT | os.O_WRONLY | os.O_APPEND | O_BINARY, 0o600)
     try:
         os.write(fd, line.encode("utf-8"))
         os.fsync(fd)

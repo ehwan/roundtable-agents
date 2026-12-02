@@ -10,7 +10,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from tests._support import HermeticUnitTestCase, WORKSPACE_ROOT, git_porcelain_status
+from tests._support import IS_WINDOWS, assert_private_mode, HermeticUnitTestCase, WORKSPACE_ROOT, git_porcelain_status, link_dir, link_file
 
 from roundtable_rt.constants import (  # noqa: E402
     DEFAULT_LIMITS,
@@ -238,8 +238,8 @@ class StorageUnitTests(HermeticUnitTestCase):
     def test_atomic_writes_permissions_and_session_dir_guards(self) -> None:
         target = self.tmp / "priv" / "data.json"
         atomic_write_json(target, {"ok": True})
-        self.assertEqual(stat.S_IMODE(target.parent.stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        assert_private_mode(self, target.parent, 0o700)
+        assert_private_mode(self, target, 0o600)
         self.assertEqual(read_json(target), {"ok": True})
 
         for bad_id in ("", "../escape", "a/b", "a\\b", ".."):
@@ -266,7 +266,7 @@ class StorageUnitTests(HermeticUnitTestCase):
         ensure_private_dir(session_dir(sid_sym))
         real_target = self.tmp / "outside.jsonl"
         real_target.write_text("", encoding="utf-8")
-        (session_dir(sid_sym) / "live_events.jsonl").symlink_to(real_target)
+        link_file(self, session_dir(sid_sym) / "live_events.jsonl", real_target)
         with self.assertRaises(OSError):
             append_live_event(sid_sym, {"tool": "Read"})
         self.assertEqual(read_recent_live_events(sid_sym), [])

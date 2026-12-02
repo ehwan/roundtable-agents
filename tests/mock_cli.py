@@ -106,8 +106,11 @@ def main() -> int:
     if behavior.get("try_recursive_invoke"):
         import subprocess
 
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from _support import entrypoint_argv  # bash wrapper on POSIX, its Python target on Windows
+
         invoke_sh = behavior["try_recursive_invoke"]
-        p = subprocess.run([invoke_sh, "RT-TEST", "--participant", "claude"], capture_output=True, text=True)
+        p = subprocess.run([*entrypoint_argv(invoke_sh), "RT-TEST", "--participant", "claude"], capture_output=True, text=True)
         (prompt_log_dir / f"{kind}-recursive-{call_idx}.json").write_text(
             json.dumps({"rc": p.returncode, "stderr": p.stderr}), encoding="utf-8"
         )

@@ -447,12 +447,15 @@ class CliRunnerUnitTests(HermeticUnitTestCase):
         repo = init_hermetic_git_repo(self.tmp / "runner-repo")
 
         def _count_rt_tempfiles() -> int:
-            return len(list(Path(tempfile.gettempdir()).glob("rt-codex-last-*.json")))
+            from roundtable_rt.platform_compat import private_temp_dir
+
+            return len(list(Path(private_temp_dir() or tempfile.gettempdir()).glob("rt-codex-last-*.json")))
 
         # 1) Timeout kills process group and cleans up temporary last-message file
         timeout_bin = make_executable_script(
             self.tmp / "bin-timeout.sh",
             "#!/usr/bin/env bash\ncat >/dev/null\nsleep 5\n",
+            windows_python="import sys, time\nsys.stdin.read()\ntime.sleep(5)\n",
         )
         os.environ["ROUNDTABLE_CODEX_BIN"] = str(timeout_bin)
         before_tmp = _count_rt_tempfiles()
@@ -474,6 +477,7 @@ class CliRunnerUnitTests(HermeticUnitTestCase):
         overflow_bin = make_executable_script(
             self.tmp / "bin-overflow.sh",
             "#!/usr/bin/env bash\ncat >/dev/null\npython3 -c 'import sys; sys.stdout.write(\"a\" * (20 * 1024))'\n",
+            windows_python="import sys\nsys.stdin.read()\nsys.stdout.write('a' * (20 * 1024))\n",
         )
         os.environ["ROUNDTABLE_CODEX_BIN"] = str(overflow_bin)
         with mock.patch("roundtable_rt.cli_runner.MAX_STDOUT_BYTES", 4096):
@@ -489,6 +493,11 @@ class CliRunnerUnitTests(HermeticUnitTestCase):
             'echo "transcript discusses 429 rate limit and not logged in"\n'
             'echo "plain tool crash" >&2\n'
             "exit 1\n",
+            windows_python=(
+                "import sys\nsys.stdin.read()\n"
+                "print('transcript discusses 429 rate limit and not logged in')\n"
+                "print('plain tool crash', file=sys.stderr)\nsys.exit(1)\n"
+            ),
         )
         os.environ["ROUNDTABLE_CLAUDE_BIN"] = str(diag_bin)
         res_diag = run_sub_cli("claude", str(repo), "read-only", "hi", timeout_seconds=5)
@@ -503,6 +512,12 @@ class CliRunnerUnitTests(HermeticUnitTestCase):
             "cat >/dev/null\n"
             'echo \'{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"src/app.py"}},{"type":"tool_use","name":"Read","input":{"file_path":"../outside"}}]}}\'\n'
             'echo \'{"type":"result","session_id":"s1","is_error":false,"structured_output":{"type":"PROPOSE","summary":"only two keys"}}\'\n',
+            windows_python=(
+                "import sys\nsys.stdin.read()\n"
+                "print('{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/app.py\"}},"
+                "{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"../outside\"}}]}}')\n"
+                "print('{\"type\":\"result\",\"session_id\":\"s1\",\"is_error\":false,\"structured_output\":{\"type\":\"PROPOSE\",\"summary\":\"only two keys\"}}')\n"
+            ),
         )
         os.environ["ROUNDTABLE_CLAUDE_BIN"] = str(bad_schema_bin)
         seen_events: list[dict] = []

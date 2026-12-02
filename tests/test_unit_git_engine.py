@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests._support import HermeticUnitTestCase, init_hermetic_git_repo
+from tests._support import IS_WINDOWS, TEST_PYTHON, HermeticUnitTestCase, init_hermetic_git_repo, link_dir, link_file
 
 from roundtable_rt.engine import (  # noqa: E402
     _build_closing_recommendation,
@@ -95,7 +95,7 @@ class GitOpsUnitTests(HermeticUnitTestCase):
 
         outside_secret = self.tmp / "outside-secret.txt"
         outside_secret.write_text("TOP_SECRET_DO_NOT_READ_INTO_DIFF\n", encoding="utf-8")
-        (repo / "link.txt").symlink_to(outside_secret)
+        link_file(self, repo / "link.txt", outside_secret)
 
         snap = capture_git_snapshot(str(repo))
         self.assertIn("link.txt", snap["files"])
@@ -501,7 +501,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         snap1 = snapshot_action(sid, kind="post_impl")["snapshot"]["snapshot_id"]
 
         # 1) Test that mutates the tree fails even when exit_code == 0!
-        mut_res = run_test_command(sid, "python3 -c \"open('src/app.py','a').write('# mutated\\n')\"")
+        mut_res = run_test_command(sid, f"{TEST_PYTHON} -c \"open('src/app.py','a').write('# mutated\\n')\"")
         self.assertEqual(mut_res["test"]["status"], "fail")
         self.assertTrue(mut_res["test"]["mutated_tree"])
         self.assertEqual(mut_res["test"]["exit_code"], 0)
@@ -516,7 +516,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         self.assertIn("TESTS_NOT_OBSERVED", str(ctx_obs.exception))
 
         # 3) Observed run-test passes on snap2, then file changes after review -> POST_REVIEW_DRIFT!
-        run_res = run_test_command(sid, "python3 -c \"print('ok')\"")
+        run_res = run_test_command(sid, f"{TEST_PYTHON} -c \"print('ok')\"")
         self.assertEqual(run_res["test"]["status"], "pass")
         (repo / "src/app.py").write_text("def add(a, b):\n    return a + b + 1\n", encoding="utf-8")
         with self.assertRaises(RuntimeError) as ctx_drift:

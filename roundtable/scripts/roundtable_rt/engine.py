@@ -8,7 +8,6 @@ import json
 import os
 import shlex
 import shutil
-import signal
 import subprocess
 import time
 import uuid
@@ -16,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .cli_runner import _kill_process_group, run_sub_cli
+from .cli_runner import run_sub_cli
 from .config import (
     resolve_effective_config,
     scoped_repo_root,
@@ -86,7 +85,20 @@ from .git_ops import (
     validate_allowed_paths,
 )
 from .prompts import build_participant_prompt
-from .security import assert_safe_runtime_location
+from .platform_compat import (
+    IS_WINDOWS,
+    O_BINARY,
+    O_NOFOLLOW,
+    O_NONBLOCK,
+    is_pid_alive,
+    kill_process_tree,
+    open_regular_nofollow,
+    prepare_argv,
+    release_process_job,
+    spawn_contained,
+)
+from .platform_compat import lstat_is_link_like  # Junction-aware on Windows
+from .security import assert_safe_runtime_location, resolve_safe_executable
 from .storage import (
     acquire_worktree_write_lock,
     append_live_event,
@@ -97,7 +109,6 @@ from .storage import (
     ensure_private_dir,
     get_state_root,
     inspect_worktree_lock,
-    is_pid_alive,
     read_json,
     read_transcript,
     release_worktree_write_lock,
@@ -346,7 +357,8 @@ def init_session(
     use_repo_config: bool = True,
 ) -> dict[str, Any]:
     repo_root = resolve_repo_root(repo)
-    project_storage = validate_configured_state_root(repo_root)
+    # Read-only preflight; a Windows permission problem that init can repair is fixed below.
+    validate_configured_state_root(repo_root, preflight=True)
 
     # Validate explicit CLI overrides up front for clear errors
     cli_overrides: dict[str, Any] = {}
@@ -439,12 +451,12 @@ def init_session(
 
     sid = custom_id or _generate_session_id()
     with scoped_repo_root(repo_root):
+        # Initialise (create or repair) repo-local and external roots alike, before session_dir()
+        # resolves the session: its access check would otherwise refuse a root this init repairs.
+        validate_configured_state_root(repo_root, initialize=True)
         sdir = session_dir(sid)
         if sdir.exists():
             raise FileExistsError(f"Session already exists: {sid}")
-
-        if project_storage:
-            validate_configured_state_root(repo_root, initialize=True)
         ensure_private_dir(sdir)
         baseline = capture_git_snapshot(repo_root)
         atomic_write_json(baseline_path(sid), baseline)
@@ -1090,17 +1102,64 @@ def record_decision(
 def _build_sanitized_test_env() -> dict[str, str]:
     """Build a minimal, secret-stripped environment for host-executed tests."""
     keep_exact = {"PATH", "HOME", "LANG", "TERM", "TMPDIR", "TEMP", "TMP", "USER", "LOGNAME", "VIRTUAL_ENV", "PYTHONPATH", "SHELL"}
+    if IS_WINDOWS:
+        # Windows processes (Python, cmd.exe, Git) fail to start or misbehave without these.
+        keep_exact |= {
+            "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "USERNAME", "USERDOMAIN",
+            "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+            "PROGRAMW6432", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE", "OS", "PUBLIC", "ALLUSERSPROFILE",
+        }
     secret_fragments = ("KEY", "TOKEN", "SECRET", "AUTH", "PASS", "CREDENTIAL", "COOKIE")
     env: dict[str, str] = {}
     for k, v in os.environ.items():
         ku = k.upper()
         if any(frag in ku for frag in secret_fragments):
             continue
-        if k in keep_exact or k.startswith("LC_"):
+        if (ku if IS_WINDOWS else k) in keep_exact or k.startswith("LC_"):
             env[k] = v
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["ROUNDTABLE_SUBCLI"] = "1"
+    if IS_WINDOWS:
+        # cmd.exe/SearchPath otherwise try the repository cwd before PATH for bare commands.
+        env["NoDefaultCurrentDirectoryInExePath"] = "1"
     return env
+
+
+def _resolve_test_argv(argv: list[str], repo_root: str) -> list[str]:
+    """Resolve a host test command's program with the same policy on every platform.
+
+    A bare name resolves only from absolute PATH entries (never the repository or a relative PATH
+    entry), an explicit path resolves relative to the work root, and in argv mode the program may
+    never live inside the repository (INV-1): a repository ``pytest.bat``, ``./run-tests.sh`` or a
+    repository ``.venv`` interpreter is refused with TEST_COMMAND_IN_REPO. ``--shell`` is the
+    explicit opt-in for repository commands. Mechanism notes: Windows tokens keep quotes
+    (CreateProcess rules) and are unquoted here, drive-relative paths (``C:tool``) are rejected,
+    and batch/npm launchers are prepared by ``prepare_argv``.
+    """
+    if IS_WINDOWS:
+        # posix=False keeps quotes in tokens; strip one surrounding pair like CreateProcess would.
+        argv = [arg[1:-1] if len(arg) >= 2 and arg[0] == arg[-1] == '"' else arg for arg in argv]
+    else:
+        argv = list(argv)
+    head = argv[0]
+    drive, _ = os.path.splitdrive(head)
+    if drive and not os.path.isabs(head):
+        raise ValueError(f"TEST_COMMAND_INVALID: drive-relative program path {head!r}; use an absolute path")
+    is_bare = not any(sep in head for sep in ("/", "\\")) and not drive
+    candidate = head if is_bare or os.path.isabs(head) else os.path.join(repo_root, head)
+    try:
+        resolved = resolve_safe_executable(candidate, repo_root=repo_root)
+    except PermissionError as exc:
+        raise ValueError(
+            f"TEST_COMMAND_IN_REPO: {head!r} resolves inside the repository; argv mode never runs repository "
+            "executables. Pass --shell to run the command through the system shell on purpose"
+        ) from exc
+    if not resolved:
+        where = "on PATH (the repository directory is not searched)" if is_bare else "as an executable file"
+        raise ValueError(f"TEST_COMMAND_NOT_FOUND: {head!r} was not found {where}")
+    argv[0] = resolved
+    return prepare_argv(argv, repo_root=repo_root)
 
 
 def run_test_command(
@@ -1133,11 +1192,13 @@ def run_test_command(
         if use_shell:
             popen_args: Any = command
         else:
-            popen_args = shlex.split(command)
+            # Windows argv follows CreateProcess rules, so backslash paths must not be POSIX-unescaped.
+            popen_args = shlex.split(command, posix=not IS_WINDOWS)
             if not popen_args:
                 raise ValueError("Test command parsed to empty argv")
+            popen_args = _resolve_test_argv(popen_args, str(active_root))
 
-        proc = subprocess.Popen(
+        proc = spawn_contained(
             popen_args,
             cwd=active_root,
             stdin=subprocess.DEVNULL,
@@ -1145,7 +1206,6 @@ def run_test_command(
             stderr=subprocess.PIPE,
             env=env,
             shell=use_shell,
-            start_new_session=True,
         )
         timed_out = False
         try:
@@ -1153,9 +1213,11 @@ def run_test_command(
             rc = proc.returncode
         except subprocess.TimeoutExpired:
             timed_out = True
-            _kill_process_group(proc)
+            kill_process_tree(proc)
             out_b, err_b = b"", f"Test command exceeded timeout ({eff_timeout}s)".encode("utf-8")
             rc = -1
+        finally:
+            release_process_job(proc)
 
         elapsed = round(time.monotonic() - started, 3)
         after_snap = capture_git_snapshot(active_root)
@@ -2134,14 +2196,14 @@ _IMMUTABLE_WRITE_TURN_FILES: tuple[str, ...] = (
 
 
 def _hash_session_file(path: Path) -> str | None:
-    if path.is_symlink():
+    if lstat_is_link_like(path):
         return "__SYMLINK__"
     if not path.exists():
         return None
     if not path.is_file():
         return "__NONFILE__"
     try:
-        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+        fd = open_regular_nofollow(str(path))
     except OSError:
         return "__UNREADABLE__"
     try:

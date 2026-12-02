@@ -9,7 +9,8 @@ from typing import Any
 
 from .constants import CLOSING_WRAP_UP_RATIO, RECIPE_DEFINITIONS, SUB_CLIS, active_participants
 from .security import assert_safe_runtime_location
-from .storage import is_pid_alive, read_json, read_transcript, state_path, validate_state_schema
+from .platform_compat import is_pid_alive
+from .storage import read_json, read_transcript, state_path, validate_state_schema
 from .usage import current_active_seconds
 
 

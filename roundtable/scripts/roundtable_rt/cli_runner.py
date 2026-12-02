@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import queue
 import selectors
 import shutil
-import signal
 import subprocess
 import tempfile
 import threading
@@ -19,6 +19,16 @@ from typing import Any, Callable
 
 from .config import get_configured_cli_setting, validate_effort_level, validate_model_name
 from .constants import redact_secrets, validate_speech_act
+from .platform_compat import (
+    IS_WINDOWS,
+    ContainmentError,
+    kill_process_tree,
+    prepare_argv,
+    private_temp_dir,
+    release_process_job,
+    run_contained,
+    spawn_contained,
+)
 from .resources import load_schema_text, materialize_schema_file
 from .security import resolve_safe_executable
 from .usage import parse_agy_usage, parse_claude_usage, parse_codex_usage
@@ -125,36 +135,6 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
             except json.JSONDecodeError:
                 pass
     return None
-
-
-def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
-    # Both callers start a new session. Its group can outlive the leader.
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    except OSError:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-    try:
-        proc.wait(timeout=3.0)
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    except OSError:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-    try:
-        proc.wait(timeout=3.0)
-    except subprocess.TimeoutExpired:
-        pass
 
 
 def _activity_path(root: Path, value: Any) -> str | None:
@@ -277,6 +257,8 @@ def _stream_process(
 ) -> tuple[bytearray, bytearray]:
     """Pipe stdin and stream stdout under one deadline while a thread drains stderr."""
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    if IS_WINDOWS:
+        return _stream_process_threaded(proc, prompt, timeout, on_line)
     stderr_fd = proc.stderr.fileno()
     deadline = time.monotonic() + timeout
     stdout = bytearray()
@@ -351,7 +333,7 @@ def _stream_process(
             raise subprocess.TimeoutExpired(proc.args, timeout)
         return stdout, stderr
     except BaseException:
-        _kill_process_group(proc)
+        kill_process_tree(proc)
         raise
     finally:
         stop.set()
@@ -359,6 +341,120 @@ def _stream_process(
         proc.stdin.close()
         proc.stdout.close()
         proc.stderr.close()
+
+
+def _stream_process_threaded(
+    proc: subprocess.Popen[bytes],
+    prompt: bytes,
+    timeout: int,
+    on_line: Callable[[bytes], None] | None,
+) -> tuple[bytearray, bytearray]:
+    """Thread-based equivalent of ``_stream_process`` for Windows, where pipes cannot be selected."""
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    deadline = time.monotonic() + timeout
+    stdout = bytearray()
+    stderr = bytearray()
+    # Bounded: the reader blocks (back-pressure) instead of buffering unbounded output in memory.
+    chunks: queue.Queue[bytes | None] = queue.Queue(maxsize=64)
+    stop = threading.Event()
+
+    def put_chunk(item: bytes | None) -> bool:
+        while not stop.is_set():
+            try:
+                chunks.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def feed_stdin() -> None:
+        try:
+            if prompt:
+                proc.stdin.write(prompt)
+                proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    def read_stdout() -> None:
+        try:
+            while True:
+                chunk = proc.stdout.read1(65536)
+                if not chunk or not put_chunk(chunk):
+                    break
+        except (OSError, ValueError):
+            pass
+        finally:
+            put_chunk(None)
+
+    def drain_stderr() -> None:
+        try:
+            while True:
+                chunk = proc.stderr.read1(65536)
+                if not chunk:
+                    break
+                stderr.extend(chunk[:MAX_STDERR_BYTES - len(stderr)])
+        except (OSError, ValueError):
+            pass
+
+    def remaining() -> float:
+        delay = deadline - time.monotonic()
+        if delay <= 0:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        return delay
+
+    threads = [
+        threading.Thread(target=feed_stdin, daemon=True),
+        threading.Thread(target=read_stdout, daemon=True),
+        threading.Thread(target=drain_stderr, daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    line_start = 0
+    search_start = 0
+    try:
+        while True:
+            try:
+                chunk = chunks.get(timeout=remaining())
+            except queue.Empty:
+                raise subprocess.TimeoutExpired(proc.args, timeout) from None
+            if chunk is None:
+                if on_line and line_start < len(stdout):
+                    on_line(bytes(stdout[line_start:]))
+                break
+            if len(stdout) + len(chunk) > MAX_STDOUT_BYTES:
+                raise _OutputLimitExceeded
+            stdout.extend(chunk)
+            if on_line:
+                while (newline := stdout.find(b"\n", search_start)) >= 0:
+                    remaining()
+                    on_line(bytes(stdout[line_start:newline]))
+                    line_start = search_start = newline + 1
+                search_start = len(stdout)
+        proc.wait(timeout=remaining())
+        threads[2].join(remaining())
+        if threads[2].is_alive():
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        return stdout, stderr
+    except BaseException:
+        kill_process_tree(proc)
+        raise
+    finally:
+        # Closing the Job Object reaps descendants that still hold the pipes open, so the
+        # reader threads see EOF and the stream closes below cannot block.
+        stop.set()
+        release_process_job(proc)
+        for thread in threads:
+            thread.join(1.0)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except OSError:
+                pass
 
 
 def build_cli_command(
@@ -510,7 +606,7 @@ def build_cli_command(
 _CODEX_USAGE_SCOPE_CACHE: dict[str, str] = {}
 
 
-def detect_codex_default_usage_scope(binary: str) -> str:
+def detect_codex_default_usage_scope(binary: str, repo_root: str | Path | None = None) -> str:
     """Detect whether the resolved Codex binary emits session-cumulative turn.completed usage.
 
     Verified empirically: official `codex-cli` (e.g. 0.172.0) reports session-cumulative totals
@@ -523,19 +619,20 @@ def detect_codex_default_usage_scope(binary: str) -> str:
     cached = _CODEX_USAGE_SCOPE_CACHE.get(binary)
     if cached:
         return cached
-    if os.path.basename(binary) != "codex":
+    base = os.path.basename(binary)
+    if IS_WINDOWS:
+        stem, ext = os.path.splitext(base)
+        base = stem if ext.lower() in (".exe", ".cmd", ".bat", ".com") else base
+    if base != "codex":
         _CODEX_USAGE_SCOPE_CACHE[binary] = "per_call"
         return "per_call"
     scope = "per_call"
     try:
-        proc = subprocess.run(
-            [binary, "--version"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=3,
-            check=False,
-        )
+        argv = prepare_argv([binary, "--version"], repo_root=repo_root)
+        if IS_WINDOWS and Path(argv[0]).suffix.lower() in (".cmd", ".bat"):
+            # Never run an unrecognised batch wrapper just to sniff a version string.
+            raise ValueError("batch launcher")
+        proc = run_contained(argv, timeout=3)
         ver_out = (proc.stdout + b"\n" + proc.stderr).decode("utf-8", errors="replace").lower()
         m = re.search(r"codex-cli\s+(\d+)\.(\d+)\.(\d+)", ver_out)
         if proc.returncode == 0 and m:
@@ -785,7 +882,7 @@ def run_sub_cli(
             schema_text = load_schema_text()
 
         if participant == "codex":
-            fd, name = tempfile.mkstemp(prefix="rt-codex-last-", suffix=".json")
+            fd, name = tempfile.mkstemp(prefix="rt-codex-last-", suffix=".json", dir=private_temp_dir())
             tmp_last_msg = Path(name)
             os.close(fd)
             os.chmod(name, 0o600)
@@ -814,24 +911,29 @@ def run_sub_cli(
         }
         env["ROUNDTABLE_SUBCLI"] = "1"
         env["ROUNDTABLE_PARTICIPANT"] = participant
+        if IS_WINDOWS:
+            # Stop cmd.exe/SearchPath from resolving bare commands in the repository cwd (INV-1).
+            env["NoDefaultCurrentDirectoryInExePath"] = "1"
 
         try:
-            proc = subprocess.Popen(
-                cmd,
+            proc = spawn_contained(
+                prepare_argv(cmd, repo_root=cwd),
                 cwd=cwd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,
-                start_new_session=True,
             )
-        except OSError as exc:
+        except ContainmentError as exc:
+            # Never run a sub-CLI (especially a write turn) whose descendants could outlive a kill.
+            return unavailable(f"Could not contain {participant} process tree: {redact_secrets(str(exc))}")
+        except (OSError, ValueError) as exc:
             return unavailable(f"Could not start {participant}: {redact_secrets(str(exc))}")
         if on_spawn is not None:
             try:
                 on_spawn(proc.pid)
             except BaseException:
-                _kill_process_group(proc)
+                kill_process_tree(proc)
                 proc.stdin.close()
                 proc.stdout.close()
                 proc.stderr.close()
@@ -884,7 +986,7 @@ def run_sub_cli(
         stderr = stderr_b.decode("utf-8", errors="replace")
 
         if participant == "codex":
-            parsed = parse_codex_output(stdout, tmp_last_msg, default_usage_scope=detect_codex_default_usage_scope(binary))
+            parsed = parse_codex_output(stdout, tmp_last_msg, default_usage_scope=detect_codex_default_usage_scope(binary, cwd))
         elif participant == "agy":
             parsed = parse_agy_output(stdout)
         else:

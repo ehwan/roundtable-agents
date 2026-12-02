@@ -21,7 +21,19 @@ MOCK_CLI_PY = WORKSPACE_ROOT / "tests" / "mock_cli.py"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from _support import HermeticUnitTestCase, init_hermetic_git_repo, make_executable_script  # noqa: E402
+from _support import (  # noqa: E402
+    IS_WINDOWS,
+    POSIX_ONLY_REASON,
+    HermeticUnitTestCase,
+    entrypoint_argv,
+    home_env,
+    init_hermetic_git_repo,
+    make_executable_script,
+    link_dir,
+    link_file,
+    assert_private_mode,
+    make_mock_cli,
+)
 from roundtable_rt.cli_runner import build_cli_command  # noqa: E402
 from roundtable_rt.config import (  # noqa: E402
     CONFIG_SCHEMA,
@@ -48,18 +60,8 @@ def _init_git_repo(repo_dir: Path) -> Path:
 
 
 def _make_wrapper(bin_dir: Path, name: str, kind: str, state_file: Path, log_dir: Path) -> Path:
-    wrapper = bin_dir / f"mock-{name}.sh"
-    wrapper.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        f'export MOCK_CLI_KIND="{kind}"\n'
-        f'export MOCK_CLI_STATE="{state_file}"\n'
-        f'export MOCK_CLI_LOG_DIR="{log_dir}"\n'
-        f'exec python3 "{MOCK_CLI_PY}" "$@"\n',
-        encoding="utf-8",
-    )
-    wrapper.chmod(0o755)
-    return wrapper
+    env = {"MOCK_CLI_KIND": kind, "MOCK_CLI_STATE": str(state_file), "MOCK_CLI_LOG_DIR": str(log_dir)}
+    return make_mock_cli(bin_dir / f"mock-{name}.sh", env, MOCK_CLI_PY)
 
 
 class RoundtableConfigTests(unittest.TestCase):
@@ -83,6 +85,9 @@ class RoundtableConfigTests(unittest.TestCase):
         self.env.pop("ROUNDTABLE_SUBCLI", None)
         self.env.pop("ROUNDTABLE_PARTICIPANT", None)
         self.env.pop("ROUNDTABLE_CODEX_USAGE_SCOPE", None)
+        # Never let a launched entry point read or write the developer's real home.
+        (self.tmp / "home").mkdir()
+        self.env.update(home_env(self.tmp / "home"))
         self.env["ROUNDTABLE_STATE_DIR"] = str(self.state_dir)
         self.env["ROUNDTABLE_CONFIG"] = str(self.user_cfg)
         self.env["ROUNDTABLE_AGY_BIN"] = str(self.agy_bin)
@@ -98,7 +103,7 @@ class RoundtableConfigTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _run(self, script: str, args: list[str], expect_ok: bool = True, env: dict | None = None) -> tuple[int, str, str]:
-        proc = subprocess.run([script, *args], env=env or self.env, capture_output=True, text=True)
+        proc = subprocess.run([*entrypoint_argv(script), *args], env=env or self.env, capture_output=True, text=True)
         if expect_ok and proc.returncode != 0:
             self.fail(f"Command failed ({proc.returncode}): {script} {args}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
         return proc.returncode, proc.stdout, proc.stderr
@@ -189,8 +194,8 @@ class RoundtableConfigTests(unittest.TestCase):
 
         # User config init + set + unset preserves comments and uses 0600/0700
         self._run(self.config_sh, ["init"])
-        self.assertEqual(stat.S_IMODE(self.user_cfg.stat().st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(self.user_cfg.parent.stat().st_mode), 0o700)
+        assert_private_mode(self, self.user_cfg, 0o600)
+        assert_private_mode(self, self.user_cfg.parent, 0o700)
 
         self._run(self.config_sh, ["set", "models.codex", "gpt-5.4"])
         self._run(self.config_sh, ["set", "effort.claude", "high"])
@@ -259,7 +264,7 @@ class RoundtableConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_state_root(repo / ".roundtable" / "state", repo)
         sym = self.tmp / "state-symlink"
-        sym.symlink_to(repo / ".roundtable")
+        link_dir(sym, repo / ".roundtable")
         with self.assertRaises(ValueError):
             validate_state_root(sym, repo)
 
@@ -274,15 +279,16 @@ class RoundtableConfigTests(unittest.TestCase):
         self.assertIn("STATE_DIR_INSIDE_REPO", err)
 
         # Environment verification and the source installer enforce storage scope.
-        verify_sh = str(SCRIPTS_DIR / "verify_env.sh")
-        rc, _, err = self._run(
-            verify_sh,
-            ["--host", "agy", "--repo", str(repo), "--no-auth"],
-            expect_ok=False,
-            env=bad_env,
-        )
-        self.assertNotEqual(rc, 0)
-        self.assertIn("STATE_DIR_INSIDE_REPO", err)
+        if not IS_WINDOWS:  # verify_env.sh is a bash-only source diagnostic.
+            verify_sh = str(SCRIPTS_DIR / "verify_env.sh")
+            rc, _, err = self._run(
+                verify_sh,
+                ["--host", "agy", "--repo", str(repo), "--no-auth"],
+                expect_ok=False,
+                env=bad_env,
+            )
+            self.assertNotEqual(rc, 0)
+            self.assertIn("STATE_DIR_INSIDE_REPO", err)
 
         shutil.copytree(SCRIPTS_DIR.parent, repo / "roundtable")
         rc, _, err = self._run(
@@ -446,7 +452,7 @@ class RoundtableConfigTests(unittest.TestCase):
         # Configure storage.state_dir and export.auto_to_repo in user config (unset ROUNDTABLE_STATE_DIR)
         self.user_cfg.parent.mkdir(parents=True, exist_ok=True)
         self.user_cfg.write_text(
-            f'[storage]\nstate_dir = "{custom_state}"\n'
+            f"[storage]\nstate_dir = '{custom_state}'\n"
             '[export]\nauto_to_repo = true\ndir = ".roundtable/archive"\n',
             encoding="utf-8",
         )
@@ -526,7 +532,7 @@ class RoundtableConfigTests(unittest.TestCase):
         real_cfg = self.tmp / "real.toml"
         real_cfg.write_text('[defaults]\nlanguage = "en"\n', encoding="utf-8")
         sym_cfg = self.tmp / "sym.toml"
-        sym_cfg.symlink_to(real_cfg)
+        link_file(self, sym_cfg, real_cfg)
         with self.assertRaises(ValueError) as ctx_sym:
             load_config_file(sym_cfg)
         self.assertIn("CONFIG_SYMLINK_FORBIDDEN", str(ctx_sym.exception))
@@ -546,7 +552,7 @@ class RoundtableConfigTests(unittest.TestCase):
 class RoundtableSetupTests(HermeticUnitTestCase):
     def _run_config(self, repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(SCRIPTS_DIR / "config.sh"), *args],
+            [*entrypoint_argv(SCRIPTS_DIR / "config.sh"), *args],
             cwd=repo,
             text=True,
             capture_output=True,
@@ -554,7 +560,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
 
     def _run_meeting(self, repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(SCRIPTS_DIR / "meeting.sh"), *args],
+            [*entrypoint_argv(SCRIPTS_DIR / "meeting.sh"), *args],
             cwd=repo,
             text=True,
             capture_output=True,
@@ -656,7 +662,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self.assertEqual(Path(meeting["state_dir"]), session)
         self.assertEqual(meeting["baseline_snapshot_id"], before["snapshot_id"])
         self.assertTrue((session / "state.json").is_file())
-        self.assertEqual(stat.S_IMODE(state_root.stat().st_mode), 0o700)
+        assert_private_mode(self, state_root, 0o700)
         self.assertEqual((state_root / ".gitignore").read_text(), "*\n")
 
         self._run_meeting(
@@ -686,14 +692,14 @@ class RoundtableSetupTests(HermeticUnitTestCase):
                 repo = init_hermetic_git_repo(self.tmp / case)
                 state_root = repo / ".roundtable-tmp"
                 if case == "symlink":
-                    state_root.symlink_to(external, target_is_directory=True)
+                    link_dir(state_root, external)
                 else:
                     state_root.mkdir(mode=0o700)
                     if case == "ignore-symlink":
-                        (state_root / ".gitignore").symlink_to(ignore_source)
+                        link_file(self, state_root / ".gitignore", ignore_source)
                     elif case == "sessions-symlink":
                         (state_root / ".gitignore").write_text("*\n")
-                        (state_root / "sessions").symlink_to(external, target_is_directory=True)
+                        link_dir(state_root / "sessions", external)
                     elif case == "wrong-ignore":
                         (state_root / ".gitignore").write_text("*.log\n")
                     else:
@@ -716,7 +722,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
                 self.assertIn("STATE_DIR_INSIDE_REPO", preview.stderr)
         os.environ.pop("ROUNDTABLE_STATE_DIR")
         self.config_file.parent.mkdir(parents=True)
-        self.config_file.write_text(f'[storage]\nstate_dir = "{state_root}"\n')
+        self.config_file.write_text(f"[storage]\nstate_dir = '{state_root}'\n")
         preview = self._run_config(repo, "show", "--setup")
         self.assertNotEqual(preview.returncode, 0)
         self.assertIn("STATE_DIR_INSIDE_REPO", preview.stderr)
@@ -995,7 +1001,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         # User config storage.state_dir overrides the project-local default to an external directory
         external_dir = self.tmp / "external-global-state"
         self.config_file.parent.mkdir(parents=True, exist_ok=True)
-        self.config_file.write_text(f'[storage]\nstate_dir = "{external_dir}"\n', encoding="utf-8")
+        self.config_file.write_text(f"[storage]\nstate_dir = '{external_dir}'\n", encoding="utf-8")
         override_preview = self._run_config(repo, "show", "--setup", "--json")
         self.assertEqual(override_preview.returncode, 0, override_preview.stderr)
         override_setup = json.loads(override_preview.stdout)
@@ -1009,6 +1015,13 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         readonly_parent = self.tmp / "readonly-parent"
         readonly_parent.mkdir(mode=0o700)
         readonly_parent.chmod(0o500)
+        if IS_WINDOWS:
+            # Directory mode bits are ignored on Windows; deny creating files/subdirectories instead.
+            from roundtable_rt.platform_compat import current_user_sid
+
+            deny = f"*{current_user_sid()}"
+            subprocess.run(["icacls", str(readonly_parent), "/deny", f"{deny}:(OI)(CI)(WD,AD)"], check=True, capture_output=True)
+            self.addCleanup(subprocess.run, ["icacls", str(readonly_parent), "/remove:d", deny], capture_output=True)
         try:
             os.environ["ROUNDTABLE_STATE_DIR"] = str(readonly_parent / "roundtable")
             preview = self._run_config(repo, "show", "--setup", "--json")
@@ -1023,6 +1036,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         finally:
             readonly_parent.chmod(0o700)
 
+    @unittest.skipIf(IS_WINDOWS, POSIX_ONLY_REASON)
     def test_verify_env_rejects_old_python_before_loading_config(self) -> None:
         old_python = make_executable_script(
             self.fake_bin / "python3",
@@ -1058,6 +1072,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self.assertNotIn("configuration ran before", result.stderr)
         self.assertEqual(result.stdout, "")
 
+    @unittest.skipIf(IS_WINDOWS, POSIX_ONLY_REASON)
     def test_verify_env_detects_broken_symlinks_and_emits_agy_sandbox_hints(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "verify-agy-repo")
         os.environ.pop("ROUNDTABLE_STATE_DIR", None)

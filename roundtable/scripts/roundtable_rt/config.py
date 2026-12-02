@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-import fcntl
 import math
 import os
 import re
@@ -18,6 +17,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
+from .platform_compat import (
+    IS_WINDOWS,
+    O_BINARY,
+    SUPPORTS_DIR_FD,
+    directory_lock,
+    harden_private_dir,
+    harden_private_tree,
+    harden_private_tree_at,
+    is_link_like,
+    owner_is_repairable,
+    lock_fd,
+    private_dir_problem,
+    read_is_ignore_all,
+    replace_file,
+)
+from .platform_compat import lstat_is_link_like  # Junction-aware on Windows
 from .security import assert_safe_runtime_location
 
 from .constants import (
@@ -625,8 +640,13 @@ def validate_state_root(
     initialize: bool = False,
     require_initialized: bool = False,
     allow_project_override: bool = False,
+    preflight: bool = False,
 ) -> bool:
-    """Validate storage and return whether it is the repository's dedicated state directory."""
+    """Validate storage and return whether it is the repository's dedicated state directory.
+
+    ``preflight`` (the read-only check ``init`` runs before resolving configuration) tolerates a
+    Windows permission problem that the subsequent ``initialize=True`` call will repair.
+    """
     from .git_ops import git_path_is_tracked, is_git_repo, resolve_main_git_root, resolve_repo_root
 
     configured = Path(state_root).expanduser()
@@ -643,6 +663,7 @@ def validate_state_root(
     )
     if owner is None:
         if target is None or not resolved.is_relative_to(target):
+            _validate_external_state_root(configured, initialize=initialize, preflight=preflight)
             return False
         raise ValueError(
             f"STATE_DIR_INSIDE_REPO: use an external state directory or set ROUNDTABLE_STATE_DIR "
@@ -656,7 +677,7 @@ def validate_state_root(
         target_main = resolve_main_git_root(str(target)) if target.exists() else None
         if target_main != owner:
             raise ValueError(f"STATE_DIR_INSIDE_REPO: {local} is reserved for its own repository ({owner})")
-    if configured.name != REPO_STATE_DIRNAME or resolved != local or configured.is_symlink():
+    if configured.name != REPO_STATE_DIRNAME or resolved != local or lstat_is_link_like(configured):
         raise ValueError(f"UNSAFE_REPO_STATE_DIR: use the real directory {local} without a state-directory symlink")
     if git_path_is_tracked(str(owner), REPO_STATE_DIRNAME):
         raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local} has tracked or staged contents")
@@ -666,6 +687,10 @@ def validate_state_root(
             local.mkdir(mode=0o700, exist_ok=True)
         except FileExistsError as exc:
             raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local} must be a real directory") from exc
+    if not SUPPORTS_DIR_FD:
+        return _validate_repo_state_dir_by_path(
+            local, initialize=initialize, require_initialized=require_initialized, preflight=preflight,
+        )
     try:
         directory = os.open(local, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError as exc:
@@ -675,33 +700,282 @@ def validate_state_root(
     except OSError as exc:
         raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local} must be a real directory: {exc.strerror}") from exc
 
+    # Same policy as the Windows path-based validator; descriptor-relative mechanism.
     try:
-        fcntl.flock(directory, fcntl.LOCK_EX if initialize else fcntl.LOCK_SH)
+        lock_fd(directory, shared=not initialize)
         info = os.fstat(directory)
         entries = set(os.listdir(directory))
         if info.st_uid != os.geteuid() or ".git" in entries:
             raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local} must be owned by the user and dedicated to Roundtable")
+        children: list[str] = []
         for name in ("sessions", "locks"):
-            if name in entries and not stat.S_ISDIR(os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode):
-                raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local / name} must be a real directory")
+            if name in entries:
+                if not stat.S_ISDIR(os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode):
+                    raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local / name} must be a real directory")
+                children.append(name)
+        ignore_valid = False
         if ".gitignore" in entries:
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             try:
                 with os.fdopen(os.open(".gitignore", flags, dir_fd=directory), "rb") as handle:
-                    valid = stat.S_ISREG(os.fstat(handle.fileno()).st_mode) and handle.read(4) in (b"*", b"*\n", b"*\r\n")
+                    ignore_valid = stat.S_ISREG(os.fstat(handle.fileno()).st_mode) and read_is_ignore_all(handle)
             except OSError:
-                valid = False
-            if not valid or info.st_mode & 0o077:
-                raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local} needs private permissions and a .gitignore containing only '*'")
-        elif entries or require_initialized:
+                ignore_valid = False
+
+        def tree_problem(include_sessions: bool) -> str | None:
+            return _posix_tree_problem(directory, children, include_sessions=include_sessions)
+
+        # Repair only a directory confirmed to be Roundtable's own; a rejected init never changes modes.
+        dedicated = ignore_valid or (not entries and initialize)
+        problem = tree_problem(initialize or preflight)
+        repairable = problem is not None and dedicated
+        if repairable and initialize:
+            harden_private_tree_at(directory)  # Descriptor-anchored; never re-resolves the path.
+            problem = tree_problem(True)
+        elif repairable and preflight:
+            problem = None  # The init that follows repairs it.
+        if ".gitignore" in entries and not ignore_valid:
+            raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local} needs private permissions and a .gitignore containing only '*'")
+        if ".gitignore" not in entries and (entries or require_initialized):
             raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local} is missing its Roundtable .gitignore")
-        elif initialize:
-            os.fchmod(directory, 0o700)
+        if problem is not None:
+            raise ValueError(
+                f"UNSAFE_REPO_STATE_DIR: {local} is not private to the current user ({problem}). "
+                "Run 'roundtable init' once to repair a directory you own, or use an external state directory."
+            )
+        if ".gitignore" not in entries and initialize:
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             with os.fdopen(os.open(".gitignore", flags, 0o600, dir_fd=directory), "wb") as handle:
                 handle.write(b"*\n")
     finally:
         os.close(directory)
+    return True
+
+
+_EXTERNAL_STATE_ENTRIES = frozenset({"sessions", "locks"})
+
+
+def _state_tree_problem(
+    root: Path, children: set[str] | frozenset[str], *, include_sessions: bool = False,
+) -> str | None:
+    """First privacy problem in a state root (strict: owner + protected DACL) or its sessions/locks
+    (which may only inherit from it), so ``init`` can decide on one repair for the whole tree."""
+    problem = private_dir_problem(root)
+    if problem is not None:
+        return problem
+    for name in sorted(children):
+        child_problem = private_dir_problem(root / name, require_protected=False)
+        if child_problem is not None:
+            return f"{name}: {child_problem}"
+    if include_sessions and "sessions" in children:
+        # init (and its preflight) also scan every session so they can be repaired; ordinary access
+        # checks only the selected session (storage.check_state_access), so an unsafe sibling never
+        # blocks work on a healthy one.
+        for entry in sorted((root / "sessions").iterdir()):
+            if is_link_like(os.lstat(entry)) or not entry.is_dir():
+                continue  # Links are never repaired; readers refuse them.
+            session_problem = private_dir_problem(entry, require_protected=False)
+            if session_problem is not None:
+                return f"sessions/{entry.name}: {session_problem}"
+    return None
+
+
+def _posix_tree_problem(dir_fd: int, children: list[str] | set[str], *, include_sessions: bool) -> str | None:
+    """POSIX privacy of a state tree held open as ``dir_fd`` (owner + no group/other bits).
+
+    Checks the root itself, its ``sessions``/``locks`` children and, for init and its preflight
+    only, every session directory, all through descriptors (no path re-resolution).
+    """
+    euid = os.geteuid()
+
+    def describe(label: str, info: os.stat_result) -> str | None:
+        if info.st_uid != euid:
+            return f"{label}: owned by uid {info.st_uid}, not the current user"
+        if info.st_mode & 0o077:
+            return f"{label}: mode {stat.S_IMODE(info.st_mode):04o} grants group/other access"
+        return None
+
+    root_info = os.fstat(dir_fd)
+    if root_info.st_uid != euid:
+        return f"owned by uid {root_info.st_uid}, not the current user"
+    if root_info.st_mode & 0o077:
+        return f"mode {stat.S_IMODE(root_info.st_mode):04o} grants group/other access"
+    for child_name in sorted(children):
+        problem = describe(child_name, os.stat(child_name, dir_fd=dir_fd, follow_symlinks=False))
+        if problem is not None:
+            return problem
+    if include_sessions and "sessions" in children:
+        sessions_fd = os.open("sessions", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        try:
+            for session_name in sorted(os.listdir(sessions_fd)):
+                info = os.stat(session_name, dir_fd=sessions_fd, follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    problem = describe(f"sessions/{session_name}", info)
+                    if problem is not None:
+                        return problem
+        finally:
+            os.close(sessions_fd)
+    return None
+
+
+def _validate_external_state_root_fd(root: Path, *, initialize: bool, preflight: bool) -> str | None:
+    """POSIX external-root check and init repair anchored to one O_NOFOLLOW directory descriptor.
+
+    Returns the remaining problem (``None`` when private). Raises for links or non-directories.
+    """
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        fd = os.open(root, flags)
+    except FileNotFoundError:
+        if not initialize:
+            return None  # Nothing to protect yet; only init creates it (privately).
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(root, flags)
+    except OSError as exc:
+        raise ValueError(f"UNSAFE_STATE_DIR: {root} must be a real directory: {exc.strerror}") from exc
+    try:
+        entries = set(os.listdir(fd))
+        children = _EXTERNAL_STATE_ENTRIES & entries
+        for name in children:
+            if not stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                raise ValueError(f"UNSAFE_STATE_DIR: {root / name} must be a real directory")
+        problem = _posix_tree_problem(fd, children, include_sessions=initialize or preflight)
+        dedicated = entries <= _EXTERNAL_STATE_ENTRIES
+        repairable = problem is not None and dedicated and os.fstat(fd).st_uid == os.geteuid()
+        if repairable and initialize:
+            harden_private_tree_at(fd)  # The very directory that was just validated.
+            problem = _posix_tree_problem(fd, children, include_sessions=True)
+        elif repairable and preflight:
+            problem = None  # init repairs it right after this preflight.
+        return problem
+    except OSError as exc:
+        raise ValueError(f"UNSAFE_STATE_DIR: cannot verify permissions of {root}: {exc}") from exc
+    finally:
+        os.close(fd)
+
+
+def _validate_external_state_root(root: Path, *, initialize: bool, preflight: bool = False) -> None:
+    """Privacy check for a state root outside any repository (XDG default or explicit override).
+
+    Same policy as the repository state directory, on every platform: the root must be private to
+    the current user (POSIX: owned, no group/other bits; Windows: owned, protected owner-only DACL
+    for the user, SYSTEM and Administrators), and ``sessions``/``locks`` must be real, private
+    directories. ``init`` creates a missing root with that
+    DACL, and repairs an existing one only when it holds nothing but Roundtable's own entries and
+    is owned by the user (or Administrators, after an elevated shell); anything else fails closed
+    untouched. ``preflight`` tolerates a problem that the following ``init`` will repair.
+    """
+    if SUPPORTS_DIR_FD:
+        problem = _validate_external_state_root_fd(root, initialize=initialize, preflight=preflight)
+        if problem is None:
+            return
+        raise ValueError(
+            f"UNSAFE_STATE_DIR: {root} is not private to the current user ({problem}). Run 'roundtable init' "
+            "to repair a dedicated Roundtable state directory, or choose a private directory."
+        )
+    try:
+        info = os.lstat(root)
+    except FileNotFoundError:
+        if initialize:
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            harden_private_dir(root)
+            info = os.lstat(root)
+        else:
+            return  # Nothing to protect yet; only init creates it (privately).
+    if is_link_like(info) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"UNSAFE_STATE_DIR: {root} must be a real directory")
+    scan_sessions = initialize or preflight
+    try:
+        entries = set(os.listdir(root))
+        dedicated = entries <= _EXTERNAL_STATE_ENTRIES
+        for name in _EXTERNAL_STATE_ENTRIES & entries:
+            child = os.lstat(root / name)
+            if is_link_like(child) or not stat.S_ISDIR(child.st_mode):
+                raise ValueError(f"UNSAFE_STATE_DIR: {root / name} must be a real directory")
+        problem = _state_tree_problem(root, _EXTERNAL_STATE_ENTRIES & entries, include_sessions=scan_sessions)
+        repairable = problem is not None and dedicated and owner_is_repairable(root)
+        if repairable and initialize:
+            harden_private_tree(root)
+            problem = _state_tree_problem(root, _EXTERNAL_STATE_ENTRIES & entries, include_sessions=True)
+        elif repairable and preflight:
+            return  # init repairs the root and resets its children right after this preflight.
+    except OSError as exc:
+        raise ValueError(f"UNSAFE_STATE_DIR: cannot verify permissions of {root}: {exc}") from exc
+    if problem is not None:
+        raise ValueError(
+            f"UNSAFE_STATE_DIR: {root} is not private to the current user ({problem}). Run 'roundtable init' "
+            "to repair a dedicated Roundtable state directory, or choose a private directory."
+        )
+
+
+def _validate_repo_state_dir_by_path(
+    local: Path, *, initialize: bool, require_initialized: bool, preflight: bool = False,
+) -> bool:
+    """Path-based variant of the repository state-directory checks for platforms without dir_fd (Windows).
+
+    Windows has no POSIX owner/mode bits, so privacy is enforced through the owner SID and DACL
+    (see ``platform_compat.private_dir_problem``): the root must be owned by the user with a
+    protected owner-only DACL, and ``sessions``/``locks`` may only inherit from it. ``initialize``
+    (``roundtable init``) repairs an inherited/permissive DACL on a directory the user owns; every
+    other command fails closed. Reparse points (symlinks, junctions) are rejected at every level.
+    """
+    try:
+        info = os.lstat(local)
+    except FileNotFoundError as exc:
+        if require_initialized:
+            raise ValueError(f"UNSAFE_REPO_STATE_DIR: missing Roundtable state directory {local}") from exc
+        return True
+    if is_link_like(info) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local} must be a real directory")
+
+    with directory_lock(local, shared=not initialize):
+        entries = set(os.listdir(local))
+        if ".git" in entries:
+            raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local} must be owned by the user and dedicated to Roundtable")
+        for name in ("sessions", "locks"):
+            if name in entries:
+                child = os.lstat(local / name)
+                if is_link_like(child) or not stat.S_ISDIR(child.st_mode):
+                    raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local / name} must be a real directory")
+        ignore = local / ".gitignore"
+        ignore_valid = False
+        if ".gitignore" in entries:
+            try:
+                ignore_info = os.lstat(ignore)
+                ignore_valid = not is_link_like(ignore_info) and stat.S_ISREG(ignore_info.st_mode)
+                if ignore_valid:
+                    with open(ignore, "rb") as handle:
+                        ignore_valid = read_is_ignore_all(handle)
+            except OSError:
+                ignore_valid = False
+        # Repair permissions only once the directory is confirmed to be Roundtable's own (valid
+        # marker, or empty and about to be initialised); a rejected init never touches its ACL.
+        dedicated = ignore_valid or (not entries and initialize)
+        children = {"sessions", "locks"} & entries
+        scan_sessions = initialize or preflight
+        try:
+            problem = _state_tree_problem(local, children, include_sessions=scan_sessions)
+            repairable = problem is not None and dedicated and owner_is_repairable(local)
+            if repairable and initialize:
+                harden_private_tree(local)
+                problem = _state_tree_problem(local, children, include_sessions=True)
+            elif repairable and preflight:
+                problem = None  # The init that follows repairs it.
+        except OSError as exc:
+            raise ValueError(f"UNSAFE_REPO_STATE_DIR: cannot verify permissions of {local}: {exc}") from exc
+        if ".gitignore" in entries and not ignore_valid:
+            raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local} needs private permissions and a .gitignore containing only '*'")
+        if ".gitignore" not in entries and (entries or require_initialized):
+            raise ValueError(f"UNSAFE_REPO_STATE_DIR: {local} is missing its Roundtable .gitignore")
+        if problem is not None:
+            raise ValueError(
+                f"UNSAFE_REPO_STATE_DIR: {local} is not private to the current user ({problem}). "
+                "Run 'roundtable init' once to repair a directory you own, or use an external state directory."
+            )
+        if ".gitignore" not in entries and initialize:
+            fd = os.open(ignore, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(b"*\n")
     return True
 
 
@@ -778,7 +1052,11 @@ def probe_state_root_writability(state_root: str | Path) -> dict[str, Any]:
 
 
 def validate_configured_state_root(
-    repo_root: str | Path | None = None, *, initialize: bool = False, require_initialized: bool = False
+    repo_root: str | Path | None = None,
+    *,
+    initialize: bool = False,
+    require_initialized: bool = False,
+    preflight: bool = False,
 ) -> bool:
     effective_repo = repo_root if repo_root is not None else _ACTIVE_REPO_ROOT.get()
     explicit_env = bool(os.environ.get("ROUNDTABLE_STATE_DIR"))
@@ -790,6 +1068,7 @@ def validate_configured_state_root(
         initialize=initialize,
         require_initialized=require_initialized,
         allow_project_override=allow_project,
+        preflight=preflight,
     )
 
 
@@ -1192,7 +1471,7 @@ def load_config_file(
     """Read, parse, and validate one config file. Returns {} when missing."""
     if not path.exists():
         return {}
-    if path.is_symlink():
+    if lstat_is_link_like(path):
         raise ValueError(f"CONFIG_SYMLINK_FORBIDDEN: config file must not be a symlink ({path})")
     if not path.is_file():
         raise ValueError(f"CONFIG_NOT_A_FILE: {path} is not a regular file")
@@ -1268,7 +1547,7 @@ def resolve_effective_config(
     repo_cfg: dict[str, Any] = {}
     repo_skipped: list[dict[str, str]] = []
     if repo_path is not None and repo_path.exists():
-        if repo_path.is_symlink():
+        if lstat_is_link_like(repo_path):
             raise ValueError(f"CONFIG_SYMLINK_FORBIDDEN: repository config must not be a symlink ({repo_path})")
         if not repo_path.is_file():
             raise ValueError(f"CONFIG_NOT_A_FILE: {repo_path} is not a regular file")
@@ -1506,7 +1785,7 @@ def render_config_template(scope: str = "user") -> str:
 
 def _atomic_write_config_file(path: Path, text: str, *, is_repo_config: bool) -> None:
     """Write a config file atomically without ever chmodding a repository root."""
-    if path.is_symlink():
+    if lstat_is_link_like(path):
         raise ValueError(f"CONFIG_SYMLINK_FORBIDDEN: refusing to overwrite symlink {path}")
     if is_repo_config:
         if not path.parent.is_dir():
@@ -1527,7 +1806,7 @@ def _atomic_write_config_file(path: Path, text: str, *, is_repo_config: bool) ->
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
+        replace_file(tmp_name, path)
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -1607,7 +1886,7 @@ def set_config_value(
         target = get_user_config_path()
 
     if target.exists():
-        if target.is_symlink():
+        if lstat_is_link_like(target):
             raise ValueError(f"CONFIG_SYMLINK_FORBIDDEN: {target} is a symlink")
         existing_text = target.read_text(encoding="utf-8")
         parse_toml_subset(existing_text)
@@ -1677,7 +1956,7 @@ def unset_config_value(
     target = get_repo_config_path(repo_root) if (is_repo_config and repo_root) else get_user_config_path()
     if not target.exists():
         return {"unset": False, "path": str(target), "key": key, "reason": "config file does not exist"}
-    if target.is_symlink():
+    if lstat_is_link_like(target):
         raise ValueError(f"CONFIG_SYMLINK_FORBIDDEN: {target} is a symlink")
 
     existing_text = target.read_text(encoding="utf-8")
@@ -1723,7 +2002,7 @@ def validate_config_files(
             checked.append({"path": str(path), "exists": False, "ok": True, "errors": []})
             return
         errs: list[str] = []
-        if path.is_symlink():
+        if lstat_is_link_like(path):
             errs.append(f"{path}: symlink config files are forbidden")
         elif not path.is_file():
             errs.append(f"{path}: not a regular file")

@@ -47,6 +47,10 @@ Treat `README.md` as a **concise abstract and landing page** modeled after top h
 2. **Command reference (`docs/commands.md`)**: Ensure every CLI subcommand in `roundtable/scripts/roundtable_rt/cli.py` and wrapper script is documented with concrete examples and realistic sample outputs.
 3. **Skill sync & parity tests**: When `roundtable/` changes, refresh the global developer install via `./scripts/dev_sync.sh` when no active session blocks sync, and ensure `tests/test_docs.py` passes.
 
+## Developer Notes (`.dev-notes/`)
+
+`.dev-notes/` is a hidden folder for development-only material: design write-ups, case studies, and annotated meeting excerpts that help maintainers but are not product documentation. It is committed and public, so the public-file rules above apply: concise English, no personal data (names, emails, account IDs, machine paths, usernames), and synthetic secrets only. It is not part of the installed skill or runtime archive, and user-facing behaviour must never depend on it. When a change makes a note misleading, update or remove the note. Its [README](.dev-notes/README.md) indexes the contents.
+
 ## Unit Testing & Regression Rule
 
 All features, security boundaries, and core library modules MUST remain covered by automated, hermetic tests. Follow these rules on every change:

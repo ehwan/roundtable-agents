@@ -6,6 +6,8 @@ import os
 import zipimport
 from pathlib import Path
 
+from .platform_compat import candidate_executables, is_executable_file
+
 
 def get_runtime_path() -> Path:
     """Return the resolved filesystem path of the running zipapp archive or package file."""
@@ -45,27 +47,43 @@ def assert_safe_runtime_location(repo_root: str | Path | None) -> None:
         raise PermissionError(
             "RUNTIME_IN_REPO_FORBIDDEN: refusing to execute Roundtable runtime located inside "
             f"target repository ({runtime_path} is within {repo_path}). Install Roundtable in "
-            "user space (~/.local/bin/roundtable) or set ROUNDTABLE_DEV=1 for local development."
+            "user space (~/.local/bin/roundtable; roundtable.cmd on Windows) or set ROUNDTABLE_DEV=1 for local development."
         )
 
 
-def _is_executable_file(path: Path) -> bool:
-    try:
-        return path.is_file() and os.access(path, os.X_OK)
-    except OSError:
-        return False
+def _lexically_within(path: Path, parent: Path) -> bool:
+    """``path`` as named (no link following) equals or is inside ``parent`` (as named or resolved)."""
+    child = os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
+    for base in {os.path.abspath(str(parent)), os.path.realpath(str(parent))}:
+        base = os.path.normcase(os.path.normpath(base))
+        try:
+            if os.path.commonpath([child, base]) == base:
+                return True
+        except ValueError:  # Different drives on Windows.
+            continue
+    return False
 
 
 def _validate_candidate_not_in_repo(candidate: Path, repo_root: Path | None, label: str) -> str:
+    """Check ``candidate`` against the repository boundary and return the exact path to launch.
+
+    The returned path is the checked one, unresolved: a symlink (for example a virtualenv's
+    ``python``) is started as itself. ``..`` components are refused because after a symlink they
+    reach a different file than their lexically normalised form, so check and launch could differ.
+    """
+    if ".." in Path(candidate).parts:
+        raise ValueError(f"UNSAFE_RELATIVE_BINARY: executable path must not contain '..' components, got {label!r}")
     abs_raw = Path(os.path.abspath(str(candidate)))
     resolved = Path(os.path.realpath(str(candidate)))
     if repo_root is not None:
-        if is_path_within(abs_raw, repo_root) or is_path_within(resolved, repo_root):
+        # Both directions: a link located in the repository (even one pointing outside) and an
+        # outside link pointing into the repository are refused.
+        if _lexically_within(abs_raw, repo_root) or is_path_within(resolved, repo_root):
             raise PermissionError(
-                f"UNSAFE_BINARY_IN_REPO: refusing to execute {label!r} resolving inside "
-                f"target repository ({resolved} is within {repo_root})"
+                f"UNSAFE_BINARY_IN_REPO: refusing to execute {label!r} located or resolving inside "
+                f"target repository ({abs_raw} -> {resolved}; repository {repo_root})"
             )
-    return str(resolved)
+    return str(candidate if candidate.is_absolute() else abs_raw)
 
 
 def resolve_safe_executable(
@@ -78,18 +96,20 @@ def resolve_safe_executable(
     raw = (name_or_path or "").strip()
     if not raw or "\x00" in raw:
         return None
-    repo_path = Path(os.path.realpath(os.path.expanduser(str(repo_root)))) if repo_root is not None else None
+    # Keep the repository path as named; the checks compare against both it and its realpath.
+    repo_path = Path(os.path.abspath(os.path.expanduser(str(repo_root)))) if repo_root is not None else None
 
     expanded = os.path.expanduser(raw)
-    if "/" in expanded or os.sep in expanded:
+    # A drive-qualified name such as ``C:python`` has no separator yet is relative to that drive's cwd.
+    if "/" in expanded or os.sep in expanded or os.path.splitdrive(expanded)[0]:
         if not os.path.isabs(expanded):
             raise ValueError(
                 f"UNSAFE_RELATIVE_BINARY: executable path must be absolute or a bare command name, got {name_or_path!r}"
             )
-        candidate = Path(expanded)
-        if not _is_executable_file(candidate):
-            return None
-        return _validate_candidate_not_in_repo(candidate, repo_path, name_or_path)
+        for candidate in candidate_executables(Path(expanded)):
+            if is_executable_file(candidate):
+                return _validate_candidate_not_in_repo(candidate, repo_path, name_or_path)
+        return None
 
     path_value = os.environ.get("PATH", "") if env_path is None else env_path
     for entry in path_value.split(os.pathsep):
@@ -97,8 +117,7 @@ def resolve_safe_executable(
         if not entry or not os.path.isabs(entry):
             continue
         dir_path = Path(entry)
-        candidate = dir_path / expanded
-        if not _is_executable_file(candidate):
-            continue
-        return _validate_candidate_not_in_repo(candidate, repo_path, name_or_path)
+        for candidate in candidate_executables(dir_path / expanded):
+            if is_executable_file(candidate):
+                return _validate_candidate_not_in_repo(candidate, repo_path, name_or_path)
     return None

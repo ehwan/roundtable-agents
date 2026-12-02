@@ -20,20 +20,23 @@ WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
 SKILL_SRC = WORKSPACE_ROOT / "roundtable"
 MOCK_CLI_PY = WORKSPACE_ROOT / "tests" / "mock_cli.py"
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _support import (  # noqa: E402
+    IS_WINDOWS,
+    POSIX_ONLY_REASON,
+    TEST_PYTHON,
+    entrypoint_argv,
+    home_env,
+    link_dir,
+    link_file,
+    make_mock_cli,
+    make_python_exe,
+)
+
 
 def _make_wrapper(bin_dir: Path, name: str, kind: str, state_file: Path, log_dir: Path) -> Path:
-    wrapper = bin_dir / f"mock-{name}.sh"
-    wrapper.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        f'export MOCK_CLI_KIND="{kind}"\n'
-        f'export MOCK_CLI_STATE="{state_file}"\n'
-        f'export MOCK_CLI_LOG_DIR="{log_dir}"\n'
-        f'exec python3 "{MOCK_CLI_PY}" "$@"\n',
-        encoding="utf-8",
-    )
-    wrapper.chmod(0o755)
-    return wrapper
+    env = {"MOCK_CLI_KIND": kind, "MOCK_CLI_STATE": str(state_file), "MOCK_CLI_LOG_DIR": str(log_dir)}
+    return make_mock_cli(bin_dir / f"mock-{name}.sh", env, MOCK_CLI_PY)
 
 
 def _init_git_repo(repo_dir: Path, initial_files: dict[str, str] | None = None) -> Path:
@@ -71,6 +74,9 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         # Fixture commands act as a host. Only the mock subprocesses inherit the role guard.
         self.env.pop("ROUNDTABLE_SUBCLI", None)
         self.env.pop("ROUNDTABLE_PARTICIPANT", None)
+        # Never let a launched entry point read or write the developer's real home.
+        (self.tmp / "home").mkdir()
+        self.env.update(home_env(self.tmp / "home"))
         self.env["ROUNDTABLE_STATE_DIR"] = str(self.state_dir)
         self.env["ROUNDTABLE_CONFIG"] = str(self.tmp / "config.toml")
         self.env["ROUNDTABLE_AGY_BIN"] = str(self.agy_bin)
@@ -99,7 +105,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
 
     def _run(self, script_path: str, args: list[str], expect_ok: bool = True, env: dict | None = None) -> tuple[int, str, str]:
         proc = subprocess.run(
-            [script_path, *args],
+            [*entrypoint_argv(script_path), *args],
             env=env or self.env,
             capture_output=True,
             text=True,
@@ -140,8 +146,13 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             st = subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True, check=True)
             self.assertEqual(st.stdout.strip(), "")
 
-        # Verify private permissions (0700) on session directory
-        mode = stat.S_IMODE((self.state_dir / "sessions" / s1["session_id"]).stat().st_mode)
+        # Verify private permissions (0700 on POSIX, owner-only DACL on Windows) on session directory
+        session_path = self.state_dir / "sessions" / s1["session_id"]
+        if IS_WINDOWS:
+            from roundtable_rt.platform_compat import private_dir_problem
+
+            self.assertIsNone(private_dir_problem(session_path, require_protected=False))
+        mode = 0o700 if IS_WINDOWS else stat.S_IMODE(session_path.stat().st_mode)
         self.assertEqual(mode, 0o700)
 
     # A02: Host-only invocation, recursive call blocked, REQUEST_TOOL mediated via transcript
@@ -463,7 +474,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             ],
         )
         self._json(self.invoke_sh, [sid1, "--participant", "codex", "--role", "implementer", "--mode", "write"])
-        self._json(self.meeting_sh, ["run-test", sid1, "--command", "python3 -c pass"])
+        self._json(self.meeting_sh, ["run-test", sid1, "--command", f"{TEST_PYTHON} -c pass"])
         self._json(self.meeting_sh, ["phase", sid1, "review"])
 
         snap1 = self._json(self.meeting_sh, ["snapshot", sid1])["snapshot"]["snapshot_id"]
@@ -500,7 +511,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         # Back to implement, fix, re-test, review new snap2
         self._json(self.meeting_sh, ["phase", sid1, "implement"])
         self._json(self.invoke_sh, [sid1, "--participant", "codex", "--role", "implementer", "--mode", "write"])
-        self._json(self.meeting_sh, ["run-test", sid1, "--command", "python3 -c pass"])
+        self._json(self.meeting_sh, ["run-test", sid1, "--command", f"{TEST_PYTHON} -c pass"])
         self._json(self.meeting_sh, ["phase", sid1, "review"])
         snap2 = self._json(self.meeting_sh, ["snapshot", sid1])["snapshot"]["snapshot_id"]
         self.assertNotEqual(snap1, snap2)
@@ -611,7 +622,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         # Now test post-review drift blocks completion!
         self._json(self.meeting_sh, ["phase", sid, "review"])
         snap_rev = self._json(self.meeting_sh, ["snapshot", sid])["snapshot"]["snapshot_id"]
-        self._json(self.meeting_sh, ["run-test", sid, "--command", "python3 -c pass"])
+        self._json(self.meeting_sh, ["run-test", sid, "--command", f"{TEST_PYTHON} -c pass"])
         self._json(
             self.meeting_sh,
             [
@@ -1150,7 +1161,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         live_log = session / "live_events.jsonl"
         release = self.tmp / "release-result"
         fake_secret = "sk-" + "Z" * 24
-        (repo / "escape").symlink_to(self.tmp, target_is_directory=True)
+        link_dir(repo / "escape", self.tmp)
         self._set_script("claude", [{
             "wait_for_file": str(release),
             "stderr_bytes": 130000,
@@ -1172,7 +1183,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             "usage": {"input_tokens": 42, "output_tokens": 10},
         }])
         with subprocess.Popen(
-            [self.invoke_sh, sid, "--participant", "claude"],
+            [*entrypoint_argv(self.invoke_sh), sid, "--participant", "claude"],
             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         ) as invocation:
             try:
@@ -1215,7 +1226,12 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self._json(self.invoke_sh, [sid, "--participant", "codex"])
         raw = live_log.read_text(encoding="utf-8")
         rows = [json.loads(line) for line in raw.splitlines()]
-        self.assertEqual(stat.S_IMODE(live_log.stat().st_mode), 0o600)
+        if IS_WINDOWS:
+            from roundtable_rt.platform_compat import private_dir_problem
+
+            self.assertIsNone(private_dir_problem(live_log, require_protected=False))
+        else:
+            self.assertEqual(stat.S_IMODE(live_log.stat().st_mode), 0o600)
         for row in rows:
             self.assertEqual(set(row), {"ts", "participant", "invocation_id", "tool", "path", "summary"})
         self.assertEqual([row["path"] for row in rows if row["tool"] == "Read"], ["src/app.py", None, None])
@@ -1253,7 +1269,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         ])
         self._json(self.meeting_sh, ["summary", sid, "--content", "Reviewed summary"])
         view_sh = str(SKILL_SRC / "scripts" / "view.sh")
-        selection = subprocess.run([view_sh, "--all", "--json", "--tail", "1"], cwd=repo / "src", env=self.env, check=True, capture_output=True, text=True)
+        selection = subprocess.run([*entrypoint_argv(view_sh), "--all", "--json", "--tail", "1"], cwd=repo / "src", env=self.env, check=True, capture_output=True, text=True)
         view = json.loads(selection.stdout)
         self.assertEqual(view["session_id"], sid)
         self.assertEqual([row["summary"] for row in view["transcript"]], ["Recorded turn"])
@@ -1286,7 +1302,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         response = self._json(self.meeting_sh, ["export", sid, "--to-repo", "--out", "../outside"], expect_ok=False)
         self.assertIn("--out", response["error"])
 
-        (other / ".roundtable").symlink_to(self.tmp, target_is_directory=True)
+        link_dir(other / ".roundtable", self.tmp)
         response = self._json(self.meeting_sh, ["export", "RT-view-other", "--to-repo"], expect_ok=False)
         self.assertIn("no symlinks", response["error"])
         self.assertFalse((self.tmp / ".gitignore").exists())
@@ -1298,31 +1314,44 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         dev = self.tmp / "development"
         fake_home = self.tmp / "dev-sync-home"
         fake_home.mkdir()
-        sync_env = dict(self.env, HOME=str(fake_home))
+        sync_env = dict(self.env, **home_env(str(fake_home)))
         shutil.copytree(SKILL_SRC, dev / "roundtable")
         (dev / "scripts").mkdir()
         dev_sync = dev / "scripts" / "dev_sync.sh"
         shutil.copy2(WORKSPACE_ROOT / "scripts" / "dev_sync.sh", dev_sync)
         destination = fake_home / ".agents" / "skills" / "roundtable"
-        self.assertNotEqual(self._run(str(dev_sync), ["--check"], expect_ok=False, env=sync_env)[0], 0)
+        if IS_WINDOWS:
+            # dev_sync.sh only validates its single flag and execs `roundtable_main.py install "$@"`.
+            installer = [sys.executable, "-I", "-B", str(dev / "roundtable" / "scripts" / "roundtable_main.py"), "install"]
+
+            def sync(args: list[str], expect_ok: bool = True) -> tuple[int, str, str]:
+                proc = subprocess.run([*installer, *args], env=sync_env, capture_output=True, text=True)
+                if expect_ok and proc.returncode != 0:
+                    self.fail(f"install {args} failed ({proc.returncode})\n{proc.stdout}\n{proc.stderr}")
+                return proc.returncode, proc.stdout, proc.stderr
+        else:
+            def sync(args: list[str], expect_ok: bool = True) -> tuple[int, str, str]:
+                return self._run(str(dev_sync), args, expect_ok=expect_ok, env=sync_env)
+        self.assertNotEqual(sync(["--check"], expect_ok=False)[0], 0)
         self.assertFalse(destination.exists())
-        _, output, _ = self._run(str(dev_sync), [], env=sync_env)
-        self.assertIn("/skills reload", output)
+        _, output, _ = sync([])
+        if not IS_WINDOWS:
+            self.assertIn("/skills reload", output)  # printed by the bash wrapper itself
         self.assertTrue((fake_home / ".claude/skills/roundtable/SKILL.md").is_file())
-        self.assertTrue((fake_home / ".local/bin/roundtable").is_file())
+        self.assertTrue((fake_home / ".local/bin" / ("roundtable.cmd" if IS_WINDOWS else "roundtable")).is_file())
         self.assertFalse((destination / "scripts").exists())
         metadata = json.loads((destination / ".skill_meta.json").read_text())
         self.assertRegex(metadata["version"], r"^\d+\.\d+\.\d+$")
         self.assertRegex(metadata["content_sha256"], r"^[a-f0-9]{64}$")
         self.assertFalse(list(destination.rglob("*.pyc")))
-        self._run(str(dev_sync), ["--check"], env=sync_env)
+        sync(["--check"])
         stale = destination / "old-only"
         stale.touch()
-        self.assertNotEqual(self._run(str(dev_sync), ["--check"], expect_ok=False, env=sync_env)[0], 0)
+        self.assertNotEqual(sync(["--check"], expect_ok=False)[0], 0)
 
         repo = _init_git_repo(self.tmp / "sync-repo")
         sid = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "Sync Guard", "--agenda", "Guard"])["session_id"]
-        rc, _, error = self._run(str(dev_sync), [], expect_ok=False, env=sync_env)
+        rc, _, error = sync([], expect_ok=False)
         self.assertNotEqual(rc, 0)
         self.assertIn(sid, error)
         self.assertTrue(stale.exists())
@@ -1332,20 +1361,22 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         state = json.loads(state_path.read_text())
         state["active_call"] = {"pid": os.getpid()}
         state_path.write_text(json.dumps(state))
-        self.assertNotEqual(self._run(str(dev_sync), [], expect_ok=False, env=sync_env)[0], 0)
+        self.assertNotEqual(sync([], expect_ok=False)[0], 0)
         self.assertTrue(stale.exists())
 
         inode = destination.stat().st_ino
-        self._run(str(dev_sync), ["--force"], env=sync_env)
+        sync(["--force"])
         self.assertNotEqual(destination.stat().st_ino, inode)
         self.assertFalse(stale.exists())
-        self._run(str(dev_sync), ["--check"], env=sync_env)
+        sync(["--check"])
         self.assertEqual(list(destination.parent.glob(".roundtable-sync-*")), [])
 
+        if IS_WINDOWS:
+            return  # No FIFOs on Windows; the copy-failure rollback below needs one to fail mid-copy.
         fifo = dev / "roundtable" / "rules" / "copy-failure.md"
         os.mkfifo(fifo)
         inode = destination.stat().st_ino
-        self.assertNotEqual(self._run(str(dev_sync), ["--force"], expect_ok=False, env=sync_env)[0], 0)
+        self.assertNotEqual(sync(["--force"], expect_ok=False)[0], 0)
         self.assertEqual(destination.stat().st_ino, inode)
         self.assertEqual(json.loads((destination / ".skill_meta.json").read_text()), metadata)
         self.assertEqual(list(destination.parent.glob(".roundtable-sync-*")), [])
@@ -1675,8 +1706,8 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         (outside_dir / "nested_secret.txt").write_text("NESTED_OUTSIDE_SECRET_DO_NOT_LEAK\n", encoding="utf-8")
         sym_path = repo / "src" / "leak_link.txt"
         sym_dir = repo / "src" / "escape_dir"
-        os.symlink(str(secret_outside), str(sym_path))
-        os.symlink(str(outside_dir), str(sym_dir))
+        link_dir(sym_dir, outside_dir)
+        link_file(self, sym_path, secret_outside)
         snap_sym = self._json(self.meeting_sh, ["snapshot", sid_sym, "--kind", "post_impl"])
         self.assertNotIn("TOP_SECRET_OUTSIDE_CONTENT_DO_NOT_LEAK", snap_sym["meeting_diff"]["diff_text"])
         self.assertNotIn("NESTED_OUTSIDE_SECRET_DO_NOT_LEAK", snap_sym["meeting_diff"]["diff_text"])
@@ -1737,7 +1768,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         # Resume and make valid src/ edit, enter review
         (repo / "src" / "app.py").write_text("def add(a, b):\n    return a + b  # v1\n", encoding="utf-8")
         self._json(self.meeting_sh, ["phase", sid_sym, "review", "--allow-drift-override"])
-        self._json(self.meeting_sh, ["run-test", sid_sym, "--command", "python3 -c pass"])
+        self._json(self.meeting_sh, ["run-test", sid_sym, "--command", f"{TEST_PYTHON} -c pass"])
         snap_rev1 = self._json(self.meeting_sh, ["snapshot", sid_sym])["snapshot"]["snapshot_id"]
 
         # Assigned-reviewer bypass check: Codex cannot review when Claude is designated reviewer!
@@ -1798,7 +1829,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertIn("MAX_REVISIONS_EXCEEDED", err_rev_cap)
         self._json(self.meeting_sh, ["phase", sid_sym, "review"])
 
-        self._json(self.meeting_sh, ["run-test", sid_sym, "--command", "python3 -c pass"])
+        self._json(self.meeting_sh, ["run-test", sid_sym, "--command", f"{TEST_PYTHON} -c pass"])
         snap_rev2 = self._json(self.meeting_sh, ["snapshot", sid_sym])["snapshot"]["snapshot_id"]
 
         # Model returning wrong snapshot_id MUST be rejected before transcript commit!
@@ -1971,7 +2002,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertEqual((repo / "user_note.txt").read_text(encoding="utf-8"), "keep untouched\n")
 
         # Host runs observed test inside external worktree, enters review, Claude reviews external worktree
-        self._json(self.meeting_sh, ["run-test", sid, "--command", "python3 -c 'import src.app as a; assert a.sub(5,2)==3'"])
+        self._json(self.meeting_sh, ["run-test", sid, "--command", f"{TEST_PYTHON} -c \"import src.app as a; assert a.sub(5,2)==3\""])
         self._json(self.meeting_sh, ["phase", sid, "review"])
         wt_snap = self._json(self.meeting_sh, ["snapshot", sid])["snapshot"]["snapshot_id"]
 
@@ -2037,7 +2068,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         # run-test mutating the worktree MUST fail with TEST_MUTATED_TREE!
         rc_mut, out_mut, _ = self._run(
             self.meeting_sh,
-            ["run-test", sid, "--command", "python3 -c \"open('dirty_by_test.txt','w').write('x')\""],
+            ["run-test", sid, "--command", f"{TEST_PYTHON} -c \"open('dirty_by_test.txt','w').write('x')\""],
             expect_ok=False,
         )
         self.assertEqual(rc_mut, 2)
@@ -2050,7 +2081,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         env_with_secret = dict(self.env, OPENAI_API_KEY="sk-should-be-stripped-1234567890")
         rc_env, out_env, _ = self._run(
             self.meeting_sh,
-            ["run-test", sid, "--command", "python3 -c \"import os; assert 'OPENAI_API_KEY' not in os.environ\""],
+            ["run-test", sid, "--command", f"{TEST_PYTHON} -c \"import os; assert 'OPENAI_API_KEY' not in os.environ\""],
             env=env_with_secret,
         )
         self.assertEqual(rc_env, 0)
@@ -2072,7 +2103,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertIn("TESTS_NOT_OBSERVED", err_unobs)
 
         # Running observed host test allows clean completion!
-        self._json(self.meeting_sh, ["run-test", sid, "--command", "python3 -c pass"])
+        self._json(self.meeting_sh, ["run-test", sid, "--command", f"{TEST_PYTHON} -c pass"])
         comp = self._json(self.meeting_sh, ["phase", sid, "complete"])
         self.assertEqual(comp["status"], "completed")
 
@@ -2307,9 +2338,13 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertEqual(baseline["usage"]["total_calls_attempted"], 3)
 
         missing = self.bin_dir / "missing-cli"
-        bad_interpreter = self.bin_dir / "bad-interpreter"
-        bad_interpreter.write_text(f"#!{self.bin_dir / 'missing-interpreter'}\n", encoding="utf-8")
-        bad_interpreter.chmod(0o755)
+        if IS_WINDOWS:
+            bad_interpreter = self.bin_dir / "bad-interpreter.exe"
+            bad_interpreter.write_bytes(b"not a PE image")  # CreateProcess: WinError 193
+        else:
+            bad_interpreter = self.bin_dir / "bad-interpreter"
+            bad_interpreter.write_text(f"#!{self.bin_dir / 'missing-interpreter'}\n", encoding="utf-8")
+            bad_interpreter.chmod(0o755)
         for binary, expected_message in (
             (missing, "binary not found"),
             (bad_interpreter, "Could not start codex"),
@@ -2464,7 +2499,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                     self.assertEqual((work_root / "src/app.py").read_text(), changed)
                     self.assertEqual((repo / "src/app.py").read_text(), changed)
 
-                    observed = self._json(self.meeting_sh, ["run-test", sid, "--command", "python3 -c pass"])["test"]
+                    observed = self._json(self.meeting_sh, ["run-test", sid, "--command", f"{TEST_PYTHON} -c pass"])["test"]
                     self.assertTrue(observed["observed"])
                     self.assertEqual(observed["exit_code"], 0)
                     self._json(self.meeting_sh, ["phase", sid, "review"])
@@ -2708,23 +2743,36 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         with (
             mock.patch.object(cli_runner, "os", mock.Mock(environ={**host_env, **login_env})),
             mock.patch.object(cli_runner, "resolve_cli_binary", return_value="mock-claude"),
-            mock.patch.object(cli_runner.subprocess, "Popen", return_value=process) as spawn,
+            mock.patch.object(cli_runner, "spawn_contained", return_value=process) as spawn,
             mock.patch.object(cli_runner, "_stream_process", return_value=(b"", b"mock failure")),
         ):
             cli_runner.run_sub_cli("claude", str(self.tmp), "read-only", "Prompt", 1)
-        self.assertEqual(spawn.call_args.kwargs["env"], {
-            **login_env, "ROUNDTABLE_SUBCLI": "1", "ROUNDTABLE_PARTICIPANT": "claude",
-        })
+        expected_env = {**login_env, "ROUNDTABLE_SUBCLI": "1", "ROUNDTABLE_PARTICIPANT": "claude"}
+        if IS_WINDOWS:
+            expected_env["NoDefaultCurrentDirectoryInExePath"] = "1"
+        self.assertEqual(spawn.call_args.kwargs["env"], expected_env)
 
     def test_install_installs_all_hosts_without_agent_clis(self) -> None:
         home = self.tmp / "fixture-home"
         tools_dir = self.tmp / "installation-tools"
         tools_dir.mkdir()
-        for tool in ("bash", "dirname", "git", "python3"):
-            binary = shutil.which(tool)
-            self.assertIsNotNone(binary)
-            (tools_dir / tool).symlink_to(binary)
-        env = dict(self.env, HOME=str(home), PATH=str(tools_dir))
+        if IS_WINDOWS:
+            # Git for Windows' git.exe resolves its runtime relative to itself, so expose the tool
+            # directories (which hold no agy/codex/claude) instead of linking single binaries.
+            git = shutil.which("git")
+            self.assertIsNotNone(git)
+            dirs = [str(Path(git).parent), str(Path(sys.executable).parent), os.path.join(os.environ["SystemRoot"], "System32")]
+            for directory in dirs:
+                for cli_name in ("agy", "codex", "claude"):
+                    self.assertFalse(any(Path(directory).glob(f"{cli_name}.*")), directory)
+            tools_path = os.pathsep.join(dirs)
+        else:
+            for tool in ("bash", "dirname", "git", "python3"):
+                binary = shutil.which(tool)
+                self.assertIsNotNone(binary)
+                (tools_dir / tool).symlink_to(binary)
+            tools_path = str(tools_dir)
+        env = dict(self.env, **home_env(str(home)), PATH=tools_path)
         installer = ["-I", "-B", str(SKILL_SRC / "scripts/roundtable_main.py"), "install"]
         destinations = [
             home / ".gemini/config/skills/roundtable",
@@ -2758,13 +2806,14 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         claude_skills = home / ".claude/skills"
         claude_skills.mkdir(parents=True)
         claude_copy = claude_skills / "roundtable"
-        claude_copy.symlink_to(self.tmp / "outside", target_is_directory=True)
+        link_dir(claude_copy, self.tmp / "outside")
         installer = ["-I", "-B", str(SKILL_SRC / "scripts/roundtable_main.py"), "install"]
-        env = dict(self.env, HOME=str(home))
+        env = dict(self.env, **home_env(str(home)))
 
         rc, _, error = self._run(sys.executable, installer, expect_ok=False, env=env)
         self.assertNotEqual(rc, 0)
-        self.assertIn(f"Install target is a symlink: {claude_copy}", error)
+        # Compare the decoded message: JSON escapes Windows backslashes in the raw stream.
+        self.assertIn(f"Install target is a symlink: {claude_copy}", json.loads(error)["error"])
         for path in (home / ".agents", home / ".gemini", home / ".local"):
             self.assertFalse(path.exists())
 
@@ -2772,7 +2821,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         home = self.tmp / "fixture-home"
         project = self.tmp / "project"
         project.mkdir()
-        env = dict(self.env, HOME=str(home))
+        env = dict(self.env, **home_env(str(home)))
         installer = ["-I", "-B", str(SKILL_SRC / "scripts/roundtable_main.py"), "install"]
         for flags in (
             ["global"],
@@ -2794,6 +2843,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 self.assertFalse(home.exists())
                 self.assertEqual(list(project.iterdir()), [])
 
+    @unittest.skipIf(IS_WINDOWS, POSIX_ONLY_REASON)
     def test_verify_env_checks_only_selected_clis_and_smokes_only_sub_clis(self) -> None:
         probe_log = self.log_dir / "verify-probes.txt"
         env = self.env.copy()
@@ -2812,7 +2862,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         verify = str(SKILL_SRC / "scripts/verify_env.sh")
         env = dict(
             env,
-            HOME=str(self.tmp / "verify-home"),
+            **home_env(str(self.tmp / "verify-home")),
             PATH=f"{self.bin_dir}{os.pathsep}{self.env.get('PATH', os.defpath)}",
             RT_VERIFY_PROBES=str(probe_log),
             CODEX_HOME=str(self.tmp / "codex-state"),

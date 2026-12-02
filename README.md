@@ -1,6 +1,6 @@
 # Roundtable Agents
 
-**Roundtable Agents is a skill for Codex, Claude Code, and Antigravity to discuss code changes in local roundtables on Linux, macOS, or WSL, with one agent implementing each change and another reviewing it.**
+**Roundtable Agents is a skill for Codex, Claude Code, and Antigravity to discuss code changes in local roundtables on Linux, macOS, or WSL, and natively on Windows, with one agent implementing each change and another reviewing it.**
 
 [Motivation](#motivation) · [Quick start](#quick-start) · [Example](#example-in-action) · [Commands](#commands) · [Hosts and roles](#hosts-and-roles) · [Skill guide](roundtable/SKILL.md) · [Command reference](docs/commands.md)
 
@@ -25,6 +25,13 @@ roundtable verify --self
 ```
 
 Add `~/.local/bin` to your `PATH` to use the CLI across projects. Run the installer again after updating the source.
+
+On native Windows, run the installer from PowerShell with `python` (or `py -3`) instead of `python3`, which is usually only the Microsoft Store alias there. It installs `roundtable.cmd` for PowerShell and cmd.exe, and an extensionless `roundtable` launcher for Git Bash, both in `%USERPROFILE%\.local\bin`. [Windows notes](docs/commands.md#install-on-windows)
+
+```powershell
+python -I -B .\roundtable\scripts\roundtable_main.py install
+roundtable verify --self
+```
 
 Git is required for Git repository meetings, snapshot verification, and diff-based review. Discussion and planning in ordinary folders work without Git. Git repositories store meeting data in `.roundtable-tmp/` by default.
 

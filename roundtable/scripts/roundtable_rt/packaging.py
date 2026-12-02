@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ctypes
 import errno
-import fcntl
 import hashlib
 import importlib.resources as importlib_resources
 import io
@@ -33,21 +32,36 @@ from .constants import (
     get_state_root,
 )
 from .git_ops import is_git_repo, resolve_repo_root
+from .platform_compat import IS_WINDOWS, SUPPORTS_DIR_FD, private_temp_dir, directory_lock, is_link_like, is_pid_alive, is_windows_alias_stub, lock_fd, replace_file
+from .platform_compat import lstat_is_link_like  # Junction-aware on Windows
 from .security import get_runtime_path, is_path_within, is_zipapp_runtime, resolve_safe_executable
-from .storage import is_pid_alive, read_json
+from .storage import read_json
 
 THIN_SKILL_TOP_FILES = ("SKILL.md",)
 THIN_SKILL_DIRS = ("rules", "prompts")
-SYSTEM_PYTHON_CANDIDATES = (
+SYSTEM_PYTHON_CANDIDATES: tuple[str, ...] = () if IS_WINDOWS else (
     "/usr/bin/python3",
     "/usr/local/bin/python3",
     "/opt/homebrew/bin/python3",
 )
+PYTHON_INSTALL_HINT = (
+    "'winget install Python.Python.3.12' or https://www.python.org/downloads/windows/"
+    if IS_WINDOWS
+    else "'brew install python' on macOS or 'apt install python3' on Debian/Ubuntu"
+)
+LAUNCHER_NAME = "roundtable.cmd" if IS_WINDOWS else "roundtable"
+# Git Bash (Claude Code's shell on Windows) does not resolve ``.cmd`` files, so Windows also
+# gets an extensionless POSIX sh companion written alongside the committed ``roundtable.cmd``.
+GIT_BASH_LAUNCHER_NAME = "roundtable"
 HOME_SHIM_MARKERS = ("/.pyenv/", "/.local/share/mise/", "/.asdf/", "/.conda/", "/miniconda", "/anaconda")
 
 
 def default_bin_dir() -> Path:
     return Path.home() / ".local" / "bin"
+
+
+def launcher_path_for(bin_dir: Path) -> Path:
+    return bin_dir / LAUNCHER_NAME
 
 
 def global_skill_dirs() -> list[Path]:
@@ -79,7 +93,7 @@ def content_hash(root: Path) -> str:
             path = Path(directory) / name
             relative = os.fsencode(path.relative_to(root))
             digest.update(len(relative).to_bytes(8, "big") + relative)
-            if path.is_symlink():
+            if lstat_is_link_like(path):
                 digest.update(b"L" + hashlib.sha256(os.fsencode(os.readlink(path))).digest())
             elif path.is_dir():
                 digest.update(b"D")
@@ -137,7 +151,7 @@ def select_python_interpreter(preferred: str | None = None) -> tuple[str, str, l
         if not ok or ver is None:
             raise RuntimeError(
                 f"PYTHON_VERSION_UNSUPPORTED: --python {preferred!r} is missing or older than Python 3.10. "
-                "Install Python 3.10+ (e.g. 'brew install python' on macOS or 'apt install python3' on Debian/Ubuntu)."
+                f"Install Python 3.10+ (e.g. {PYTHON_INSTALL_HINT})."
             )
         if _is_home_shim_python(expanded):
             warnings.append(
@@ -159,11 +173,21 @@ def select_python_interpreter(preferred: str | None = None) -> tuple[str, str, l
                 return p, ver, warnings
 
     fallback_candidates: list[str] = []
-    path_py = resolve_safe_executable("python3")
-    if path_py:
-        fallback_candidates.append(path_py)
-    if sys.executable:
-        fallback_candidates.append(os.path.realpath(sys.executable))
+    if IS_WINDOWS:
+        # Prefer the interpreter running the installer; venv interpreters point at their base install.
+        for running in (getattr(sys, "_base_executable", None), sys.executable):
+            if running and not is_windows_alias_stub(running):
+                fallback_candidates.append(os.path.realpath(running))
+        for name in ("python", "python3"):
+            path_py = resolve_safe_executable(name)
+            if path_py and not is_windows_alias_stub(path_py):
+                fallback_candidates.append(path_py)
+    else:
+        path_py = resolve_safe_executable("python3")
+        if path_py:
+            fallback_candidates.append(path_py)
+        if sys.executable:
+            fallback_candidates.append(os.path.realpath(sys.executable))
 
     shim_candidates: list[str] = []
     for cand in fallback_candidates:
@@ -188,8 +212,7 @@ def select_python_interpreter(preferred: str | None = None) -> tuple[str, str, l
 
     raise RuntimeError(
         "PYTHON_310_REQUIRED: Python 3.10+ is required to install and run Roundtable. "
-        "Install Python 3.10+ (e.g. 'apt install python3' on Debian/Ubuntu, 'brew install python' on macOS, "
-        "or 'uv python install 3.12') and retry."
+        f"Install Python 3.10+ (e.g. {PYTHON_INSTALL_HINT}, or 'uv python install 3.12') and retry."
     )
 
 
@@ -208,7 +231,7 @@ def collect_runtime_data_files(skill_source: Path) -> dict[str, bytes]:
         for data_file in sorted(src_folder.rglob("*")):
             if _ignored_entry(data_file.name) or data_file.is_dir():
                 continue
-            if data_file.is_symlink() or not data_file.is_file():
+            if lstat_is_link_like(data_file) or not data_file.is_file():
                 raise ValueError(f"Unsupported skill entry: {data_file}")
             rel = data_file.relative_to(skill_source).as_posix()
             data[rel] = data_file.read_bytes()
@@ -300,14 +323,54 @@ def verify_expected_digest(
         )
 
 
-def _render_launcher_script(
+def _render_cmd_launcher(
     python_path: str,
     archive_path: Path,
     version: str,
     previous_name: str | None = None,
 ) -> str:
+    prev_tok = previous_name or "none"
+    return (
+        "@echo off\r\n"
+        f"rem roundtable-launcher version={version} archive={archive_path.name} previous={prev_tok}\r\n"
+        "setlocal DisableDelayedExpansion\r\n"
+        f'set "PY={python_path}"\r\n'
+        f'set "ARCHIVE={archive_path}"\r\n'
+        'if not exist "%PY%" (\r\n'
+        "  echo roundtable: Python 3.10+ interpreter not found at %PY%. Install Python 3.10+ and re-run installation. 1>&2\r\n"
+        "  exit /b 127\r\n"
+        ")\r\n"
+        '"%PY%" -I -B -c "import sys; sys.exit(sys.version_info < (3, 10))" 2>nul\r\n'
+        "if errorlevel 1 (\r\n"
+        "  echo roundtable: Python 3.10+ is required. Install Python 3.10+ and re-run installation. 1>&2\r\n"
+        "  exit /b 127\r\n"
+        ")\r\n"
+        'if not exist "%ARCHIVE%" (\r\n'
+        "  echo roundtable: runtime archive missing at %ARCHIVE%. Re-run installation. 1>&2\r\n"
+        "  exit /b 127\r\n"
+        ")\r\n"
+        '"%PY%" -I -B "%ARCHIVE%" %*\r\n'
+        "exit /b %ERRORLEVEL%\r\n"
+    )
+
+
+def _render_launcher_script(
+    python_path: str,
+    archive_path: Path,
+    version: str,
+    previous_name: str | None = None,
+    *,
+    posix_sh: bool = False,
+) -> str:
+    if IS_WINDOWS and not posix_sh:
+        return _render_cmd_launcher(python_path, archive_path, version, previous_name)
+    archive_text = str(archive_path)
+    if IS_WINDOWS:
+        # Git Bash accepts drive-letter paths written with forward slashes.
+        python_path = python_path.replace("\\", "/")
+        archive_text = archive_text.replace("\\", "/")
     py_q = shlex.quote(python_path)
-    arch_q = shlex.quote(str(archive_path))
+    arch_q = shlex.quote(archive_text)
     prev_tok = previous_name or "none"
     return (
         "#!/bin/sh\n"
@@ -316,7 +379,7 @@ def _render_launcher_script(
         f"PY={py_q}\n"
         f"ARCHIVE={arch_q}\n"
         'if [ ! -x "$PY" ]; then\n'
-        '  echo "roundtable: Python 3.10+ interpreter not found at $PY. Install Python 3.10+ (e.g. \'brew install python\' on macOS or \'apt install python3\' on Debian/Ubuntu) and re-run installation." >&2\n'
+        f'  echo "roundtable: Python 3.10+ interpreter not found at $PY. Install Python 3.10+ (e.g. {PYTHON_INSTALL_HINT}) and re-run installation." >&2\n'
         "  exit 127\n"
         "fi\n"
         'if ! "$PY" -I -B -c \'import sys; sys.exit(sys.version_info < (3, 10))\' 2>/dev/null; then\n'
@@ -344,13 +407,16 @@ def _launcher_for_installation(meta: dict[str, Any], store_dir: Path) -> str | N
         return None
     if not isinstance(python, str) or not os.path.isabs(python) or any(c in python for c in "\n\r\x00"):
         return None
+    # The Windows launcher embeds both paths in cmd.exe ``set "..."`` lines.
+    if IS_WINDOWS and any(c in python + str(store_dir) for c in '"%!^&|<>'):
+        return None
     if not isinstance(version, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version) is None:
         return None
     return _render_launcher_script(python, store_dir / current, version, previous)
 
 
 def _read_launcher(launcher_path: Path) -> str | None:
-    if launcher_path.is_symlink() or not launcher_path.is_file() or not os.access(launcher_path, os.X_OK):
+    if lstat_is_link_like(launcher_path) or not launcher_path.is_file() or not os.access(launcher_path, os.X_OK):
         return None
     try:
         return launcher_path.read_bytes().decode("utf-8")
@@ -363,12 +429,12 @@ def _atomic_write_text(path: Path, content: str, mode: int) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-stage-", dir=path.parent)
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
+        replace_file(tmp_path, path)
     finally:
         if tmp_path.exists():
             try:
@@ -446,6 +512,34 @@ def _commit_installation(
     record = {**updated, "before_launcher_swap": {key: current.get(key) for key in _INSTALLATION_FIELDS}}
     _atomic_write_text(store_dir / "current.json", json.dumps(record, indent=2) + "\n", 0o644)
     _atomic_write_text(launcher_path, launcher, 0o755)
+    if IS_WINDOWS:
+        companion = launcher_path.with_name(GIT_BASH_LAUNCHER_NAME)
+        if not lstat_is_link_like(companion):
+            _atomic_write_text(
+                companion,
+                _render_launcher_script(
+                    updated["python"], store_dir / updated["current"], updated["version"], updated.get("previous"),
+                    posix_sh=True,
+                ),
+                0o755,
+            )
+
+
+def _git_bash_companion_issue(launcher_path: Path, store_dir: Path, meta: dict[str, Any]) -> str | None:
+    """Windows: the extensionless Git Bash launcher must select the same archive and Python as roundtable.cmd."""
+    companion = launcher_path.with_name(GIT_BASH_LAUNCHER_NAME)
+    if lstat_is_link_like(companion) or not companion.is_file():
+        return f"GIT_BASH_LAUNCHER_MISSING: regular Git Bash launcher not found at {companion}; re-run installation"
+    try:
+        text = companion.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"GIT_BASH_LAUNCHER_INVALID: cannot read {companion}: {exc}"
+    expected = _render_launcher_script(
+        meta["python"], store_dir / meta["current"], meta["version"], meta.get("previous"), posix_sh=True,
+    )
+    if text != expected:
+        return f"GIT_BASH_LAUNCHER_MISMATCH: {companion} differs from the committed installation; re-run installation"
+    return None
 
 
 def install_runtime(
@@ -491,12 +585,10 @@ def install_runtime(
     if not _valid_archive_name(archive_name):
         raise ValueError("INSTALLATION_INVALID: invalid runtime version in archive manifest")
     archive_path = store_dir / archive_name
-    launcher_path = target_bin / "roundtable"
+    launcher_path = launcher_path_for(target_bin)
 
-    parent_fd = os.open(store_dir, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(parent_fd, fcntl.LOCK_EX)
-        if launcher_path.is_symlink():
+    with directory_lock(store_dir):
+        if lstat_is_link_like(launcher_path):
             raise ValueError(f"Refusing to overwrite symlink launcher: {launcher_path}")
 
         if not archive_path.exists() or hashlib.sha256(archive_path.read_bytes()).hexdigest() != archive_sha256:
@@ -508,7 +600,7 @@ def install_runtime(
                     handle.flush()
                     os.fsync(handle.fileno())
                 os.chmod(tmp_pyz, 0o644)
-                os.replace(tmp_pyz, archive_path)
+                replace_file(tmp_pyz, archive_path)
             finally:
                 if tmp_pyz.exists():
                     try:
@@ -556,8 +648,6 @@ def install_runtime(
         }
 
         _commit_installation(store_dir, launcher_path, prev_meta, new_meta)
-    finally:
-        os.close(parent_fd)
 
     return {
         "launcher": str(launcher_path),
@@ -575,7 +665,7 @@ def install_runtime(
 def runtime_status(bin_dir: Path | None = None) -> dict[str, Any]:
     target_bin = (bin_dir or default_bin_dir()).expanduser().resolve()
     store_dir = target_bin / ".roundtable"
-    launcher_path = target_bin / "roundtable"
+    launcher_path = launcher_path_for(target_bin)
     archives = sorted(p.name for p in store_dir.glob("roundtable-*.pyz")) if store_dir.is_dir() else []
     meta = _read_and_reconcile_meta(store_dir, launcher_path)
     return {
@@ -596,13 +686,11 @@ def rollback_runtime(bin_dir: Path | None = None) -> dict[str, Any]:
     target_bin = (bin_dir or default_bin_dir()).expanduser().resolve()
     store_dir = target_bin / ".roundtable"
     meta_path = store_dir / "current.json"
-    launcher_path = target_bin / "roundtable"
+    launcher_path = launcher_path_for(target_bin)
     if not meta_path.is_file() and not launcher_path.is_file():
         raise FileNotFoundError(f"No installed Roundtable runtime metadata at {meta_path}")
 
-    parent_fd = os.open(store_dir, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(parent_fd, fcntl.LOCK_EX)
+    with directory_lock(store_dir):
         meta = _read_and_reconcile_meta(store_dir, launcher_path)
         current = meta.get("current")
         previous = meta.get("previous")
@@ -633,8 +721,6 @@ def rollback_runtime(bin_dir: Path | None = None) -> dict[str, Any]:
         updated_meta["python_version"] = py_ver
 
         _commit_installation(store_dir, launcher_path, meta, updated_meta)
-    finally:
-        os.close(parent_fd)
 
     return {
         "rolled_back_from": current,
@@ -705,7 +791,7 @@ def _stage_thin_skill_tree(source: Path | None, staged: Path, launcher_path: Pat
             for item in sorted(src_dir.rglob("*")):
                 if _ignored_entry(item.name) or item.is_dir():
                     continue
-                if item.is_symlink() or not item.is_file():
+                if lstat_is_link_like(item) or not item.is_file():
                     raise ValueError(f"Unsupported skill entry: {item}")
                 if item.suffix.lower() != ".md":
                     continue
@@ -739,13 +825,13 @@ def _stage_thin_skill_tree(source: Path | None, staged: Path, launcher_path: Pat
 
 
 def thin_skill_source_hash(source: Path | None, launcher_path: Path | None = None) -> str:
-    with tempfile.TemporaryDirectory(prefix=".roundtable-hash-") as tmp:
+    with tempfile.TemporaryDirectory(prefix=".roundtable-hash-", dir=private_temp_dir()) as tmp:
         staged = Path(tmp) / "skill"
-        meta = _stage_thin_skill_tree(source, staged, launcher_path or (default_bin_dir() / "roundtable"))
+        meta = _stage_thin_skill_tree(source, staged, launcher_path or launcher_path_for(default_bin_dir()))
         return str(meta["content_sha256"])
 
 
-_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
 
 def _skill_target_exists(parent_fd: int, name: str) -> bool:
@@ -799,7 +885,7 @@ def _install_thin_at(
     if _skill_target_exists(parent_fd, name) and not force:
         require_inactive_sessions(state_roots)
 
-    with tempfile.TemporaryDirectory(prefix=".roundtable-docs-") as tmp:
+    with tempfile.TemporaryDirectory(prefix=".roundtable-docs-", dir=private_temp_dir()) as tmp:
         staged = Path(tmp) / "skill"
         metadata = _stage_thin_skill_tree(source, staged, launcher_path)
         staging_name = f".roundtable-sync-{secrets.token_hex(8)}"
@@ -834,6 +920,88 @@ def _install_thin_at(
     return metadata
 
 
+def _path_target_exists(target: Path) -> bool:
+    try:
+        info = os.lstat(target)
+    except FileNotFoundError:
+        return False
+    if is_link_like(info) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"Install target must be a real directory: {target.name}")
+    return True
+
+
+def _remove_tree_no_follow(path: Path) -> None:
+    """Delete a directory tree without descending into links/junctions (those are unlinked instead)."""
+    with os.scandir(path) as entries:
+        for entry in entries:
+            child = Path(entry.path)
+            info = os.lstat(child)
+            if is_link_like(info):
+                if stat.S_ISDIR(info.st_mode):
+                    os.rmdir(child)
+                else:
+                    os.unlink(child)
+            elif stat.S_ISDIR(info.st_mode):
+                _remove_tree_no_follow(child)
+            else:
+                try:
+                    os.unlink(child)
+                except PermissionError:
+                    os.chmod(child, 0o644)
+                    os.unlink(child)
+    os.rmdir(path)
+
+
+def _install_thin_by_path(
+    source: Path | None,
+    target: Path,
+    *,
+    force: bool,
+    state_roots: list[Path],
+    launcher_path: Path,
+) -> dict[str, Any]:
+    """Windows variant of ``_install_thin_at``: no dir_fd or renameat2, so rename the old tree aside."""
+    if _path_target_exists(target) and not force:
+        require_inactive_sessions(state_roots)
+    staging = target.parent / f".roundtable-sync-{secrets.token_hex(8)}"
+    os.mkdir(staging, 0o700)
+    backup_pending = False
+    try:
+        metadata = _stage_thin_skill_tree(source, staging / "skill", launcher_path)
+        replacing = _path_target_exists(target)
+        if replacing and not force:
+            require_inactive_sessions(state_roots)
+        if replacing:
+            os.rename(target, staging / "previous")
+            backup_pending = True
+        os.rename(staging / "skill", target)
+        backup_pending = False
+    finally:
+        preserve = False
+        try:
+            if backup_pending:
+                # Keep the backup unless it is successfully moved back into place.
+                preserve = True
+                if _path_target_exists(target):
+                    raise ValueError(f"Previous installation preserved at {staging / 'previous'}")
+                try:
+                    os.rename(staging / "previous", target)
+                except OSError as exc:
+                    raise ValueError(
+                        f"Could not restore previous installation ({exc}); it is preserved at {staging / 'previous'}"
+                    ) from exc
+                preserve = False
+        finally:
+            if not preserve:
+                _remove_tree_no_follow(staging)
+            else:
+                # Drop only the failed new tree; the preserved backup stays for manual recovery.
+                failed = staging / "skill"
+                if failed.exists() and not lstat_is_link_like(failed):
+                    _remove_tree_no_follow(failed)
+    return metadata
+
+
 def install_thin_skill_dir(
     source: Path | None,
     target: Path,
@@ -844,14 +1012,25 @@ def install_thin_skill_dir(
 ) -> dict[str, Any]:
     """Install thin docs in the pinned destination directory."""
     target.parent.mkdir(parents=True, exist_ok=True)
+    if not SUPPORTS_DIR_FD:
+        with directory_lock(target.parent):
+            return _install_thin_by_path(
+                source, target, force=force, state_roots=state_roots, launcher_path=launcher_path,
+            )
     parent_fd = os.open(target.parent, _DIRECTORY_FLAGS)
     try:
-        fcntl.flock(parent_fd, fcntl.LOCK_EX)
+        lock_fd(parent_fd)
         return _install_thin_at(
             source, parent_fd, target.name, force=force, state_roots=state_roots, launcher_path=launcher_path,
         )
     finally:
         os.close(parent_fd)
+
+
+# One list on every platform: a thin skill is Markdown only, so any script or launcher type is
+# flagged wherever the skill directory is later used. POSIX additionally flags files with an
+# execute bit (Windows has no execute bit; mechanism difference).
+_EXECUTABLE_SUFFIXES = (".sh", ".py", ".pyz", ".cmd", ".bat", ".ps1", ".exe", ".com", ".vbs", ".js")
 
 
 def _find_executable_entries(fd: int, prefix: str = "") -> list[str]:
@@ -867,8 +1046,25 @@ def _find_executable_entries(fd: int, prefix: str = "") -> list[str]:
                     os.close(child)
             elif (
                 rel.startswith("scripts/")
-                or Path(entry.name).suffix.lower() in (".sh", ".py", ".pyz")
+                or Path(entry.name).suffix.lower() in _EXECUTABLE_SUFFIXES
                 or entry.stat(follow_symlinks=False).st_mode & 0o111
+            ):
+                found.append(rel)
+    return sorted(found)
+
+
+def _find_executable_entries_by_path(root: Path, prefix: str = "") -> list[str]:
+    found: list[str] = []
+    with os.scandir(root) as entries:
+        for entry in entries:
+            rel = prefix + entry.name
+            info = os.lstat(entry.path)
+            if stat.S_ISDIR(info.st_mode) and not is_link_like(info):
+                found.extend(_find_executable_entries_by_path(Path(entry.path), rel + "/"))
+            elif (
+                rel.startswith("scripts/")
+                or Path(entry.name).suffix.lower() in _EXECUTABLE_SUFFIXES
+                or is_link_like(info)
             ):
                 found.append(rel)
     return sorted(found)
@@ -876,8 +1072,10 @@ def _find_executable_entries(fd: int, prefix: str = "") -> list[str]:
 
 def find_executable_entries(root: Path) -> list[str]:
     """Return relative paths of any scripts or executable files under a skill directory."""
-    if root.is_symlink() or not root.is_dir():
+    if lstat_is_link_like(root) or not root.is_dir():
         return []
+    if not SUPPORTS_DIR_FD:
+        return _find_executable_entries_by_path(root)
     fd = os.open(root, _DIRECTORY_FLAGS)
     try:
         return _find_executable_entries(fd)
@@ -927,7 +1125,7 @@ def verify_self(
     """Fail-closed verification of launcher, archive metadata, manifest hashes, Python, thin skills, and repo shadowing."""
     target_bin = (bin_dir or default_bin_dir()).expanduser().resolve()
     store_dir = target_bin / ".roundtable"
-    launcher_path = target_bin / "roundtable"
+    launcher_path = launcher_path_for(target_bin)
     meta_path = store_dir / "current.json"
 
     errors: list[str] = []
@@ -954,7 +1152,7 @@ def verify_self(
     }
     manifest_info: dict[str, Any] = {"present": False, "verified_files": 0, "drifted_files": []}
 
-    if not meta_path.is_file() or meta_path.is_symlink():
+    if not meta_path.is_file() or lstat_is_link_like(meta_path):
         errors.append(f"META_MISSING: regular runtime metadata not found at {meta_path}")
     else:
         try:
@@ -974,7 +1172,7 @@ def verify_self(
             install_info["python"] = str(pinned_py)
             if zipapp_mode and rt_path != arch:
                 errors.append(f"RUNNING_ARCHIVE_MISMATCH: running archive {rt_path} differs from installed launcher {arch}")
-            if arch.is_symlink() or not arch.is_file():
+            if lstat_is_link_like(arch) or not arch.is_file():
                 errors.append(f"ARCHIVE_MISSING: regular archive {arch} is missing")
             else:
                 expected_sha = meta.get("sha256")
@@ -990,6 +1188,13 @@ def verify_self(
                     elif manifest_info["drifted_files"]:
                         drift = ", ".join(manifest_info["drifted_files"][:5])
                         errors.append(f"MANIFEST_DRIFT: archive entries modified or missing: {drift}")
+
+            if IS_WINDOWS:
+                companion_issue = _git_bash_companion_issue(launcher_path, store_dir, meta)
+                install_info["git_bash_launcher"] = str(launcher_path.with_name(GIT_BASH_LAUNCHER_NAME))
+                install_info["git_bash_launcher_ok"] = companion_issue is None
+                if companion_issue is not None:
+                    errors.append(companion_issue)
 
             # The installed verifier is already running under the pinned interpreter.
             # Inspect another configured interpreter without executing a metadata-supplied command.
@@ -1043,7 +1248,7 @@ def verify_self(
         if is_path_within(rt_path, target_repo):
             warnings.append(f"Currently executing runtime from inside target repository ({rt_path})")
         for local_dir in local_skill_dirs(target_repo):
-            if local_dir.exists() or local_dir.is_symlink():
+            if local_dir.exists() or lstat_is_link_like(local_dir):
                 execs = find_executable_entries(local_dir) if local_dir.is_dir() else []
                 repo_shadowing.append({"path": str(local_dir), "executable_entries": execs})
                 warnings.append(f"REPO_LOCAL_SKILL_SHADOWING: {local_dir} may override global skill discovery")
@@ -1092,12 +1297,12 @@ def run_sync_or_install(
     source = _resolve_skill_source(skill_source)
 
     target_bin = (bin_dir or default_bin_dir()).expanduser().resolve()
-    launcher_path = target_bin / "roundtable"
+    launcher_path = launcher_path_for(target_bin)
 
     warnings: list[str] = []
     targets: list[Path] = []
     for destination in global_skill_dirs():
-        if destination.is_symlink():
+        if lstat_is_link_like(destination):
             raise ValueError(f"Install target is a symlink: {destination}")
         resolved = destination.resolve()
         if source is not None and (resolved == source or resolved in source.parents or source in resolved.parents):

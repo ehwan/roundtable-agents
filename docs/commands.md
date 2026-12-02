@@ -121,6 +121,55 @@ roundtable verify --self
 
 Run the same command after updating the source. Installation from an extracted source ZIP works without Git when the source is in a plain folder.
 
+### Install on Windows
+
+Roundtable runs natively on Windows with Codex, Claude Code, and Antigravity installed for Windows. Install Python 3.10+ from python.org or with `winget install Python.Python.3.12`, then run the installer from PowerShell in the source directory:
+
+```powershell
+python -I -B .\roundtable\scripts\roundtable_main.py install
+roundtable verify --self
+```
+
+- **Launchers**: `%USERPROFILE%\.local\bin\roundtable.cmd` serves PowerShell and cmd.exe (Codex and Antigravity shells). An extensionless `roundtable` sh launcher next to it serves Git Bash, which Claude Code uses on Windows. Both run the same pinned Python and archive. The Claude Code native installer already adds `%USERPROFILE%\.local\bin` to `PATH`. Otherwise add it to your user `PATH` and restart the host.
+- **Skills**: the installer writes the same three skill directories under `%USERPROFILE%` (`.claude\skills`, `.agents\skills`, `.gemini\config\skills`).
+- **Python selection**: the installer pins the interpreter that ran it. It never pins the Microsoft Store `WindowsApps` alias. Pass `--python C:\path\to\python.exe` to choose another one.
+- **Shell syntax**: PowerShell does not accept the trailing `\` line continuations used in this guide. Write each `roundtable` command on one line, and quote arguments with single quotes.
+- **Text arguments**: `roundtable.cmd` forwards arguments through cmd.exe, which drops everything after the first newline, and Windows PowerShell 5.1 strips embedded double quotes from native-command arguments. On Windows, always pass multi-line or quoted text through the `--<option>-file` flags described in [Platform policy](#platform-policy-posix-and-windows).
+
+  ```powershell
+  Set-Content -Encoding utf8 -Path $env:TEMP\rt-content.txt -Value $text
+  roundtable record <ID> --speaker codex --role participant --type PROPOSE --summary 'Short summary' --content-file "$env:TEMP\rt-content.txt" --count-call
+  ```
+- **Sub-CLIs**: Roundtable resolves `codex`, `claude`, and `agy` through `PATH` and `PATHEXT` (`.com`, `.exe`, `.bat`, `.cmd`), never the repository directory, and children get `NoDefaultCurrentDirectoryInExePath=1`. Native `.exe` binaries are launched directly. npm `cmd-shim` wrappers are unwrapped to `node.exe <script>`, so JSON arguments never pass through cmd.exe. The script must stay inside the shim's directory, and neither it nor `node.exe` may resolve inside the target repository. Other `.bat`/`.cmd` wrappers are refused when an argument contains cmd.exe metacharacters. Point `cli.<name>_bin` at the real executable in that case.
+- **Git Bash launcher**: `roundtable verify --self` also checks that the extensionless Git Bash launcher selects the same archive and Python as `roundtable.cmd` (`GIT_BASH_LAUNCHER_MISMATCH`). Re-run the installer to repair it.
+- **Mechanisms**: the shared policies below are implemented with Windows primitives. Privacy uses the owner SID and a protected DACL, containment uses Job Objects, locks use `msvcrt` in `%LOCALAPPDATA%\roundtable\locks`, and private temp files live in `%LOCALAPPDATA%\roundtable\tmp`. Link checks treat every reparse point (symlink or junction) as a link, because Python's `Path.is_symlink()` is false for junctions. Without `dir_fd`, traversal checks are path-based (`lstat`, open, identity re-check). A same-user process that swaps a junction between those steps is a residual risk that the POSIX descriptor walk does not have.
+
+### Platform policy (POSIX and Windows)
+
+These rules are identical on Linux, macOS, or WSL, and on native Windows. The parenthesised notes name the platform mechanism, which is the only difference.
+
+- **Text from files**: every text option of `init`, `record`, `record-review`, `summary`, `decide`, `knowledge`, `unblock`, `moderator-check`, `step`, and `invoke` also has a `--<option>-file PATH` form that reads UTF-8 text (`-` reads stdin, 1 MiB limit, CRLF normalised, one trailing newline dropped). It is mutually exclusive with the inline option. Use it for long, multi-line, or quoted text on any platform. On Windows it is required, because cmd.exe and PowerShell 5.1 corrupt such arguments.
+
+  | Command | File flags |
+  | --- | --- |
+  | `init` | `--agenda-file`, `--scope-file`, `--acceptance-file` (repeatable) |
+  | `record` | `--summary-file`, `--content-file` |
+  | `record-review` | `--summary-file`, `--content-file`, `--finding-file` (repeatable) |
+  | `summary` | `--content-file` |
+  | `decide` | `--chosen-file`, `--rationale-file`, `--scope-file`, `--summary-file`, `--dissent-file`, `--criteria-file` (both repeatable) |
+  | `knowledge` | `--add-file` |
+  | `unblock` | `--reason-file` |
+  | `moderator-check` | `--evidence-file`, `--summary-file` |
+  | `step`, `invoke` | `--task-file` |
+- **State privacy**: every state root, whether the repository's `.roundtable-tmp`, the default XDG/home location, or a `storage.state_dir` or `ROUNDTABLE_STATE_DIR` override, must be a real directory that is private to you. Its `sessions` and `locks` directories must be private too. (POSIX: owned by you, no group or other permission bits. Windows: owned by you, with a protected DACL that grants access only to you, `SYSTEM`, and `Administrators`, and children that only inherit from it.) `roundtable init` creates a missing root privately. It repairs an existing root and everything inside it only when the root is Roundtable's own (a valid ignore marker, or nothing but `sessions`/`locks`) and owned by you. On Windows, a root owned by `Administrators`, which is what an elevated shell leaves, can also be repaired. Every other command fails closed with `UNSAFE_REPO_STATE_DIR` or `UNSAFE_STATE_DIR`, and ordinary writes never change permissions.
+- **Session access**: every command resolves sessions through one non-mutating check, including read-only `status`, `view`, `list`, and each `status --watch` refresh. The check refuses a configured (unresolved) state root that is a link or not private, and a link or non-private directory at `sessions` or the session directory. It is never cached, so a long-running watch notices changes. Listings classify entries with `lstat` and never follow a linked session directory. A non-private session appears only as `unsafe` and is not read.
+- **Tests (`run-test`)**: the command is split into argv (POSIX `shlex` rules; Windows CreateProcess quoting rules). A bare program name resolves only from absolute `PATH` entries, never the repository or a relative entry. An explicit path resolves relative to the work root and is launched exactly as written. Paths containing `..` are refused (`UNSAFE_RELATIVE_BINARY`), so name an external executable by its direct absolute path. In argv mode the program can never come from inside the repository (`TEST_COMMAND_IN_REPO`), so a repository `pytest.bat`, a repository test script, or a repository `.venv` interpreter is refused. Pass `--shell` to run a repository script through the system shell on purpose. (Windows also rejects drive-relative paths such as `C:tool`.)
+- **Process containment**: a timeout, output limit, or interruption kills the sub-CLI or test process together with all of its descendants. (POSIX: a new session and process-group signals. Windows: a kill-on-close Job Object assigned before the process starts; if containment cannot be set up, the call fails with `CLI_UNAVAILABLE` instead of running uncontained.)
+- **Locks**: a contended blocking lock fails with `LOCK_TIMEOUT` after 30 seconds instead of waiting forever, and callers with shorter budgets keep them (session lock 15 s). (POSIX: `flock`, with shared locks for readers. Windows: `msvcrt` byte-range locks, where every lock is exclusive.)
+- **Links**: symbolic links, and on Windows junctions, are rejected at the state root, `sessions`, sessions, skill install targets, export destinations, and repository files that are read for review.
+- **Private temp files**: transient files that carry meeting content or trusted inputs (Codex last message, output schema, install hashing) are private from the moment they are created. (POSIX: `mkstemp` 0600 in the system temp directory. Windows: `%LOCALAPPDATA%\roundtable\tmp`, because `%TEMP%` can be shared and `chmod` has no effect.)
+- **Thin skills**: installed skill directories must contain only Markdown. The same suffix list (`.sh`, `.py`, `.pyz`, `.cmd`, `.bat`, `.ps1`, `.exe`, `.com`, `.vbs`, `.js`) is flagged on every platform. POSIX additionally flags files with an execute bit.
+
 ### Install from a release
 
 Download the release assets `roundtable.pyz` and `roundtable.pyz.sha256` into a directory outside the target repository. Compare the archive with the published SHA-256 before executing it.
@@ -142,6 +191,15 @@ After the comparison succeeds, install the release.
 
 ```bash
 python3 -I -B ./roundtable.pyz install
+roundtable verify --self
+```
+
+On Windows PowerShell, compare the digest and install the release with:
+
+```powershell
+$expected = (Get-Content .\roundtable.pyz.sha256 -Raw).Split()[0].ToLower()
+if ((Get-FileHash .\roundtable.pyz -Algorithm SHA256).Hash.ToLower() -ne $expected) { throw "SHA-256 mismatch" }
+python -I -B .\roundtable.pyz install
 roundtable verify --self
 ```
 
@@ -767,7 +825,7 @@ Sample output:
 
 ### `roundtable run-test` & `roundtable record-test`
 
-`run-test` executes the test command directly on the host (no shell by default; pass `--shell` only when needed), checks for tree mutation, and binds observed `exit_code=0` to the exact `snapshot_id` (required for `full`-mode completion).
+`run-test` executes the test command directly on the host (no shell by default), checks for tree mutation, and binds observed `exit_code=0` to the exact `snapshot_id` (required for `full`-mode completion). In argv mode the program resolves from absolute `PATH` entries or an explicit path, and it is refused when it lies inside the repository (`TEST_COMMAND_IN_REPO`). This applies to a repository `.venv` interpreter and to a repository test script. Pass `--shell` to run such a repository command on purpose. The rules are the same on every platform (see [Platform policy](#platform-policy-posix-and-windows)).
 
 ```bash
 roundtable run-test RT-20261130-101012-a8c4 \
