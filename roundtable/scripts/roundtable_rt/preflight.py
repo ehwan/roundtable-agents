@@ -48,7 +48,11 @@ UNVERIFIED_BY_HOST = (
     "repository reads performed by the participant model at run time",
 )
 
-_PERMISSION_ERRNOS = {errno.EPERM, errno.EACCES, errno.EROFS}
+# Windows socket calls raise a plain OSError whose errno is the Winsock code (WSAEACCES, 10013),
+# not EACCES (13), so it must be listed explicitly to be classified as a permission denial.
+_PERMISSION_ERRNOS = {errno.EPERM, errno.EACCES, errno.EROFS} | (
+    {errno.WSAEACCES} if hasattr(errno, "WSAEACCES") else set()
+)
 _UNSUPPORTED_ERRNOS = {errno.EAFNOSUPPORT, getattr(errno, "EPROTONOSUPPORT", -1)}
 
 

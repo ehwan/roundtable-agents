@@ -31,6 +31,13 @@ When changing a specification, CLI contract, or feature, keep user-visible behav
 
 Verify affected behavior on both platforms when feasible, cover shared contracts in cross-platform tests (such as `tests/test_shared_policy.py` and `tests/test_platform_compat.py`), and document unavoidable platform differences and their reasons.
 
+Every code and test change MUST work on both POSIX (Linux, macOS, WSL with Bash) and native Windows (PowerShell). Do not assume one platform's semantics. Common traps:
+
+- **Errors**: Windows socket calls raise a plain `OSError` with Winsock codes (`WSAEACCES` = 10013, not `EACCES` = 13), and `errno.errorcode` names them `WSAE*`. Do not rely on `PermissionError` alone.
+- **Permissions**: POSIX mode bits and `os.access` do not describe Windows ACLs. Windows has no execute bit or `chmod`-based denial.
+- **Paths and processes**: Handle drive letters, `\` and `/` separators, case-insensitive paths, `%LOCALAPPDATA%`/`USERPROFILE` versus `HOME`/`XDG_*`, `.exe`/`.cmd` launchers, and the absence of POSIX signals and `fork`.
+- **Tests**: Do not hard-code one platform's errno names, paths, shell syntax, or directory state. Derive expectations from the running platform (for example `errno.errorcode[errno.EAFNOSUPPORT]`), and gate platform-only cases with `skipIf`/`skipUnless` plus a reason.
+
 ## Documentation & README Maintenance Rule
 
 All public repository files (`README.md`, `AGENT.md`, `docs/`, `roundtable/SKILL.md`, `roundtable/rules/`, `roundtable/prompts/`, `roundtable/templates/`, and helper scripts) MUST be written in concise, clear English. Runtime meeting artifacts and outputs follow the primary language of the agenda and user messages.
@@ -67,9 +74,12 @@ All features, security boundaries, and core library modules MUST remain covered 
 4. **Security boundaries test both sides**: Changes to access controls, path scopes, redaction, or trust boundaries MUST verify both allowed and rejected cases.
 5. **Never weaken tests to get green**: Do not delete, skip, or loosen assertions just to make a test run pass unless an intentional specification change is documented in the same change.
 6. **Hermetic test hygiene**: Inherit from `tests/_support.py` (`HermeticUnitTestCase`), isolate `HOME`/`XDG_*`/`ROUNDTABLE_STATE_DIR`/`ROUNDTABLE_CONFIG`/`GIT_CONFIG_GLOBAL=/dev/null`/fake `PATH` binaries, use synthetic secrets only, make zero external API calls, and leave zero bytecode (`__pycache__`) or checkout mutations behind.
-7. **Mandatory verification gate**: Before completing any task, run the full test suite from the repository root and confirm `exit_code=0`:
+7. **Mandatory verification gate**: Before completing any task, run the full test suite from the repository root and confirm `exit_code=0`. Run it on both POSIX and native Windows when feasible; if one platform cannot be run, say so in the change description.
    ```bash
    PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
+   ```
+   ```powershell
+   $env:PYTHONDONTWRITEBYTECODE = '1'; python -B -m unittest discover -s tests -v
    ```
 
 

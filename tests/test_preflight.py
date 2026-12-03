@@ -58,6 +58,14 @@ class HostAccessPreflightTests(HermeticUnitTestCase):
         super().setUp()
         self.repo = init_hermetic_git_repo(self.tmp / "repo")
         (self.tmp / "claude-home").mkdir()
+        if IS_WINDOWS:
+            # Windows write-probes the private temp dir only when it already exists and is private
+            # (a missing or non-private one is not_probed/repairable; see WindowsNonMutatingPreflightTests).
+            # Provide one so the cross-platform temp assertions exercise the write probe.
+            (Path(os.environ["LOCALAPPDATA"]) / "roundtable" / "tmp").mkdir(parents=True, exist_ok=True)
+            private = mock.patch.object(preflight, "private_dir_problem", return_value=None)
+            private.start()
+            self.addCleanup(private.stop)
 
     def test_happy_path_reports_confirmed_and_advisory_without_running_programs(self) -> None:
         before = set(os.listdir(self.state_dir))
@@ -98,7 +106,21 @@ class HostAccessPreflightTests(HermeticUnitTestCase):
         with mock.patch.object(preflight.socket, "socket", side_effect=unsupported):
             checks = preflight.check_socket_creation()
         self.assertEqual(checks[0]["status"], "unsupported")
-        self.assertEqual(checks[0]["errno"], "EAFNOSUPPORT")
+        # Windows names this Winsock code WSAEAFNOSUPPORT (errno.EAFNOSUPPORT == 10047 there).
+        self.assertEqual(checks[0]["errno"], errno.errorcode[errno.EAFNOSUPPORT])
+
+    @unittest.skipUnless(hasattr(errno, "WSAEACCES"), "Winsock error codes exist only on Windows")
+    def test_windows_winsock_access_denied_is_confirmed_denial(self) -> None:
+        # A Winsock denial (firewall / AppContainer) is a plain OSError with errno 10013, not a
+        # PermissionError with EACCES (13); it must still count as a permission denial.
+        denied = OSError(errno.WSAEACCES, "An attempt was made to access a socket in a way "
+                                          "forbidden by its access permissions")
+        self.assertNotIsInstance(denied, PermissionError)
+        with mock.patch.object(preflight.socket, "socket", side_effect=denied):
+            checks = preflight.check_socket_creation()
+        self.assertTrue(checks)
+        for c in checks:
+            self.assertEqual((c["status"], c["confidence"], c["errno"]), ("denied", "confirmed", "WSAEACCES"))
 
     def test_socket_success_does_not_claim_reachability(self) -> None:
         sock = mock.Mock()
@@ -563,6 +585,12 @@ class TimeoutDiagnosticsTests(HermeticUnitTestCase):
 
     def test_timeout_hint_classification(self) -> None:
         self.assertEqual(classify_timeout_hint("socket: Operation not permitted"), "PERMISSION_DENIED")
+        self.assertEqual(
+            classify_timeout_hint("OSError: [WinError 10013] An attempt was made to access a socket "
+                                  "in a way forbidden by its access permissions"),
+            "PERMISSION_DENIED",
+        )
+        self.assertEqual(classify_timeout_hint("connect WSAEACCES 127.0.0.1:443"), "PERMISSION_DENIED")
         self.assertEqual(classify_timeout_hint("getaddrinfo ENOTFOUND api.example"), "NETWORK_ERROR")
         self.assertEqual(classify_timeout_hint("Error: not logged in"), "AUTH_EXPIRED")
         self.assertEqual(classify_timeout_hint("HTTP 429 Too Many Requests"), "QUOTA_EXCEEDED")

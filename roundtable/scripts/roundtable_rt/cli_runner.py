@@ -106,6 +106,10 @@ PERMISSION_DENIED_MARKERS = (
     "eperm",
     "eacces",
     "access is denied",
+    # Windows Winsock denial (WSAEACCES / WinError 10013), e.g. a firewall or AppContainer policy.
+    "wsaeacces",
+    "winerror 10013",
+    "forbidden by its access permissions",
 )
 
 NETWORK_ERROR_MARKERS = (
