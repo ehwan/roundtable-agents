@@ -823,31 +823,28 @@ class CodexWindowsSandboxTests(unittest.TestCase):
     def test_build_command_ignores_unknown_backend_values(self) -> None:
         self.assertEqual(self._codex_argv("read-only", None, "none; rm"), self._codex_argv("read-only", None, None))
 
-    def test_resolve_is_opt_in_windows_only_and_validated(self) -> None:
+    def test_resolve_is_opt_in_and_rejects_what_config_rejects(self) -> None:
         env_var = "ROUNDTABLE_CODEX_WINDOWS_SANDBOX"
         with mock.patch("roundtable_rt.config._load_trusted_user_config_silent", return_value={}):
             with mock.patch.dict("os.environ", {}, clear=False):
                 os.environ.pop(env_var, None)
                 # Unset: never auto-selected, even on Windows.
                 self.assertIsNone(resolve_windows_sandbox("codex", is_windows=True))
-            cases = (
-                ("unelevated", "unelevated"),
-                (" elevated ", "elevated"),
-                ("Elevated", None),
-                ("ELEVATED", None),
-                ("bogus", None),
-            )
-            for value, expected in cases:
+            for value, expected in (("unelevated", "unelevated"), (" elevated ", "elevated")):
                 with mock.patch.dict("os.environ", {env_var: value}):
-                    self.assertEqual(resolve_windows_sandbox("codex", is_windows=True), expected, value)
+                    self.assertEqual(resolve_windows_sandbox("codex", is_windows=True), expected)
+                    # Valid values are accepted everywhere but only take effect on native Windows.
                     self.assertIsNone(resolve_windows_sandbox("codex", is_windows=False))
-                    # The runner accepts exactly what `roundtable config` validation accepts.
-                    try:
-                        validated = validate_config_entry("cli.codex_windows_sandbox", value)
-                    except ValueError:
-                        validated = None
-                    self.assertEqual(validated, expected, value)
-            with mock.patch.dict("os.environ", {env_var: "unelevated"}):
+            for value in ("Elevated", "ELEVATED", "bogus"):
+                with mock.patch.dict("os.environ", {env_var: value}):
+                    with self.assertRaises(ValueError) as config_err:
+                        validate_config_entry("cli.codex_windows_sandbox", value)
+                    # Same error as `roundtable config`, on every platform, never silently ignored.
+                    for is_windows in (True, False):
+                        with self.assertRaises(ValueError) as runner_err:
+                            resolve_windows_sandbox("codex", is_windows=is_windows)
+                        self.assertEqual(str(runner_err.exception), str(config_err.exception))
+            with mock.patch.dict("os.environ", {env_var: "bogus"}):
                 for participant in ("agy", "claude"):
                     self.assertIsNone(resolve_windows_sandbox(participant, is_windows=True))
         with mock.patch(
@@ -857,41 +854,68 @@ class CodexWindowsSandboxTests(unittest.TestCase):
             os.environ.pop(env_var, None)
             self.assertEqual(resolve_windows_sandbox("codex", is_windows=True), "elevated")
 
-    # Real Codex 0.172.0 stderr for a command refused while no Windows sandbox backend was set.
-    BLOCKED_STDERR = (
+    # Real codex-cli 0.173.0 output for a turn whose commands were all refused because no
+    # Windows sandbox backend was configured (thread id zeroed).
+    FIXTURE_DIR = REPO_ROOT / "tests" / "fixtures" / "codex_windows_blocked_0173"
+    REAL_STDOUT = (FIXTURE_DIR / "stdout.jsonl").read_text(encoding="utf-8")
+    REAL_STDERR = (FIXTURE_DIR / "stderr.txt").read_text(encoding="utf-8")
+    # Real codex-cli 0.172.0 stderr line from the same situation.
+    REAL_STDERR_0172 = (
         "2026-12-03T11:36:37.972956Z ERROR codex_core::tools::router: error=exec_command failed: "
-        'CreateProcess { message: "Rejected(\\"`\\\\\\"C:\\\\\\\\WINDOWS\\\\\\\\powershell.exe\\\\\\" -Command '
-        "'Get-Content csvutil.py'` rejected: blocked by policy\\\")\" }"
+        "CreateProcess { message: \"Rejected(\\\"`\\\\\\\"C:\\\\\\\\\\\\\\\\WINDOWS\\\\\\\\\\\\\\\\System32"
+        "\\\\\\\\\\\\\\\\WindowsPowerShell\\\\\\\\\\\\\\\\v1.0\\\\\\\\\\\\\\\\powershell.exe\\\\\\\" -Command "
+        "'Get-Content -LiteralPath csvutil.py -Raw'` rejected: blocked by policy\\\")\" }"
     )
 
     @staticmethod
-    def _event(item: dict) -> str:
-        return json.dumps({"type": "item.completed", "item": item})
+    def _event(event_type: str, item: dict) -> str:
+        return json.dumps({"type": event_type, "item": item})
 
-    def test_blocked_detection_requires_codex_log_and_no_command_that_ran(self) -> None:
-        quoted = self._event({"type": "agent_message", "text": "The log said `rejected: blocked by policy`."})
-        ran_ok = self._event({"type": "command_execution", "command": "dir", "exit_code": 0, "status": "completed"})
-        ran_failed = self._event({"type": "command_execution", "command": "x", "exit_code": 1, "status": "failed"})
-        not_started = self._event({"type": "command_execution", "command": "x", "exit_code": None, "status": "failed"})
+    def test_real_blocked_output_is_detected(self) -> None:
+        # Refused commands emit no command_execution events; the model text quotes the phrase.
+        self.assertNotIn('"command_execution"', self.REAL_STDOUT)
+        self.assertIn("blocked by policy", self.REAL_STDOUT)
+        self.assertTrue(codex_commands_blocked_without_sandbox(self.REAL_STDOUT, self.REAL_STDERR))
+        self.assertTrue(codex_commands_blocked_without_sandbox("", self.REAL_STDERR_0172))
 
-        self.assertTrue(codex_commands_blocked_without_sandbox(quoted, self.BLOCKED_STDERR))
-        self.assertTrue(codex_commands_blocked_without_sandbox(not_started, self.BLOCKED_STDERR))
-        # Model text quoting the phrase is not Codex's own log.
-        self.assertFalse(codex_commands_blocked_without_sandbox(quoted, ""))
-        self.assertFalse(codex_commands_blocked_without_sandbox("", "blocked by policy"))
-        # A command that started (any exit code) proves the sandbox can launch commands.
-        self.assertFalse(codex_commands_blocked_without_sandbox(ran_ok, self.BLOCKED_STDERR))
-        self.assertFalse(codex_commands_blocked_without_sandbox(ran_failed, self.BLOCKED_STDERR))
-        self.assertFalse(get_adapter("claude").commands_blocked_without_sandbox(quoted, self.BLOCKED_STDERR))
+    def test_any_started_command_suppresses_the_hint(self) -> None:
+        cmd = {"id": "item_9", "type": "command_execution", "command": "dir"}
+        for event in (
+            self._event("item.started", dict(cmd, exit_code=None, status="in_progress")),
+            self._event("item.completed", dict(cmd, exit_code=None, status="failed")),
+            self._event("item.completed", dict(cmd, exit_code=0, status="completed")),
+            self._event("item.completed", dict(cmd, exit_code=1, status="failed")),
+        ):
+            stdout = self.REAL_STDOUT + "\n" + event
+            self.assertFalse(codex_commands_blocked_without_sandbox(stdout, self.REAL_STDERR), event)
+
+    def test_rejection_regex_needs_codex_router_line_and_final_reason(self) -> None:
+        router = "2026-12-03T00:00:00Z ERROR codex_core::tools::router: error=exec_command failed: "
+        lookalikes = [
+            # Phrase only in a file name, with a different failure reason.
+            router + 'CreateProcess { message: "NotFound(\\"blocked by policy.txt\\")" }',
+            router + 'CreateProcess { message: "Rejected(\\"`cat \'blocked by policy.txt\'`\\") rejected: file not found\\")" }',
+            # Right reason text, but not Codex's router log line.
+            "user note: rejected: blocked by policy",
+            'WARN other::module: error=exec_command failed: CreateProcess { message: "Rejected(\\"`x`\\") rejected: blocked by policy\\")" }',
+            # Model text on stdout is never inspected for the refusal.
+            "",
+        ]
+        for stderr in lookalikes:
+            self.assertFalse(codex_commands_blocked_without_sandbox(self.REAL_STDOUT, stderr), stderr)
+        self.assertFalse(get_adapter("claude").commands_blocked_without_sandbox(self.REAL_STDOUT, self.REAL_STDERR))
 
     def test_blocked_commands_produce_a_warning_only_when_unset_on_windows(self) -> None:
-        warnings = windows_sandbox_warnings("codex", "", self.BLOCKED_STDERR, None, is_windows=True)
+        warnings = windows_sandbox_warnings("codex", self.REAL_STDOUT, self.REAL_STDERR, None, is_windows=True)
         self.assertEqual(len(warnings), 1)
         self.assertTrue(warnings[0].startswith("WINDOWS_SANDBOX_UNSET: codex"))
         self.assertIn("roundtable config set cli.codex_windows_sandbox unelevated --user", warnings[0])
-        self.assertEqual(windows_sandbox_warnings("codex", "", self.BLOCKED_STDERR, "unelevated", is_windows=True), [])
-        self.assertEqual(windows_sandbox_warnings("codex", "", self.BLOCKED_STDERR, None, is_windows=False), [])
-        self.assertEqual(windows_sandbox_warnings("claude", "", self.BLOCKED_STDERR, None, is_windows=True), [])
+        for args in (
+            ("codex", self.REAL_STDOUT, self.REAL_STDERR, "unelevated", True),
+            ("codex", self.REAL_STDOUT, self.REAL_STDERR, None, False),
+            ("claude", self.REAL_STDOUT, self.REAL_STDERR, None, True),
+        ):
+            self.assertEqual(windows_sandbox_warnings(*args[:4], is_windows=args[4]), [])
 
     def test_config_option_is_user_only_with_choices(self) -> None:
         opt = SCHEMA_BY_KEY["cli.codex_windows_sandbox"]

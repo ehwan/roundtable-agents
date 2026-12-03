@@ -26,18 +26,26 @@ _CODEX_VERSION_RE = re.compile(r"codex-cli\s+(\d+)\.(\d+)\.(\d+)")
 # opts in with `cli.codex_windows_sandbox`, and a blocked call produces a warning.
 CODEX_WINDOWS_SANDBOX_CHOICES: tuple[str, ...] = ("unelevated", "elevated")
 
-# Codex's own tool-router log line for a command refused before it starts, as printed on
-# stderr (never model text, which `--json` delivers on stdout), for example:
-#   ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message:
-#   "Rejected(\"`...`\") rejected: blocked by policy\")" }
-_CODEX_POLICY_REJECTION_RE = re.compile(r"exec_command failed:.*blocked by policy", re.IGNORECASE)
+# Codex's own tool-router log line for a command refused before it starts. Codex writes it to
+# stderr; model text never goes there under `--json`. Observed verbatim in codex-cli 0.172.0 and
+# 0.173.0 (tests/fixtures/codex_windows_blocked_0173):
+#   <ts> ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message:
+#   "Rejected(\"`<command>` rejected: blocked by policy\")" }
+# The pattern requires that prefix and anchors the refusal reason at the end of the line, so a
+# command or file name that merely contains the phrase, with another failure reason, never matches.
+_CODEX_POLICY_REJECTION_RE = re.compile(
+    r"\bERROR codex_core::tools::router: error=exec_command failed: CreateProcess \{ message: "
+    r'"Rejected\(\\"`.*` rejected: blocked by policy\\"\)" \}\s*$'
+)
 
 
 def codex_commands_blocked_without_sandbox(stdout: str, stderr: str) -> bool:
-    """True when Codex logged a policy rejection and no shell command ran during the call.
+    """Best-effort hint: Codex logged a policy refusal and no shell command started at all.
 
-    A rejection alone is not enough: a policy can refuse one command while others run.
-    Any ``command_execution`` item that finished with an exit code proves commands can start.
+    A refusal alone is not enough, because a policy can refuse one command while others run.
+    A refused command emits no ``command_execution`` event (observed in 0.172.0 and 0.173.0), so
+    any such event, started or completed and with or without an exit code, proves that commands
+    can launch, and the hint is suppressed.
     """
     if not any(_CODEX_POLICY_REJECTION_RE.search(line) for line in stderr.splitlines()):
         return False
@@ -50,12 +58,7 @@ def codex_commands_blocked_without_sandbox(stdout: str, stderr: str) -> bool:
         except (ValueError, RecursionError):
             continue
         item = event.get("item") if isinstance(event, dict) else None
-        if (
-            isinstance(item, dict)
-            and event.get("type") == "item.completed"
-            and item.get("type") == "command_execution"
-            and isinstance(item.get("exit_code"), int)
-        ):
+        if isinstance(item, dict) and item.get("type") == "command_execution":
             return False
     return True
 

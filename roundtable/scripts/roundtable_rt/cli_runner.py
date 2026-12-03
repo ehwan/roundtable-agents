@@ -434,20 +434,22 @@ def resolve_windows_sandbox(participant: str, *, is_windows: bool = IS_WINDOWS) 
 
     Opt-in only (``cli.<cli>_windows_sandbox`` or its env var). Roundtable never selects a
     backend itself, because the CLI may load a stronger one from config sources Roundtable
-    cannot see, and a ``-c`` override would replace it. The value goes through the same
-    validation as ``roundtable config``, so a value that config rejects is never passed.
+    cannot see, and a ``-c`` override would replace it.
+
+    The value is validated on every platform with the same function as ``roundtable config``,
+    and an invalid value raises ``ValueError`` (the call then fails before launch, like an
+    invalid ``cli.<cli>_bin``) instead of being ignored. Outside native Windows a valid value
+    has no effect.
     """
     adapter = get_adapter(participant)
     key = adapter.windows_sandbox_config_key
-    if not is_windows or not key:
+    if not key:
         return None
     raw = get_configured_cli_setting(key)
     if raw is None:
         return None
-    try:
-        return validate_config_entry(key, raw)
-    except ValueError:
-        return None
+    value = validate_config_entry(key, raw)
+    return value if is_windows else None
 
 
 def windows_sandbox_warnings(
@@ -466,9 +468,9 @@ def windows_sandbox_warnings(
     if not adapter.commands_blocked_without_sandbox(stdout, stderr):
         return []
     return [
-        f"WINDOWS_SANDBOX_UNSET: {participant} refused every shell command it tried ('blocked by "
-        f"policy'), so it could not read or run anything in the repository this turn. On native "
-        f"Windows this usually means no sandbox backend is configured for {adapter.display_name}. "
+        f"WINDOWS_SANDBOX_UNSET: {participant} logged 'blocked by policy' and started no shell "
+        f"command this turn, so it likely could not read or run anything in the repository. On "
+        f"native Windows this usually means no sandbox backend is configured for {adapter.display_name}. "
         f"Set [windows] sandbox in its config.toml, or run `roundtable config set {key} "
         f"unelevated --user` (or elevated, once provisioned)."
     ]
@@ -603,6 +605,7 @@ def run_sub_cli(
         if not binary:
             return unavailable(f"{participant} binary not found on PATH")
         env = build_cli_environment(participant)
+        windows_sandbox = resolve_windows_sandbox(participant)
     except (PermissionError, ValueError) as exc:
         return unavailable(redact_secrets(str(exc)))
 
@@ -623,7 +626,6 @@ def run_sub_cli(
             os.close(fd)
             os.chmod(name, 0o600)
 
-        windows_sandbox = resolve_windows_sandbox(participant)
         cmd, cwd = build_cli_command(
             participant=participant,
             binary=binary,
