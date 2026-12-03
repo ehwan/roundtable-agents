@@ -146,7 +146,6 @@ def main() -> int:
         "requested_action": None,
         "knowledge_updates": [],
         "review": None,
-        "decision": None,
     }
     speech = dict(default_speech, **(behavior.get("speech_act") or {}))
     usage = behavior.get("usage")  # None means unmeasured

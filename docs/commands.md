@@ -12,7 +12,7 @@ Runtime transcript summaries and formatted status lines follow the session's act
 | `balanced` (default) | 36 | 18 | 10 | 3 | 3 | 45 min | 8 min | 32 KiB |
 | `deep` | 54 | 28 | 15 | 4 | 3 | 75 min | 10 min | 32 KiB |
 
-Warnings emit once at 80% of each numeric budget. Optional per-sub-CLI token caps (`--token-budget claude:50000:strict` or `[token_budgets.*]`) block the next call once reported usage reaches the cap; host conversation tokens are reported as unmeasured.
+Warnings emit once at 80% of each numeric budget. Optional per-sub-CLI token caps (`--token-budget claude:50000:strict` or `[token_budgets.*]`) apply uniformly to all configured participants and block the next call once reported usage reaches the cap.
 
 ## Workflow Recipes (`--recipe`)
 
@@ -41,7 +41,7 @@ The object also carries `template_sections` (the closing summary or decision out
 | Recipe | `template_sections` | Closing commands |
 | --- | --- | --- |
 | `brainstorm` | `options`, `trade_offs`, `priorities`, `validation_questions` | `roundtable summary`, then `roundtable phase <ID> complete` |
-| `plan` | `chosen_option`, `rationale`, `scope`, `allowed_paths`, `acceptance_criteria` | `roundtable decide` with `--by`, `--decision-id`, `--chosen`, `--rationale`, `--scope`, `--allowed-path`, `--criteria`, then `roundtable phase <ID> complete` |
+| `plan` | `chosen_option`, `rationale`, `scope`, `allowed_paths`, `acceptance_criteria` | `roundtable decide` with `--decision-id`, `--chosen`, `--rationale`, `--scope`, `--allowed-path`, `--criteria`, then `roundtable phase <ID> complete` |
 | `review` | `verdict`, `snapshot_id`, `findings`, `unverified_scope` | Metadata only. No closing recommendation is produced, even when `--mode discuss` overrides the recipe mode. Review sessions close through `record-review` outside the `discuss` phase. |
 
 If `--mode full` overrides the recipe mode, record `decide` with `--implementer`/`--reviewer` first, then obtain explicit user approval (recorded as `USER_INPUT` after `decide`) before running `phase <ID> implement --user-approved --approval-ref <USER_INPUT_SEQ>`. Once an unapproved full-mode decision is recorded, `step` suppresses `closing_recommendation` so it does not suggest re-deciding (and sets `awaiting_user_approval: true` while ready for user approval). Follow `handoff_hint` to carry a completed read-only result into the next meeting.
@@ -102,8 +102,8 @@ Use `"$HOME/.local/bin/roundtable"` when the shell's `PATH` omits the launcher. 
 `verify_env.sh --smoke` sends one schema-checked call to each sub-CLI in a temporary Git repository. Before relying on a new host, sandbox, or CLI version, also run this checklist on a disposable meeting in the real host:
 
 1. **Environment**: `./roundtable/scripts/verify_env.sh --host <HOST> --participants <LIST> --repo <REPO> --smoke` reports `[OK]` for every tool, auth check, and smoke call.
-2. **First call**: `init` a throwaway `brainstorm` meeting and run `roundtable step <ID>` without `--execute`. If `next_turn` names the host, `step --execute` returns `executed: false`. Record the host turn with the `suggested_command` (`record ... --count-call`) first, then step again. Once a sub-CLI is next, run `roundtable step <ID> --execute` and confirm `executed: true`, `invocation.ok: true`, and that `roundtable status <ID>` shows the recorded statement.
-3. **Resume**: Keep alternating between host turns (recorded from `suggested_command`) and `step --execute` until the same sub-CLI speaks again. Confirm the second call resumes that participant's native CLI session instead of starting a new one, and that no `SESSION_NOT_FOUND` or `needs_recovery` is reported.
+2. **First call**: `init` a throwaway `brainstorm` meeting and run `roundtable step <ID>` without `--execute`, then run `roundtable step <ID> --execute` and confirm `executed: true`, `invocation.ok: true`, and that `roundtable status <ID>` shows the recorded statement.
+3. **Resume**: Keep running `roundtable step <ID> --execute` (handling any host/moderator turns via `suggested_command`) until the same sub-CLI speaks again. Confirm the second call resumes that participant's native CLI session instead of starting a new one, and that no `SESSION_NOT_FOUND` or `needs_recovery` is reported.
 4. **Launch failure**: Wait until `next_turn` names the sub-CLI under test, then point it at a missing binary (for example `ROUNDTABLE_CODEX_BIN=/nonexistent` when Codex is next) and run `step --execute`. Confirm exit 2, `invocation.error_type: CLI_UNAVAILABLE`, a `remediation_hint`, and unchanged call counters. Restore the binary, run `roundtable resume <ID>`, and step again. Confirm the turn is recorded exactly once.
 5. **Interrupted call**: Use a fresh disposable meeting or make sure the current meeting has enough calls left for both checks and any intervening turns.
    - **Clean interrupt**: Press Ctrl-C once during a running `step --execute`. The engine handles the interrupt itself. Confirm `roundtable status <ID>` shows no current call and the next `step` suggests the normal next action, not `recover`.
@@ -141,7 +141,7 @@ roundtable verify --self
 
   ```powershell
   Set-Content -Encoding utf8 -Path $env:TEMP\rt-content.txt -Value $text
-  roundtable record <ID> --speaker codex --role participant --type PROPOSE --summary 'Short summary' --content-file "$env:TEMP\rt-content.txt" --count-call
+  roundtable record <ID> --speaker moderator --role moderator --type PROPOSE --summary 'Short summary' --content-file "$env:TEMP\rt-content.txt"
   ```
 - **Sub-CLIs**: Roundtable resolves `codex`, `claude`, and `agy` through `PATH` and `PATHEXT` (`.com`, `.exe`, `.bat`, `.cmd`), never the repository directory, and children get `NoDefaultCurrentDirectoryInExePath=1`. Native `.exe` binaries are launched directly. npm `cmd-shim` wrappers are unwrapped to `node.exe <script>`, so JSON arguments never pass through cmd.exe. The script must stay inside the shim's directory, and neither it nor `node.exe` may resolve inside the target repository. Other `.bat`/`.cmd` wrappers are refused when an argument contains cmd.exe metacharacters. Point `cli.<name>_bin` at the real executable in that case.
 - **Git Bash launcher**: `roundtable verify --self` also checks that the extensionless Git Bash launcher selects the same archive and Python as `roundtable.cmd` (`GIT_BASH_LAUNCHER_MISMATCH`). Re-run the installer to repair it.
@@ -484,7 +484,7 @@ roundtable init \
   --model codex:gpt-5.4 --effort codex:medium --effort claude:high
 ```
 
-Select a workflow with `--recipe review|plan|brainstorm` or `--mode full|discuss|plan|review`. Set `--profile fast|balanced|deep` and `--language auto|ko|en` to override the inherited settings. Use `--moderator <PARTICIPANT>` to override the host as moderator. For review-only sessions, set `--reviewer <PARTICIPANT>` and optionally choose `--base HEAD|<REF>|dirty`.
+Select a workflow with `--recipe review|plan|brainstorm` or `--mode full|discuss|plan|review`. Set `--profile fast|balanced|deep` and `--language auto|ko|en` to override the inherited settings. The interactive host always acts as the session orchestrator and moderator (`moderator`), while all configured `--participants` run as isolated sub-CLIs (the host does not need to be in `--participants`). For review-only sessions, set `--reviewer <PARTICIPANT>` and optionally choose `--base HEAD|<REF>|dirty`.
 
 Use `--host-conversation <ID>` at init or resume to bind the host conversation. Other init options include `--model <CLI>:<MODEL>`, `--effort <CLI>:<LEVEL>`, `--excerpt`, `--excerpt-file`, `--id`, `--max-*`, `--token-budget <cli:max[:strict]>`, `--trust-repo-config`, and `--no-repo-config`. See the configuration commands above for persistent defaults.
 
@@ -497,7 +497,7 @@ Sample output:
   "repo_root": "/path/to/repo",
   "host": "agy",
   "configured_participants": ["agy", "codex", "claude"],
-  "moderator": "agy",
+  "moderator": "moderator",
   "mode": "full",
   "profile": "balanced",
   "recipe": null,
@@ -630,14 +630,14 @@ Sample output:
 
 ### `roundtable record`
 
-Record a validated transcript entry from the interactive host, user, or system. Pass `--count-call` for host turns.
+Record a validated transcript entry from the interactive host/moderator, user, or system.
 
 ```bash
 roundtable record RT-20261130-101012-a8c4 \
-  --speaker agy --role participant --type PROPOSE \
+  --speaker moderator --role moderator --type PROPOSE \
   --summary "Use token bucket in middleware" \
   --content "Place limiter in src/middleware/rate_limit.py with per-IP keys." \
-  --evidence "src/app.py:L10-L45" --count-call
+  --evidence "src/app.py:L10-L45"
 ```
 
 Sample output:
@@ -646,8 +646,8 @@ Sample output:
 {
   "entry": {
     "seq": 2,
-    "speaker": "agy",
-    "role": "participant",
+    "speaker": "moderator",
+    "role": "moderator",
     "type": "PROPOSE",
     "summary": "Use token bucket in middleware"
   },
@@ -693,7 +693,7 @@ roundtable step RT-20261130-101012-a8c4
 roundtable step RT-20261130-101012-a8c4 --execute --task "Respond to #2"
 ```
 
-`executed_turn` describes the turn that step attempted. `next_turn` and `suggested_command` describe the resulting state. The host handles any `REQUEST_TOOL` and executes host actions before stepping again. In a review suggestion, replace `<VERDICT>` with `APPROVE`, `REQUEST_CHANGES`, or `REDESIGN` before running the command.
+`executed_turn` describes the turn that step attempted. `next_turn` and `suggested_command` describe the resulting state. The interactive host handles any `REQUEST_TOOL` (`next_speaker: "host"`) and moderator actions (`next_speaker: "moderator"`) before stepping again.
 
 Use `--task` for a short instruction written by the host and cite transcript entries by `#seq` when referring to external or participant text. Long tasks may be truncated to make room for transcript updates. A response from an invocation reports this in `task_truncated`.
 
@@ -728,7 +728,7 @@ Evaluate discussion progress/stalls and update `summary.md` with a `#seq` waterm
 
 ```bash
 roundtable moderator-check RT-20261130-101012-a8c4 \
-  --by agy --made-progress true --evidence "Agreed on middleware interface (#4)"
+  --made-progress true --evidence "Agreed on middleware interface (#4)"
 roundtable summary RT-20261130-101012-a8c4 \
   --content "Summary through #4: agreed on token-bucket middleware." --watermark-seq 4
 ```
@@ -759,10 +759,10 @@ Resolve an active `BLOCK` and record the moderator's `DECISION` with `implemente
 
 ```bash
 roundtable unblock RT-20261130-101012-a8c4 \
-  --block-seq 3 --by agy --reason "Added memory cap to design (#4)"
+  --block-seq 3 --by moderator --reason "Added memory cap to design (#4)"
 
 roundtable decide RT-20261130-101012-a8c4 \
-  --by agy --decision-id D-1 \
+  --decision-id D-1 \
   --chosen "Token-bucket middleware with bounded LRU map" \
   --rationale "Prevents unbounded memory growth while meeting latency target" \
   --scope "src/middleware/, tests/" \
@@ -900,11 +900,11 @@ roundtable invoke RT-20261130-101012-a8c4 \
   --snapshot-id 460e87d350d49a4e --task "Review snapshot 460e87d350d49a4e"
 ```
 
-When the interactive host (`agy`, `codex`, or `claude`) is the designated reviewer in a session (for example, `RT-20261130-110000-host` where `implementer=codex` and `reviewer=agy`), record its verdict directly with `record-review`:
+To record a structured review verdict directly against a snapshot (for example, in tests or manual overrides for a designated participant reviewer):
 
 ```bash
-roundtable record-review RT-20261130-110000-host \
-  --reviewer agy --verdict APPROVE --snapshot-id 460e87d350d49a4e \
+roundtable record-review RT-20261130-101012-a8c4 \
+  --reviewer claude --verdict APPROVE --snapshot-id 460e87d350d49a4e \
   --severity none --summary "All acceptance criteria met" \
   --content "Verified diff, scope, and observed test results."
 ```
@@ -922,7 +922,7 @@ Sample output (`record-review`, excerpt):
     }
   },
   "review": {
-    "reviewer": "agy",
+    "reviewer": "claude",
     "verdict": "APPROVE",
     "approved_snapshot_id": "460e87d350d49a4e"
   }

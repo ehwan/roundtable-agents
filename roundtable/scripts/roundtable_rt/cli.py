@@ -229,8 +229,7 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--model", dest="participant_models", action="append", default=[])
     p_init.add_argument("--effort", dest="participant_efforts", action="append", default=[])
     p_init.add_argument("--host", default=None, choices=PARTICIPANTS)
-    p_init.add_argument("--participants", default=None, help="Comma-separated meeting participants")
-    p_init.add_argument("--moderator", default=None, choices=PARTICIPANTS)
+    p_init.add_argument("--participants", default=None, help="Comma-separated sub-CLI meeting participants")
     p_init.add_argument("--reviewer", default=None, choices=PARTICIPANTS)
     p_init.add_argument("--base", dest="review_base", default=None)
     p_init.add_argument("--host-conversation")
@@ -310,20 +309,17 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument("--requested-action", default=None)
     p_rec.add_argument("--knowledge", action="append", default=[])
     p_rec.add_argument("--invocation-id", default=None)
-    p_rec.add_argument("--count-call", action="store_true")
-    p_rec.add_argument("--elapsed-seconds", type=float, default=0.0)
 
     # unblock
     p_unb = sub.add_parser("unblock", help="Resolve an active BLOCK")
     p_unb.add_argument("session_id")
     p_unb.add_argument("--block-seq", type=int, required=True)
-    p_unb.add_argument("--by", required=True)
+    p_unb.add_argument("--by", default="moderator")
     _add_text_arg(p_unb, "--reason", required=True)
 
     # moderator-check
     p_mc = sub.add_parser("moderator-check", help="Record moderator progress/stall check")
     p_mc.add_argument("session_id")
-    p_mc.add_argument("--by", required=True)
     p_mc.add_argument("--made-progress", required=True, choices=["true", "false"])
     _add_text_arg(p_mc, "--evidence", default="")
     _add_text_arg(p_mc, "--summary", default="")
@@ -331,7 +327,6 @@ def main(argv: list[str] | None = None) -> int:
     # decide
     p_dec = sub.add_parser("decide", help="Record moderator DECISION and assign implementer/reviewer")
     p_dec.add_argument("session_id")
-    p_dec.add_argument("--by", required=True)
     p_dec.add_argument("--decision-id", required=True)
     _add_text_arg(p_dec, "--chosen", required=True)
     _add_text_arg(p_dec, "--rationale", required=True)
@@ -443,7 +438,7 @@ def main(argv: list[str] | None = None) -> int:
     p_inv = sub.add_parser("invoke", help="Invoke a configured sub-CLI with delta delivery and limits")
     p_inv.add_argument("session_id")
     p_inv.add_argument("--participant", required=True, choices=PARTICIPANTS)
-    p_inv.add_argument("--role", default="participant", choices=["participant", "moderator", "implementer", "reviewer"])
+    p_inv.add_argument("--role", default="participant", choices=["participant", "implementer", "reviewer"])
     p_inv.add_argument("--mode", default="read-only", choices=["read-only", "write"])
     _add_text_arg(p_inv, "--task", default="")
     p_inv.add_argument("--allowed-path", action="append", default=[])
@@ -567,7 +562,6 @@ def main(argv: list[str] | None = None) -> int:
                 scope=args.scope,
                 acceptance_criteria=args.acceptance,
                 mode=args.mode,
-                moderator=args.moderator,
                 host=args.host,
                 participants=args.participants,
                 host_conversation_id=args.host_conversation,
@@ -693,8 +687,6 @@ def main(argv: list[str] | None = None) -> int:
                 requested_action=args.requested_action,
                 knowledge_updates=args.knowledge,
                 invocation_id=args.invocation_id,
-                count_call=args.count_call,
-                elapsed_seconds=args.elapsed_seconds,
             )
             _print_json(res)
             return 0
@@ -707,7 +699,6 @@ def main(argv: list[str] | None = None) -> int:
             _print_json(
                 moderator_check(
                     args.session_id,
-                    by=args.by,
                     made_progress=(args.made_progress == "true"),
                     evidence=args.evidence,
                     summary=args.summary,
@@ -719,7 +710,6 @@ def main(argv: list[str] | None = None) -> int:
             _print_json(
                 record_decision(
                     session_id=args.session_id,
-                    by=args.by,
                     decision_id=args.decision_id,
                     chosen_option=args.chosen,
                     rationale=args.rationale,
@@ -1091,6 +1081,7 @@ def main(argv: list[str] | None = None) -> int:
                     "recipes-tier1",
                     "agy-subcli-parity",
                     "per-cli-environment",
+                    "host-moderator-separation",
                 ],
                 "runtime_path": str(get_runtime_path()),
                 "is_zipapp": is_zipapp_runtime(),

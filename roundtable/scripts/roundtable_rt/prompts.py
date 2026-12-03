@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .adapters import registered_participant_ids
-from .constants import active_participants, redact_secrets_deep, session_host
+from .constants import MODERATOR_SPEAKER, active_participants, redact_secrets_deep, session_host
 from .resources import load_role_prompt_text
 from .storage import session_dir
 
@@ -208,7 +208,7 @@ def build_participant_prompt(
             "acceptance_criteria": state.get("acceptance_criteria", []),
             "host": host,
             "active_participants": active,
-            "moderator": state.get("moderator", host),
+            "moderator": MODERATOR_SPEAKER,
             "repo_root": work_repo,
             **({"recipe": state["recipe"]} if state.get("recipe") else {}),
             **({"recovery_notice": f"Native session replaced (gen={generation}); continue {sid} from summary+delta."} if is_recovery else {}),

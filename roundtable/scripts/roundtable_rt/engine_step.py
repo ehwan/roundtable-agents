@@ -7,7 +7,15 @@ import os
 import time
 from typing import Any
 
-from .constants import CLOSING_WRAP_UP_RATIO, RECIPE_DEFINITIONS, SUB_CLIS, active_participants
+from .constants import (
+    CLOSING_WRAP_UP_RATIO,
+    HOST_SPEAKER,
+    MODERATOR_SPEAKER,
+    RECIPE_DEFINITIONS,
+    SUB_CLIS,
+    active_participants,
+    is_moderator_speaker,
+)
 from .security import assert_safe_runtime_location
 from .platform_compat import is_pid_alive
 from .storage import read_json, read_transcript, state_path, validate_state_schema
@@ -19,7 +27,10 @@ def _pending_user_directive(state: dict[str, Any], active_p: list[str]) -> dict[
     dec = state.get("decision")
     dec_seq = int(dec.get("recorded_seq") or 0) if isinstance(dec, dict) else 0
     for item in state.get("queue") or []:
-        if int(item.get("priority", 99)) == 1 and item.get("speaker") in active_p:
+        cand = item.get("speaker")
+        if int(item.get("priority", 99)) == 1 and (
+            cand in active_p or cand in (MODERATOR_SPEAKER, HOST_SPEAKER)
+        ):
             ref_seq = item.get("ref_seq")
             if ref_seq is None or dec_seq == 0 or int(ref_seq) > dec_seq:
                 return item
@@ -116,14 +127,14 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
     if phase == "implement":
         if active_blocks:
             return {
-                "next_speaker": state["moderator"],
+                "next_speaker": MODERATOR_SPEAKER,
                 "role": "moderator",
                 "reason": f"미해결 BLOCK #{active_blocks[0]['seq']} 해소 필요",
             }
         impl = state.get("implementer")
         if impl:
             return {"next_speaker": impl, "role": "implementer", "reason": "지정된 단일 구현자 작업 진행"}
-        return {"next_speaker": state["moderator"], "role": "moderator", "reason": "구현자 지정 필요"}
+        return {"next_speaker": MODERATOR_SPEAKER, "role": "moderator", "reason": "구현자 지정 필요"}
 
     if phase == "review":
         rev = state.get("reviewer")
@@ -150,18 +161,18 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
                 "priority": 1,
                 "ref_seq": directive.get("ref_seq"),
             }
-        return {"next_speaker": state["moderator"], "role": "moderator", "reason": "중재자 결정 작성 및 담당자 지정"}
+        return {"next_speaker": MODERATOR_SPEAKER, "role": "moderator", "reason": "중재자 결정 작성 및 담당자 지정"}
 
     # phase == "discuss"
     if usage["no_progress_streak"] >= limits["max_no_progress"]:
         return {
-            "next_speaker": state["moderator"],
+            "next_speaker": MODERATOR_SPEAKER,
             "role": "moderator",
             "reason": f"토론 무진전 ({usage['no_progress_streak']}/{limits['max_no_progress']}) — 기존 근거로 중재자 결론 또는 사용자 판단 필요",
         }
     if usage["discussion_calls_attempted"] >= limits["max_discussion_calls"]:
         return {
-            "next_speaker": state["moderator"],
+            "next_speaker": MODERATOR_SPEAKER,
             "role": "moderator",
             "reason": f"토론 호출 상한 도달 ({usage['discussion_calls_attempted']}/{limits['max_discussion_calls']}) — 중재자 결론 또는 사용자 판단 필요",
         }
@@ -171,6 +182,14 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
     queue = state.get("queue") or []
     for item in queue:
         cand = item.get("speaker")
+        if cand in (MODERATOR_SPEAKER, HOST_SPEAKER):
+            return {
+                "next_speaker": cand,
+                "role": item.get("role") or ("host" if cand == HOST_SPEAKER else "moderator"),
+                "reason": item.get("reason", item.get("kind", "대기열 배정")),
+                "priority": int(item.get("priority", 99)),
+                "ref_seq": item.get("ref_seq"),
+            }
         if cand in active_p:
             consec = int(state["participants"][cand].get("consecutive_turns", 0))
             prio = int(item.get("priority", 99))
@@ -179,7 +198,7 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
                 continue
             return {
                 "next_speaker": cand,
-                "role": item.get("role") or ("moderator" if cand == state["moderator"] and prio == 2 else "participant"),
+                "role": item.get("role") or "participant",
                 "reason": item.get("reason", item.get("kind", "대기열 배정")),
                 "priority": prio,
                 "ref_seq": item.get("ref_seq"),
@@ -187,7 +206,7 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
 
     if active_blocks:
         return {
-            "next_speaker": state["moderator"],
+            "next_speaker": MODERATOR_SPEAKER,
             "role": "moderator",
             "reason": f"미해결 BLOCK #{active_blocks[0]['seq']} 검토",
         }
@@ -198,7 +217,7 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
     # If all active participants have signaled PASS/CONSENSUS/AGREE since last substantive message, hand to moderator
     if active_p and len(passed_since_last_change) >= len(active_p):
         return {
-            "next_speaker": state["moderator"],
+            "next_speaker": MODERATOR_SPEAKER,
             "role": "moderator",
             "reason": "전원 합의/패스 표시 — 중재자 결론 정리 예정",
         }
@@ -206,10 +225,10 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
     # Prefer active participants who haven't passed yet and spoke earliest
     candidates = [p for p in active_p if p not in passed_since_last_change] or list(active_p)
     candidates.sort(key=lambda p: (last_spoke.get(p, 0), p))
-    chosen = candidates[0] if candidates else state["moderator"]
+    chosen = candidates[0] if candidates else MODERATOR_SPEAKER
     return {
         "next_speaker": chosen,
-        "role": "participant",
+        "role": "participant" if chosen in active_p else "moderator",
         "reason": "일반 후속 발언 (최소 최근 발언 기준)",
     }
 
@@ -240,9 +259,14 @@ def _step_sub_cli_turn(status: dict[str, Any]) -> dict[str, str] | None:
         return None
     turn = status["next_turn"] or {}
     speaker = turn.get("next_speaker")
-    if speaker == status["host"] or speaker not in SUB_CLIS or speaker not in status["active_participants"]:
-        return None
     role = turn.get("role") or "participant"
+    if (
+        role in ("host", "moderator", "user")
+        or speaker in (MODERATOR_SPEAKER, HOST_SPEAKER, "user", None)
+        or speaker not in SUB_CLIS
+        or speaker not in status["active_participants"]
+    ):
+        return None
     mode = "write" if status["phase"] == "implement" and role == "implementer" else "read-only"
     return {"speaker": speaker, "role": role, "mode": mode}
 
@@ -276,19 +300,36 @@ def _suggest_command(session_id: str, status: dict[str, Any]) -> str | None:
     speaker = turn.get("next_speaker")
     role = turn.get("role") or "participant"
     phase = status["phase"]
-    host = status["host"]
-    if speaker == host:
-        if phase == "implement" and role == "implementer":
-            return f"roundtable snapshot {session_id} --kind post_impl"
-        if phase == "review" and role == "reviewer":
-            target_snap = status.get("target_snapshot_id") or "<SNAPSHOT_ID>"
+    mode = status.get("mode")
+    ref_seq = turn.get("ref_seq")
+    if role == "host" or speaker == HOST_SPEAKER:
+        reply_flag = f" --reply-to {ref_seq}" if ref_seq else ""
+        return (
+            f"roundtable record {session_id} --speaker host --role host "
+            f"--type PROPOSE{reply_flag} --summary '...' --content '...'"
+        )
+    if role == "moderator" or speaker == MODERATOR_SPEAKER:
+        active_blocks = status.get("active_blocks") or []
+        if active_blocks and (turn.get("priority") == 2 or "BLOCK" in str(turn.get("reason", ""))):
+            bseq = active_blocks[0]["seq"]
+            return f"roundtable unblock {session_id} --block-seq {bseq} --by moderator --reason '...'"
+        if turn.get("priority") == 4 and ref_seq:
             return (
-                f"roundtable record-review {session_id} --reviewer {host} "
-                f"--verdict <VERDICT> --snapshot-id {target_snap} --summary '...' --content '...'"
+                f"roundtable record {session_id} --speaker moderator --role moderator "
+                f"--type PROPOSE --reply-to {ref_seq} --summary '...' --content '...'"
+            )
+        if mode == "discuss":
+            return f"roundtable summary {session_id} --content '<SUMMARY>'"
+        if mode == "plan":
+            return (
+                f"roundtable decide {session_id} --decision-id <DECISION_ID> "
+                "--chosen '<CHOSEN_OPTION>' --rationale '<RATIONALE>' --scope '<SCOPE>' "
+                "--allowed-path <PATH> --criteria '<ACCEPTANCE_CRITERION>'"
             )
         return (
-            f"roundtable record {session_id} --speaker {host} --role {role} "
-            "--type PROPOSE --summary '...' --content '...' --count-call"
+            f"roundtable decide {session_id} --decision-id <DECISION_ID> "
+            "--chosen '<CHOSEN_OPTION>' --rationale '<RATIONALE>' --scope '<SCOPE>' "
+            "--implementer <IMPLEMENTER> --reviewer <REVIEWER> --allowed-path <PATH>"
         )
 
     sub_cli_turn = _step_sub_cli_turn(status)
@@ -309,7 +350,6 @@ def _unresolved_questions(state: dict[str, Any], transcript: list[dict[str, Any]
     participants that are no longer active are ignored so a degraded participant cannot pin the meeting.
     """
     active_p = active_participants(state)
-    moderator = state.get("moderator")
     # Transcript is append-only in seq order, so a question is registered before any valid answer is seen;
     # replies recorded earlier than the question (forward references) never resolve it.
     open_questions: dict[int, str] = {}
@@ -319,26 +359,30 @@ def _unresolved_questions(state: dict[str, Any], transcript: list[dict[str, Any]
         reply_to = entry.get("reply_to")
         if isinstance(reply_to, int) and not isinstance(reply_to, bool) and reply_to in open_questions:
             addressee = open_questions[reply_to]
-            if seq > reply_to and speaker == addressee and (
-                addressee != "user" or entry.get("type") == "USER_INPUT"
-            ):
-                del open_questions[reply_to]
+            if seq > reply_to:
+                if addressee == "user":
+                    if speaker == "user" and entry.get("type") == "USER_INPUT":
+                        del open_questions[reply_to]
+                elif addressee == MODERATOR_SPEAKER:
+                    if is_moderator_speaker(speaker):
+                        del open_questions[reply_to]
+                elif speaker == addressee:
+                    del open_questions[reply_to]
         if entry.get("type") != "QUESTION":
             continue
         target = entry.get("target")
         if target == "moderator":
-            target = moderator
-        if target == "user" or target in active_p:
+            open_questions[seq] = MODERATOR_SPEAKER
+        elif target == "user" or target in active_p:
             open_questions[seq] = target
     return sorted(open_questions)
 
 
 def _closing_commands(session_id: str, state: dict[str, Any], recipe: str) -> list[str]:
-    moderator = state.get("moderator") or "<MODERATOR>"
     summary_cmd = f"roundtable summary {session_id} --content '<SUMMARY>'"
     complete_cmd = f"roundtable phase {session_id} complete --reason '<REASON>'"
     decide_base = (
-        f"roundtable decide {session_id} --by {moderator} --decision-id <DECISION_ID> "
+        f"roundtable decide {session_id} --decision-id <DECISION_ID> "
         "--chosen '<CHOSEN_OPTION>' --rationale '<RATIONALE>' --scope '<SCOPE>'"
     )
     decide_tail = " --allowed-path <PATH> --criteria '<ACCEPTANCE_CRITERION>'"

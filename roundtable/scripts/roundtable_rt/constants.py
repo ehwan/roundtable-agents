@@ -30,10 +30,16 @@ PARTICIPANTS = registered_participant_ids()
 SUB_CLIS = PARTICIPANTS
 DEFAULT_HOST = DEFAULT_PARTICIPANTS[0]
 PARTICIPANT_LABELS = participant_labels()
+MODERATOR_SPEAKER = "moderator"
+HOST_SPEAKER = "host"
 
 
 def session_host(state: dict[str, Any]) -> str:
     return state.get("host", DEFAULT_HOST)
+
+
+def is_moderator_speaker(speaker: str | None) -> bool:
+    return speaker in (MODERATOR_SPEAKER, HOST_SPEAKER)
 
 
 def session_participants(state: dict[str, Any]) -> tuple[str, ...]:
@@ -63,18 +69,12 @@ def resolve_participants(host: str | None, selection: str | None = None) -> tupl
     if host is not None and host not in valid_hosts:
         raise ValueError(f"Invalid host: {host!r}. Must be one of {valid_hosts}")
     if selection is None:
-        if host is not None and host not in DEFAULT_PARTICIPANTS:
-            raise ValueError(
-                f"HOST_NOT_IN_DEFAULT_PARTICIPANTS: pass --participants explicitly when using host {host!r}"
-            )
         return DEFAULT_PARTICIPANTS
     participants = tuple(part.strip() for part in selection.split(","))
     for participant in participants:
         require_participant(participant, registered, "participant")
     if len(set(participants)) != len(participants):
         raise ValueError("DUPLICATE_PARTICIPANT: each participant must be listed once")
-    if host is not None:
-        require_participant(host, participants, "host")
     if len(participants) < 2:
         raise ValueError("MIN_PARTICIPANTS_REQUIRED: configure at least 2 participants")
     return participants
@@ -103,10 +103,10 @@ SPEECH_ACT_TYPES = (
     "CONSENSUS",
     "PASS",
     "BLOCK",
-    "DECISION",
 )
 
 SYSTEM_EVENT_TYPES = (
+    "DECISION",
     "USER_INPUT",
     "SYSTEM",
     "PHASE_CHANGE",
@@ -318,7 +318,6 @@ SPEECH_ACT_REQUIRED_KEYS = frozenset(
         "requested_action",
         "knowledge_updates",
         "review",
-        "decision",
     }
 )
 
@@ -327,23 +326,6 @@ REVIEW_REQUIRED_KEYS = frozenset(
 )
 
 FINDING_REQUIRED_KEYS = frozenset({"severity", "location", "issue", "suggestion"})
-
-DECISION_REQUIRED_KEYS = frozenset(
-    {
-        "decision_id",
-        "chosen_option",
-        "rationale",
-        "residual_risks",
-        "dissents",
-        "scope",
-        "allowed_paths",
-        "acceptance_criteria",
-        "implementer",
-        "reviewer",
-        "made_progress",
-        "progress_evidence",
-    }
-)
 
 
 def validate_speech_act(data: Any) -> tuple[bool, list[str]]:
@@ -438,35 +420,5 @@ def validate_speech_act(data: Any) -> tuple[bool, list[str]]:
                     for fk in ("location", "issue", "suggestion"):
                         if not isinstance(f.get(fk), str):
                             errors.append(f"review.findings[{idx}].{fk} must be a string")
-
-    decision = data.get("decision")
-    if decision is not None:
-        if not isinstance(decision, dict):
-            errors.append("decision must be an object or null")
-        else:
-            d_keys = set(decision.keys())
-            d_missing = sorted(DECISION_REQUIRED_KEYS - d_keys)
-            d_extra = sorted(d_keys - DECISION_REQUIRED_KEYS)
-            if d_missing:
-                errors.append(f"decision missing required keys: {', '.join(d_missing)}")
-            if d_extra:
-                errors.append(f"decision unexpected extra keys: {', '.join(d_extra)}")
-            for req_key in ("decision_id", "chosen_option", "rationale", "scope"):
-                if not isinstance(decision.get(req_key), str) or not decision[req_key].strip():
-                    errors.append(f"decision.{req_key} must be a non-empty string")
-            for list_key in ("residual_risks", "dissents", "allowed_paths", "acceptance_criteria"):
-                lv = decision.get(list_key)
-                if not isinstance(lv, list) or not all(isinstance(x, str) for x in lv):
-                    errors.append(f"decision.{list_key} must be an array of strings")
-            impl = decision.get("implementer")
-            rev = decision.get("reviewer")
-            if impl is not None and impl not in valid_participants:
-                errors.append(f"invalid decision.implementer: {impl!r}")
-            if rev is not None and rev not in valid_participants:
-                errors.append(f"invalid decision.reviewer: {rev!r}")
-            if not isinstance(decision.get("made_progress"), bool):
-                errors.append("decision.made_progress must be a boolean")
-            if not isinstance(decision.get("progress_evidence"), str):
-                errors.append("decision.progress_evidence must be a string")
 
     return len(errors) == 0, errors

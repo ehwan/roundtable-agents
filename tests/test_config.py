@@ -508,7 +508,6 @@ class RoundtableConfigTests(unittest.TestCase):
         for key, val in (
             ("defaults.host", "codex"),
             ("defaults.participants", ["codex", "claude"]),
-            ("defaults.moderator", "codex"),
             ("export.auto_to_repo", True),
             ("export.dir", ".roundtable/custom"),
             ("token_budgets.codex.strict", True),
@@ -518,12 +517,17 @@ class RoundtableConfigTests(unittest.TestCase):
             _, errs_trusted = validate_config_dict({key: val}, is_repo_config=True, trust_repo_config=True)
             self.assertEqual(errs_trusted, [], f"{key} should pass in trusted repo config: {errs_trusted}")
 
-        # 3) Cross-field host/participants/moderator mismatch fails validation
-        _, errs_cross = validate_config_dict(
-            {"defaults.host": "codex", "defaults.participants": ["agy", "codex"], "defaults.moderator": "claude"},
+        # 3) Host does not need to be in participants; invalid participants and removed defaults.moderator fail validation
+        _, errs_decoupled = validate_config_dict(
+            {"defaults.host": "codex", "defaults.participants": ["agy", "claude"]},
             is_repo_config=False,
         )
-        self.assertTrue(any("defaults.participants" in e for e in errs_cross))
+        self.assertEqual(errs_decoupled, [])
+        _, errs_cross = validate_config_dict(
+            {"defaults.host": "codex", "defaults.participants": ["agy"], "defaults.moderator": "claude"},
+            is_repo_config=False,
+        )
+        self.assertTrue(any("MIN_PARTICIPANTS_REQUIRED" in e for e in errs_cross))
         self.assertTrue(any("defaults.moderator" in e for e in errs_cross))
 
         # 5) Escape sequences, export.dir traversal rejection, symlink config rejection, unset on missing file
@@ -700,7 +704,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self.assertEqual((state_root / ".gitignore").read_text(), "*\n")
 
         self._run_meeting(
-            repo, "decide", session_id, "--by", "codex", "--decision-id", "D-1",
+            repo, "decide", session_id, "--decision-id", "D-1",
             "--chosen", "Example", "--rationale", "Exercise direct checkout implementation", "--scope", "src",
             "--implementer", "codex", "--reviewer", "claude", "--allowed-path", "src/",
         )
@@ -777,7 +781,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self.assertEqual(Path(meeting["repo_root"]), linked.resolve())
         self.assertEqual(Path(meeting["state_dir"]), repo.resolve() / ".roundtable-tmp" / "sessions" / sid)
         self._run_meeting(
-            linked, "decide", sid, "--by", "codex", "--decision-id", "D-EXT",
+            linked, "decide", sid, "--decision-id", "D-EXT",
             "--chosen", "External worktree edit", "--rationale", "First-class external worktree", "--scope", "src",
             "--implementer", "codex", "--reviewer", "claude", "--allowed-path", "src/",
         )

@@ -18,5 +18,5 @@ You are the **Independent Reviewer** for this roundtable meeting. You did NOT au
 
 ## Output Rules
 - Return a single valid JSON object conforming to `RoundtableSpeechAct`.
-- Populate the `review` object completely and set `decision: null`.
+- Populate the `review` object completely.
 - Use `type: "CONSENSUS"` or `"AGREE"` for `APPROVE`, `"CHALLENGE"` or `"DISAGREE"` for `REQUEST_CHANGES`, and `"BLOCK"` or `"CHALLENGE"` for `REDESIGN`.

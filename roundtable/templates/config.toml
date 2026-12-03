@@ -26,17 +26,13 @@
 
 # Default session options (overridden by CLI flags on `roundtable init`)
 [defaults]
-# Default interactive host CLI (agy, codex, or claude).
+# Default interactive host CLI (orchestrator and moderator; agy, codex, or claude).
 # (type: str; allowed: agy | codex | claude; default: "agy")
 # host = "agy"
 
-# Default meeting participant roster (at least 2 of agy, codex, claude). Unset defaults to [agy, codex, claude].
+# Default sub-CLI meeting participant roster (at least 2 of agy, codex, claude). Unset defaults to [agy, codex, claude].
 # (type: str_list; allowed: agy | codex | claude; default: unset)
 # participants = ["agy", "codex", "claude"]
-
-# Default moderator participant. Unset defaults to the session host.
-# (type: str; allowed: agy | codex | claude; default: unset)
-# moderator = "agy"
 
 # Default meeting workflow mode (full, discuss, plan, or review).
 # (type: str; allowed: full | discuss | plan | review; default: "full")

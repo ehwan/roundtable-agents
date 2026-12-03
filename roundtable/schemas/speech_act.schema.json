@@ -14,8 +14,7 @@
     "unblock_condition",
     "requested_action",
     "knowledge_updates",
-    "review",
-    "decision"
+    "review"
   ],
   "properties": {
     "type": {
@@ -31,8 +30,7 @@
         "REQUEST_TOOL",
         "CONSENSUS",
         "PASS",
-        "BLOCK",
-        "DECISION"
+        "BLOCK"
       ]
     },
     "summary": {
@@ -119,76 +117,6 @@
               }
             }
           }
-        }
-      }
-    },
-    "decision": {
-      "type": ["object", "null"],
-      "additionalProperties": false,
-      "required": [
-        "decision_id",
-        "chosen_option",
-        "rationale",
-        "residual_risks",
-        "dissents",
-        "scope",
-        "allowed_paths",
-        "acceptance_criteria",
-        "implementer",
-        "reviewer",
-        "made_progress",
-        "progress_evidence"
-      ],
-      "properties": {
-        "decision_id": {
-          "type": "string"
-        },
-        "chosen_option": {
-          "type": "string"
-        },
-        "rationale": {
-          "type": "string"
-        },
-        "residual_risks": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "dissents": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "scope": {
-          "type": "string"
-        },
-        "allowed_paths": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "acceptance_criteria": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "implementer": {
-          "type": ["string", "null"],
-          "enum": ["agy", "codex", "claude", null]
-        },
-        "reviewer": {
-          "type": ["string", "null"],
-          "enum": ["agy", "codex", "claude", null]
-        },
-        "made_progress": {
-          "type": "boolean"
-        },
-        "progress_evidence": {
-          "type": "string"
         }
       }
     }

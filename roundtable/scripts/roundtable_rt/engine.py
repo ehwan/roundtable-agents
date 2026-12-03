@@ -28,7 +28,9 @@ from .constants import (
     ALL_TRANSCRIPT_TYPES,
     DEFAULT_HOST,
     DEFAULT_LIMITS,
+    HOST_SPEAKER,
     LANGUAGES,
+    MODERATOR_SPEAKER,
     MODES,
     PHASES,
     PROFILE_PRESETS,
@@ -41,6 +43,7 @@ from .constants import (
     SPEECH_ACT_TYPES,
     SUB_CLIS,
     active_participants,
+    is_moderator_speaker,
     redact_secrets,
     redact_secrets_deep,
     require_participant,
@@ -148,13 +151,11 @@ def _generate_session_id() -> str:
 
 
 def _validate_target(state: dict[str, Any], target: str | None) -> None:
-    if target is not None and target not in ("moderator", "user"):
+    if target is not None and target not in (MODERATOR_SPEAKER, HOST_SPEAKER, "user"):
         require_participant(target, session_participants(state), "target")
 
 
 def _validate_sub_cli(state: dict[str, Any], participant: str, action: str, *, active: bool = True) -> None:
-    if participant == session_host(state):
-        raise ValueError(f"CANNOT_{action.upper()}_HOST: {participant} is the interactive host")
     participants = active_participants(state) if active else session_participants(state)
     require_participant(participant, participants, "sub-CLI")
 
@@ -339,7 +340,6 @@ def init_session(
     scope: str = "",
     acceptance_criteria: list[str] | None = None,
     mode: str | None = None,
-    moderator: str | None = None,
     *,
     excerpt: str | None = None,
     custom_id: str | None = None,
@@ -368,8 +368,6 @@ def init_session(
         cli_overrides["defaults.host"] = host
     if participants is not None:
         cli_overrides["defaults.participants"] = [part.strip() for part in participants.split(",")]
-    if moderator is not None:
-        cli_overrides["defaults.moderator"] = moderator
     if mode is not None:
         cli_overrides["defaults.mode"] = mode
     if profile is not None:
@@ -407,20 +405,16 @@ def init_session(
     eff_parts_str = ",".join(cfg_parts) if cfg_parts is not None else None
     configured = resolve_participants(eff_host, eff_parts_str)
 
-    eff_moderator = cfg_vals["defaults.moderator"]
-    eff_moderator = eff_host if eff_moderator is None else str(eff_moderator)
-    require_participant(eff_moderator, configured, "moderator")
+    eff_moderator = MODERATOR_SPEAKER
     if reviewer is not None:
         require_participant(reviewer, configured, "reviewer")
 
-    # Merge token budgets: config defaults for configured sub-CLIs + explicit CLI overrides
+    # Merge token budgets: config defaults for all configured sub-CLI participants + explicit CLI overrides
     merged_token_budgets: dict[str, dict[str, Any]] = {}
     for p_name, tb in resolved_cfg["token_budgets"].items():
-        if p_name in configured and p_name != eff_host:
+        if p_name in configured:
             merged_token_budgets[p_name] = dict(tb)
     for participant_name, tb in (token_budgets or {}).items():
-        if participant_name == eff_host:
-            raise ValueError(f"UNMEASURED_HOST_BUDGET: Roundtable cannot measure {eff_host} host tokens")
         require_participant(participant_name, configured, "token budget")
         merged_token_budgets[participant_name] = dict(tb)
 
@@ -470,7 +464,7 @@ def init_session(
 
         initial_phase = "review" if eff_mode == "review" else "discuss"
         now_iso = utc_now()
-        usage = init_usage_state(eff_host, configured)
+        usage = init_usage_state(configured)
         usage["clock_running_since"] = unix_now()
 
         config_snapshot = {
@@ -623,10 +617,9 @@ def _validate_decision_and_review(
 ) -> None:
     """Validate decision and review invariants BEFORE committing to transcript.jsonl."""
     if entry_type == "DECISION" or isinstance(decision, dict):
-        require_participant(speaker, active_participants(state), "decision maker")
-        if speaker != state.get("moderator"):
+        if not is_moderator_speaker(speaker):
             raise ValueError(
-                f"MODERATOR_REQUIRED: only designated moderator {state.get('moderator')!r} may record a DECISION, not {speaker!r}"
+                f"MODERATOR_REQUIRED: only the session moderator ({MODERATOR_SPEAKER!r}) may record a DECISION, not {speaker!r}"
             )
         if isinstance(decision, dict):
             impl = decision.get("implementer")
@@ -716,6 +709,9 @@ def _apply_speech_act_effects(
             else:
                 state["participants"][p]["consecutive_turns"] = 0
         _pop_queue_for_speaker(state, speaker)
+    elif speaker in (MODERATOR_SPEAKER, HOST_SPEAKER):
+        _pop_queue_for_speaker(state, MODERATOR_SPEAKER)
+        _pop_queue_for_speaker(state, HOST_SPEAKER)
 
     # Structured idempotent knowledge updates + derived knowledge.md rendering
     k_updates = entry.get("knowledge_updates") or []
@@ -724,7 +720,7 @@ def _apply_speech_act_effects(
 
     active_p = active_participants(state)
     if target == "moderator":
-        target = state["moderator"]
+        target = MODERATOR_SPEAKER
 
     # Speech-act queue and state transitions
     if etype == "BLOCK":
@@ -746,7 +742,7 @@ def _apply_speech_act_effects(
             {
                 "priority": 2,
                 "kind": "BLOCK",
-                "speaker": state["moderator"],
+                "speaker": MODERATOR_SPEAKER,
                 "role": "moderator",
                 "ref_seq": seq,
                 "reason": f"발언 #{seq} 보류(BLOCK) 사유 검토 필요",
@@ -778,13 +774,25 @@ def _apply_speech_act_effects(
                 "reason": f"발언 #{seq}에 지목됨 ({etype})",
             },
         )
+    elif etype in ("QUESTION", "CHALLENGE") and is_moderator_speaker(target):
+        _enqueue_item(
+            state,
+            {
+                "priority": 4,
+                "kind": etype,
+                "speaker": MODERATOR_SPEAKER,
+                "role": "moderator",
+                "ref_seq": seq,
+                "reason": f"발언 #{seq}에 지목됨 ({etype})",
+            },
+        )
     elif etype == "REQUEST_TOOL":
         _enqueue_item(
             state,
             {
                 "priority": 5,
                 "kind": "REQUEST_TOOL",
-                "speaker": session_host(state),
+                "speaker": HOST_SPEAKER,
                 "role": "host",
                 "ref_seq": seq,
                 "reason": f"발언 #{seq} 도구/조사 요청 승인 여부 판단 ({entry.get('requested_action') or ''})",
@@ -798,6 +806,18 @@ def _apply_speech_act_effects(
                 "kind": "USER_DIRECTIVE",
                 "speaker": target,
                 "role": "participant",
+                "ref_seq": seq,
+                "reason": f"사용자 지시 #{seq}",
+            },
+        )
+    elif etype == "USER_INPUT" and is_moderator_speaker(target):
+        _enqueue_item(
+            state,
+            {
+                "priority": 1,
+                "kind": "USER_DIRECTIVE",
+                "speaker": MODERATOR_SPEAKER,
+                "role": "moderator",
                 "ref_seq": seq,
                 "reason": f"사용자 지시 #{seq}",
             },
@@ -875,8 +895,6 @@ def record_entry(
     requested_action: str | None = None,
     knowledge_updates: list[str] | None = None,
     invocation_id: str | None = None,
-    count_call: bool = False,
-    elapsed_seconds: float = 0.0,
 ) -> dict[str, Any]:
     if entry_type not in ALL_TRANSCRIPT_TYPES:
         raise ValueError(f"Invalid transcript type: {entry_type}")
@@ -886,41 +904,13 @@ def record_entry(
     with session_lock(session_id):
         state = _load_state(session_id)
         active = active_participants(state)
-        if speaker not in ("user", "system"):
+        if speaker not in ("user", "system", MODERATOR_SPEAKER, HOST_SPEAKER):
             require_participant(speaker, active, "speaker")
         _validate_target(state, target)
         _validate_decision_and_review(state, speaker, entry_type, None, None)
-        warnings: list[str] = []
-
-        if count_call and speaker in active:
-            preflight = check_preflight_budgets(state, speaker, state["phase"])
-            if not preflight["allowed"]:
-                state["status"] = "paused"
-                state["halt_reason"] = "; ".join(preflight["reasons"])
-                pause_clock(state)
-                _save_state(session_id, state)
-                raise RuntimeError("BUDGET_BLOCKED: " + state["halt_reason"])
-
-            inv_id = invocation_id or f"host-{uuid.uuid4().hex[:12]}"
-            state["usage"]["total_calls_attempted"] += 1
-            if state["phase"] == "discuss":
-                state["usage"]["discussion_calls_attempted"] += 1
-            state["usage"]["participants"][speaker]["attempts"] += 1
-            record_call_usage(
-                state,
-                invocation_id=inv_id,
-                participant=speaker,
-                succeeded=True,
-                elapsed_seconds=elapsed_seconds,
-                prompt_bytes=len(content.encode("utf-8")),
-                token_report=None,
-            )
-            warnings = check_80pct_warnings(state)
-        else:
-            inv_id = invocation_id
 
         entry: dict[str, Any] = {
-            "invocation_id": inv_id,
+            "invocation_id": invocation_id,
             "speaker": speaker,
             "role": role,
             "type": entry_type,
@@ -940,25 +930,24 @@ def record_entry(
 
         committed = append_transcript_entry(session_id, entry)
         state["last_seq"] = committed["seq"]
-        if speaker == session_host(state):
-            state["participants"][speaker]["cursor"] = committed["seq"]
 
         _apply_speech_act_effects(session_id, state, committed)
         _save_state(session_id, state)
 
-        return {"entry": committed, "warnings": warnings}
+        return {"entry": committed, "warnings": []}
 
 
-def unblock_issue(session_id: str, block_seq: int, by: str, reason: str) -> dict[str, Any]:
+def unblock_issue(session_id: str, block_seq: int, by: str = MODERATOR_SPEAKER, reason: str = "") -> dict[str, Any]:
     with session_lock(session_id):
         state = _load_state(session_id)
-        if by != "user":
+        if by != "user" and not is_moderator_speaker(by):
             require_participant(by, active_participants(state), "unblock actor")
+        actor = MODERATOR_SPEAKER if by == HOST_SPEAKER else by
         found = None
         for blk in state.get("blocks", []):
             if int(blk["seq"]) == int(block_seq) and not blk.get("resolved"):
                 blk["resolved"] = True
-                blk["resolved_by"] = by
+                blk["resolved_by"] = actor
                 blk["resolved_reason"] = reason
                 blk["resolved_at"] = utc_now()
                 found = blk
@@ -966,13 +955,17 @@ def unblock_issue(session_id: str, block_seq: int, by: str, reason: str) -> dict
         if found is None:
             raise ValueError(f"Unresolved BLOCK with seq={block_seq} not found")
 
+        state["queue"] = [
+            q for q in (state.get("queue") or [])
+            if not (q.get("kind") == "BLOCK" and int(q.get("ref_seq") or 0) == int(block_seq))
+        ]
         committed = append_transcript_entry(
             session_id,
             {
-                "speaker": by,
-                "role": "user" if by == "user" else "moderator",
+                "speaker": actor,
+                "role": "user" if actor == "user" else "moderator",
                 "type": "UNBLOCK",
-                "summary": f"BLOCK #{block_seq} 해제 ({by})",
+                "summary": f"BLOCK #{block_seq} 해제 ({actor})",
                 "content": reason,
                 "reply_to": block_seq,
                 "evidence": [f"#{block_seq}"],
@@ -985,15 +978,13 @@ def unblock_issue(session_id: str, block_seq: int, by: str, reason: str) -> dict
 
 def moderator_check(
     session_id: str,
-    by: str,
-    made_progress: bool,
-    evidence: str,
+    made_progress: bool = True,
+    evidence: str = "",
     summary: str = "",
 ) -> dict[str, Any]:
     """Record a moderator stall-detection checkpoint (Section 7.1 & A13)."""
     with session_lock(session_id):
         state = _load_state(session_id)
-        require_participant(by, active_participants(state), "moderator check actor")
         usage = state["usage"]
         limits = state["limits"]
 
@@ -1013,7 +1004,7 @@ def moderator_check(
         committed = append_transcript_entry(
             session_id,
             {
-                "speaker": by,
+                "speaker": MODERATOR_SPEAKER,
                 "role": "moderator",
                 "type": "MODERATOR_CHECK",
                 "summary": summary
@@ -1050,13 +1041,12 @@ def moderator_check(
 
 def record_decision(
     session_id: str,
-    by: str,
     decision_id: str,
     chosen_option: str,
     rationale: str,
     scope: str,
-    implementer: str | None,
-    reviewer: str | None,
+    implementer: str | None = None,
+    reviewer: str | None = None,
     allowed_paths: list[str] | None = None,
     residual_risks: list[str] | None = None,
     dissents: list[str] | None = None,
@@ -1081,11 +1071,11 @@ def record_decision(
                 "progress_evidence": f"Decision {decision_id} recorded",
             }
         )
-        _validate_decision_and_review(state, by, "DECISION", dec, None)
+        _validate_decision_and_review(state, MODERATOR_SPEAKER, "DECISION", dec, None)
         committed = append_transcript_entry(
             session_id,
             {
-                "speaker": by,
+                "speaker": MODERATOR_SPEAKER,
                 "role": "moderator",
                 "type": "DECISION",
                 "summary": redact_secrets(summary or f"결정 {decision_id}: {chosen_option}"),
@@ -2274,7 +2264,11 @@ def invoke_participant(
     """Host-only invocation of a configured sub-CLI with full safety, budget, and idempotency guarantees."""
     if os.environ.get("ROUNDTABLE_SUBCLI") == "1":
         raise RuntimeError("RECURSIVE_INVOCATION_FORBIDDEN: sub-CLIs may never invoke roundtable sub-CLIs")
-    if role not in ("participant", "moderator", "implementer", "reviewer"):
+    if role == "moderator":
+        raise ValueError(
+            "MODERATOR_NOT_SUBCLI: moderator is the interactive host and cannot be invoked as a sub-CLI"
+        )
+    if role not in ("participant", "implementer", "reviewer"):
         raise ValueError(f"Invalid sub-CLI role: {role}")
     if mode not in ("read-only", "write"):
         raise ValueError(f"Invalid mode: {mode}")
@@ -2598,14 +2592,14 @@ def invoke_participant(
                     if not path_violations:
                         state["implementation"]["last_known_snapshot"] = post_snap
 
-                # Validate decision/review invariants BEFORE committing to transcript.jsonl!
+                # Validate review invariants BEFORE committing to transcript.jsonl!
                 try:
                     _validate_target(state, speech_act.get("target"))
                     _validate_decision_and_review(
                         state,
                         participant,
                         speech_act["type"],
-                        speech_act.get("decision"),
+                        None,
                         speech_act.get("review"),
                     )
                 except (ValueError, RuntimeError) as exc:
@@ -2666,7 +2660,6 @@ def invoke_participant(
                     "requested_action": redact_secrets(speech_act["requested_action"]) if speech_act.get("requested_action") else None,
                     "knowledge_updates": redact_secrets_deep(list(speech_act.get("knowledge_updates") or [])),
                     "review": redact_secrets_deep(speech_act.get("review")),
-                    "decision": redact_secrets_deep(speech_act.get("decision")),
                     "effects": True,
                     "meta": {
                         "native_session_id": extracted_sid,
@@ -2816,8 +2809,6 @@ def invoke_participant(
             _save_state(session_id, state)
             can_degrade = (
                 participant in SUB_CLIS
-                and participant != session_host(state)
-                and participant != state.get("moderator")
                 and len(active_participants(state)) > 2
                 and err_type in ("AUTH_EXPIRED", "QUOTA_EXCEEDED", "CLI_UNAVAILABLE", "CLI_ERROR", "SCHEMA_VALIDATION_FAILED")
             )
@@ -2877,8 +2868,6 @@ def degrade_participant(
             raise RuntimeError(f"ALREADY_DEGRADED: {participant} is already degraded")
         if len(active_participants(state)) <= 2:
             raise RuntimeError("MIN_PARTICIPANTS_REQUIRED: cannot degrade below 2 active participants")
-        if participant == state.get("moderator"):
-            raise RuntimeError(f"CANNOT_DEGRADE_MODERATOR: {participant} is the active moderator")
         # Require approval_ref (when supplied) to postdate session seed #1 and any prior failure
         _validate_approval_ref(session_id, approval_ref, min_seq=2)
 

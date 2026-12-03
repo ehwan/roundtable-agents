@@ -200,18 +200,12 @@ selected() {
   [[ " ${SELECTED[*]} " == *" $1 "* ]]
 }
 
-SUB_CLIS=()
-for cli in "${SELECTED[@]}"; do
-  if [[ "$cli" != "$HOST" ]]; then SUB_CLIS+=("$cli"); fi
-done
+SUB_CLIS=("${SELECTED[@]}")
 
 run_cli_diagnostic() {
   local cli="$1" binary="$2"
   shift 2
-  if [[ "$cli" == "$HOST" ]]; then
-    "$binary" "$@"
-  else
-    "$BOOTSTRAP_PYTHON" -I -B - "$SCRIPT_DIR" "$cli" "$binary" "$@" <<'PY'
+  "$BOOTSTRAP_PYTHON" -I -B - "$SCRIPT_DIR" "$cli" "$binary" "$@" <<'PY'
 import os
 import sys
 sys.path.insert(0, os.path.realpath(sys.argv[1]))
@@ -219,7 +213,6 @@ from roundtable_rt.cli_runner import build_cli_environment
 
 os.execve(sys.argv[3], sys.argv[3:], build_cli_environment(sys.argv[2], include_subcli_markers=False))
 PY
-  fi
 }
 
 echo "=== Roundtable Environment Check ==="
@@ -307,13 +300,13 @@ echo ""
 
 echo "--- Persistence & Environment Guards ---"
 if selected claude; then
-  "$BOOTSTRAP_PYTHON" -I -B - "$SCRIPT_DIR" "$HOST" <<'PY'
+  "$BOOTSTRAP_PYTHON" -I -B - "$SCRIPT_DIR" <<'PY'
 import os
 import sys
 sys.path.insert(0, os.path.realpath(sys.argv[1]))
 from roundtable_rt.cli_runner import build_cli_environment
 
-env = os.environ if sys.argv[2] == "claude" else build_cli_environment("claude", include_subcli_markers=False)
+env = build_cli_environment("claude", include_subcli_markers=False)
 if env.get("CLAUDE_CODE_SKIP_PROMPT_HISTORY"):
     print("  [WARN] CLAUDE_CODE_SKIP_PROMPT_HISTORY is set; Claude session persistence may be affected")
 else:
@@ -390,12 +383,12 @@ echo ""
 
 echo "--- Skill Discovery Paths ---"
 SKILL_PATHS=()
-if selected agy; then
+if [[ "$HOST" == "agy" ]] || selected agy; then
   SKILL_PATHS+=("$HOME/.gemini/config/skills" "$HOME/.gemini/antigravity-cli/skills" "$HOME/.gemini/skills")
 fi
-if selected agy || selected codex; then SKILL_PATHS+=("$TARGET_BOUNDARY/.agents/skills"); fi
-if selected codex; then SKILL_PATHS+=("$HOME/.agents/skills"); fi
-if selected claude; then SKILL_PATHS+=("$HOME/.claude/skills" "$TARGET_BOUNDARY/.claude/skills"); fi
+if [[ "$HOST" == "agy" || "$HOST" == "codex" ]] || selected agy || selected codex; then SKILL_PATHS+=("$TARGET_BOUNDARY/.agents/skills"); fi
+if [[ "$HOST" == "codex" ]] || selected codex; then SKILL_PATHS+=("$HOME/.agents/skills"); fi
+if [[ "$HOST" == "claude" ]] || selected claude; then SKILL_PATHS+=("$HOME/.claude/skills" "$TARGET_BOUNDARY/.claude/skills"); fi
 for directory in "${SKILL_PATHS[@]}"; do
   p="$directory/roundtable/SKILL.md"
   if [[ -f "$p" ]]; then
@@ -447,7 +440,7 @@ prompt = (
     "SMOKE CHECK: Return a minimal valid RoundtableSpeechAct JSON object with "
     'type="PASS", summary="smoke ok", content="smoke ok", target=null, reply_to=null, '
     "evidence=[], block_reason=null, unblock_condition=null, requested_action=null, "
-    "knowledge_updates=[], review=null, decision=null. Do not read any files."
+    "knowledge_updates=[], review=null. Do not read any files."
 )
 failed = 0
 with tempfile.TemporaryDirectory(prefix="rt-smoke-") as tmp:

@@ -111,7 +111,6 @@ class GitOpsUnitTests(HermeticUnitTestCase):
         sid = init_session(repo=str(repo), title="Guard", agenda="Verify dirty & tamper guards")["session_id"]
         record_decision(
             sid,
-            by="agy",
             decision_id="D-GUARD",
             chosen_option="Update app",
             rationale="Test guards",
@@ -161,7 +160,6 @@ class GitOpsUnitTests(HermeticUnitTestCase):
                     "requested_action": None,
                     "knowledge_updates": [],
                     "review": None,
-                    "decision": None,
                 },
             }
 
@@ -183,7 +181,7 @@ class EngineUnitTests(HermeticUnitTestCase):
     def test_compute_next_turn_priority_queue_dedup_and_consecutive_skip(self) -> None:
         base_state = {
             "host": "agy",
-            "moderator": "agy",
+            "moderator": "moderator",
             "configured_participants": ["agy", "codex", "claude"],
             "phase": "discuss",
             "status": "active",
@@ -210,7 +208,7 @@ class EngineUnitTests(HermeticUnitTestCase):
 
         # Unresolved BLOCK routes to moderator
         blocked = dict(base_state, queue=[], blocks=[{"seq": 2, "speaker": "claude", "reason": "Critical", "resolved": False}])
-        self.assertEqual(compute_next_turn(blocked, [])["next_speaker"], "agy")
+        self.assertEqual(compute_next_turn(blocked, [])["next_speaker"], "moderator")
 
         # Consecutive-turn skip skips codex (consecutive_turns=2) for low-priority follow-up
         followup = dict(base_state, queue=[])
@@ -248,7 +246,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         self.assertIn("STALE_APPROVAL_REF", str(ctx1.exception))
 
         # Non-USER_INPUT entry is rejected
-        r2 = record_entry(sid, "agy", "participant", "PROPOSE", "Prop", "Body", count_call=True)
+        r2 = record_entry(sid, "agy", "participant", "PROPOSE", "Prop", "Body")
         with self.assertRaises(RuntimeError) as ctx2:
             _validate_approval_ref(sid, r2["entry"]["seq"])
         self.assertIn("INVALID_APPROVAL_REF", str(ctx2.exception))
@@ -257,12 +255,14 @@ class EngineUnitTests(HermeticUnitTestCase):
         u3 = record_entry(sid, "user", "user", "USER_INPUT", "Approve", "Go ahead")
         self.assertEqual(_validate_approval_ref(sid, u3["entry"]["seq"], min_seq=2)["seq"], u3["entry"]["seq"])
 
-        # Step helper suggests role-specific host commands in implement and review phases
-        record_decision(sid, "agy", "D-1", "Opt", "Why", "src/", implementer="agy", reviewer="claude", allowed_paths=["src/"])
+        # Step helper suggests invoking the sub-CLI implementer even when its adapter ID matches the host
+        record_decision(sid, "D-1", "Opt", "Why", "src/", implementer="agy", reviewer="claude", allowed_paths=["src/"])
         transition_phase(sid, "implement", user_approved=True)
         step_impl = step_session(sid, execute=False)
-        self.assertIn("snapshot", step_impl["suggested_command"])
-        self.assertIn("post_impl", step_impl["suggested_command"])
+        self.assertEqual(
+            step_impl["suggested_command"],
+            f"roundtable invoke {sid} --participant agy --role implementer --mode write",
+        )
 
     def test_awaiting_user_approval_halts_step_execute_and_respects_precedence(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "await-approval-repo")
@@ -270,7 +270,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         expected_cmd = f"roundtable phase {sid} implement --user-approved --approval-ref <USER_INPUT_SEQ>"
 
         dec_res = record_decision(
-            sid, "agy", "D-1", "Opt A", "Evidence", "src/",
+            sid, "D-1", "Opt A", "Evidence", "src/",
             implementer="codex", reviewer="claude", allowed_paths=["src/"],
         )
         self.assertTrue(dec_res["awaiting_user_approval"])
@@ -299,8 +299,9 @@ class EngineUnitTests(HermeticUnitTestCase):
         )["entry"]["seq"]
         blocked_step = self._step_readonly(sid)
         self.assertFalse(blocked_step["awaiting_user_approval"])
-        self.assertEqual(blocked_step["next_turn"]["next_speaker"], "agy")
-        unblock_issue(sid, blk_seq, "agy", "fixed")
+        self.assertEqual(blocked_step["next_turn"]["next_speaker"], "moderator")
+        self.assertIn(f"unblock {sid} --block-seq {blk_seq}", blocked_step["suggested_command"])
+        unblock_issue(sid, blk_seq, "moderator", "fixed")
         self.assertTrue(self._step_readonly(sid)["awaiting_user_approval"])
 
         # Post-decision priority-1 USER_DIRECTIVE takes precedence in both discuss and decide phases.
@@ -356,7 +357,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         self.assertFalse(redesign_step["awaiting_user_approval"])
         self.assertNotEqual(redesign_step["next_turn"]["next_speaker"], "user")
         dec2 = record_decision(
-            sid, "agy", "D-2", "Opt B", "Updated", "src/",
+            sid, "D-2", "Opt B", "Updated", "src/",
             implementer="codex", reviewer="claude", allowed_paths=["src/"],
         )
         self.assertFalse(dec2["awaiting_user_approval"])
@@ -381,7 +382,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         self.assertFalse(pre_step["awaiting_user_approval"])
         self.assertEqual(pre_step["closing_recommendation"]["stage"], "ready_to_close")
         fdec = record_decision(
-            fsid, "agy", "FP-1", "Build A", "Why", "src/",
+            fsid, "FP-1", "Build A", "Why", "src/",
             implementer="codex", reviewer="claude", allowed_paths=["src/"],
         )
         self.assertTrue(fdec["awaiting_user_approval"])
@@ -410,7 +411,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         # Plan-mode decisions are not awaiting implementation approval and suggest phase complete instead.
         plan_repo = init_hermetic_git_repo(self.tmp / "plan-decide-repo")
         psid = init_session(repo=str(plan_repo), title="Plan", agenda="Design", recipe="plan")["session_id"]
-        pdec = record_decision(psid, "agy", "P-1", "Design A", "Why", "src/", implementer=None, reviewer=None, allowed_paths=["src/"])
+        pdec = record_decision(psid, "P-1", "Design A", "Why", "src/", implementer=None, reviewer=None, allowed_paths=["src/"])
         self.assertFalse(pdec["awaiting_user_approval"])
         self.assertEqual(pdec["suggested_command"], f"roundtable phase {psid} complete --reason '<REASON>'")
 
@@ -526,14 +527,15 @@ class EngineUnitTests(HermeticUnitTestCase):
                 self.assertEqual(rec["stage"], "ready_to_close")
                 self.assertEqual(rec["mode"], mode or "plan")
                 decide = rec["suggested_closing_commands"][0]
-                for flag in ("--by", "--decision-id", "--chosen", "--rationale", "--scope", "--allowed-path", "--criteria"):
+                for flag in ("--decision-id", "--chosen", "--rationale", "--scope", "--allowed-path", "--criteria"):
                     self.assertIn(flag, decide)
+                self.assertNotIn("--by", decide)
                 self.assertEqual("--implementer" in decide, mode == "full")
                 self.assertIn(expected, rec["suggested_closing_commands"][-1])
 
     def test_unresolved_questions_require_later_reply_from_addressee_and_user_input_for_user(self) -> None:
         state = {
-            "moderator": "agy",
+            "moderator": "moderator",
             "configured_participants": ["agy", "codex", "claude"],
             "participants": {p: {"degraded": False} for p in ("agy", "codex", "claude")},
         }
@@ -548,12 +550,14 @@ class EngineUnitTests(HermeticUnitTestCase):
         # A user PASS (or any non-USER_INPUT) does not answer a user-addressed question; a wrong speaker neither.
         tr += [e(6, "user", "PASS", 4), e(7, "codex", "AGREE", 5), e(8, "user", "USER_INPUT", 5)]
         self.assertEqual(_unresolved_questions(state, tr), [4, 5])
-        # Valid later answers resolve each question; moderator-targeted questions resolve via the moderator.
+        # Valid later answers resolve each question; moderator-targeted questions resolve via the moderator (not agy).
         tr += [e(9, "user", "USER_INPUT", 4), e(10, "claude", "PASS", 5), q(11, "moderator"), e(12, "agy", "AGREE", 11)]
+        self.assertEqual(_unresolved_questions(state, tr), [11])
+        tr += [e(13, "moderator", "AGREE", 11)]
         self.assertEqual(_unresolved_questions(state, tr), [])
         # Questions to degraded participants are ignored.
         degraded = dict(state, participants=dict(state["participants"], claude={"degraded": True}))
-        self.assertEqual(_unresolved_questions(degraded, [q(13, "claude")]), [])
+        self.assertEqual(_unresolved_questions(degraded, [q(14, "claude")]), [])
 
     def test_closing_recommendation_uses_one_consistent_read(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "race-repo")
@@ -645,7 +649,7 @@ class EngineUnitTests(HermeticUnitTestCase):
     def test_completion_gates_reject_stale_review_manual_test_and_mutating_test(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "gate-repo")
         sid = init_session(repo=str(repo), title="Gates", agenda="Verify gates")["session_id"]
-        record_decision(sid, "agy", "D-1", "Edit", "Why", "src/", implementer="codex", reviewer="agy", allowed_paths=["src/"])
+        record_decision(sid, "D-1", "Edit", "Why", "src/", implementer="codex", reviewer="agy", allowed_paths=["src/"])
         transition_phase(sid, "implement", user_approved=True)
         (repo / "src/app.py").write_text("def add(a, b):\n    return a + b + 0\n", encoding="utf-8")
         snap1 = snapshot_action(sid, kind="post_impl")["snapshot"]["snapshot_id"]
@@ -830,11 +834,12 @@ class EngineUnitTests(HermeticUnitTestCase):
 
         # BLOCK & unblock
         blk = record_entry(sid, "agy", "participant", "BLOCK", "Hold", "Need fix", block_reason="Risk", unblock_condition="Mitigate")
-        unb = unblock_issue(sid, blk["entry"]["seq"], "agy", "Mitigated")
+        unb = unblock_issue(sid, blk["entry"]["seq"], "moderator", "Mitigated")
         self.assertTrue(unb["unblocked"]["resolved"])
 
-        # Moderator check
-        mc = moderator_check(sid, "agy", made_progress=True, evidence="Resolved #2")
+        # Moderator check (always recorded as moderator)
+        mc = moderator_check(sid, made_progress=True, evidence="Resolved #2")
+        self.assertEqual(mc["entry"]["speaker"], "moderator")
         self.assertEqual(mc["no_progress_streak"], 0)
 
         # Degrade requires approval and preserves >=2 participants; restore re-enables
@@ -861,6 +866,109 @@ class EngineUnitTests(HermeticUnitTestCase):
         deleted = delete_session(sid, user_approved=True)
         self.assertEqual(deleted["deleted"], sid)
         self.assertFalse(state_path(sid).exists())
+
+    def test_host_moderator_separation_allows_host_cli_sub_invocation_and_decoupled_rosters(self) -> None:
+        from roundtable_rt.prompts import build_participant_prompt
+
+        repo = init_hermetic_git_repo(self.tmp / "separated-host-repo")
+
+        # 1) Host does not need to be in participants
+        decoupled = init_session(
+            repo=str(repo), title="Decoupled", agenda="Run codex+claude from agy host",
+            host="agy", participants="codex,claude",
+        )
+        dsid = decoupled["session_id"]
+        self.assertEqual(decoupled["host"], "agy")
+        self.assertEqual(decoupled["moderator"], "moderator")
+        self.assertEqual(decoupled["configured_participants"], ["codex", "claude"])
+
+        # REQUEST_TOOL routes to host even when host is not in configured_participants
+        req_seq = record_entry(
+            dsid, "codex", "participant", "REQUEST_TOOL", "Need check", "Please run check",
+            target="moderator", requested_action="Run linter",
+        )["entry"]["seq"]
+        nxt_tool = step_session(dsid, execute=False)
+        self.assertEqual((nxt_tool["next_turn"]["next_speaker"], nxt_tool["next_turn"]["role"]), ("host", "host"))
+        self.assertIn(f"--speaker host --role host --type PROPOSE --reply-to {req_seq}", nxt_tool["suggested_command"])
+        record_entry(dsid, "host", "host", "PROPOSE", "Lint clean", "No lint errors", reply_to=req_seq)
+        after_tool = step_session(dsid, execute=False)
+        self.assertIn(after_tool["next_turn"]["next_speaker"], ("codex", "claude"))
+
+        # 2) Token budget works for participant matching host, and sub-CLI matching host can be invoked/degraded
+        full = init_session(
+            repo=str(repo), title="Full", agenda="All three as sub-CLIs",
+            host="agy", participants="agy,codex,claude",
+            participant_models={"agy": "gemini-fast-sub", "codex": "gpt-5.4"},
+            token_budgets={"agy": {"max_tokens": 5000, "strict": True}},
+        )
+        sid = full["session_id"]
+        self.assertEqual(full["participant_models"]["agy"], "gemini-fast-sub")
+        st_full = read_json(state_path(sid))
+        self.assertEqual(st_full["token_budgets"]["agy"], {"max_tokens": 5000, "strict": True})
+        self.assertEqual(st_full["usage"]["participants"]["agy"]["tokens"]["scope_note"], "CLI 보고값 기준")
+
+        # Invoking role="moderator" is rejected; invoking participant="agy" (matching host) succeeds
+        with self.assertRaisesRegex(ValueError, "MODERATOR_NOT_SUBCLI"):
+            invoke_participant(sid, "agy", "moderator", "read-only")
+        dry = invoke_participant(sid, "agy", "participant", "read-only", dry_run=True)
+        self.assertTrue(dry["ok"])
+        self.assertEqual(dry["model"], "gemini-fast-sub")
+
+        # Sub-CLI cannot emit a DECISION even if it bypasses the schema (rejected by policy validation)
+        with mock.patch(
+            "roundtable_rt.engine.run_sub_cli",
+            return_value={
+                "ok": True,
+                "native_session_id": "agy-sub-1",
+                "elapsed_seconds": 0.1,
+                "token_report": None,
+                "speech_act": {
+                    "type": "DECISION",
+                    "summary": "Hijack",
+                    "content": "Trying to decide",
+                    "target": None,
+                    "reply_to": None,
+                    "evidence": [],
+                    "block_reason": None,
+                    "unblock_condition": None,
+                    "requested_action": None,
+                    "knowledge_updates": [],
+                    "review": None,
+                },
+            },
+        ):
+            hijack = invoke_participant(sid, "agy", "participant", "read-only")
+        self.assertFalse(hijack["ok"])
+        self.assertEqual(hijack["error_type"], "POLICY_VALIDATION_FAILED")
+        self.assertIn("MODERATOR_REQUIRED", hijack["error_message"])
+
+        # QUESTION to moderator vs QUESTION to agy never collide
+        q_mod = record_entry(
+            sid, "codex", "participant", "QUESTION", "Ask moderator", "Which priority?", target="moderator",
+        )["entry"]["seq"]
+        step_q_mod = step_session(sid, execute=False)
+        self.assertEqual((step_q_mod["next_turn"]["next_speaker"], step_q_mod["next_turn"]["role"]), ("moderator", "moderator"))
+        self.assertIn(f"--speaker moderator --role moderator --type PROPOSE --reply-to {q_mod}", step_q_mod["suggested_command"])
+
+        # Participant agy replying does NOT resolve a moderator-addressed question
+        record_entry(sid, "agy", "participant", "PROPOSE", "Agy note", "My view", reply_to=q_mod)
+        from roundtable_rt.engine_step import _unresolved_questions
+        self.assertIn(q_mod, _unresolved_questions(read_json(state_path(sid)), read_transcript(sid)))
+
+        # Moderator replying resolves it, and agy receives the moderator's message in its delta (never skipped as self)
+        mod_reply = record_entry(
+            sid, "moderator", "moderator", "PROPOSE", "Moderator answer", "Prioritize safety", reply_to=q_mod,
+        )["entry"]["seq"]
+        self.assertNotIn(q_mod, _unresolved_questions(read_json(state_path(sid)), read_transcript(sid)))
+        pkg = build_participant_prompt(read_json(state_path(sid)), read_transcript(sid), "agy", "participant", "read-only")
+        self.assertIn("Prioritize safety", pkg["prompt"])
+        self.assertIn(mod_reply, pkg["included_seqs"])
+        self.assertNotIn(mod_reply, pkg["skipped_self_seqs"])
+
+        # Dropping agy (matching host) works in 3-way meeting since host/moderator is separate
+        deg_agy = degrade_participant(sid, "agy", "quota", user_approved=True)
+        self.assertEqual(deg_agy["active_participants"], ["codex", "claude"])
+        self.assertEqual(restore_participant(sid, "agy", "back")["active_participants"], ["agy", "codex", "claude"])
 
 
 if __name__ == "__main__":

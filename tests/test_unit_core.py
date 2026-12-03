@@ -71,7 +71,6 @@ def _valid_speech_act(**overrides):
         "requested_action": None,
         "knowledge_updates": [],
         "review": None,
-        "decision": None,
     }
     base.update(overrides)
     return base
@@ -84,6 +83,8 @@ class ConstantsUnitTests(HermeticUnitTestCase):
         self.assertEqual(resolve_participants("claude", None), ("agy", "codex", "claude"))
         self.assertEqual(resolve_participants("agy", "agy,codex"), ("agy", "codex"))
         self.assertEqual(resolve_participants("agy", "agy,claude"), ("agy", "claude"))
+        self.assertEqual(resolve_participants("agy", "codex,claude"), ("codex", "claude"))
+        self.assertEqual(resolve_participants("codex", "agy,claude"), ("agy", "claude"))
         self.assertEqual(resolve_participants("codex", "agy,codex"), ("agy", "codex"))
         self.assertEqual(resolve_participants("claude", "agy,claude"), ("agy", "claude"))
         self.assertEqual(resolve_participants("claude", "codex,claude"), ("codex", "claude"))
@@ -92,8 +93,6 @@ class ConstantsUnitTests(HermeticUnitTestCase):
         for host, sel, err_fragment in (
             ("invalid", None, "Invalid host"),
             ("agy", "agy", "MIN_PARTICIPANTS_REQUIRED"),
-            ("agy", "codex,claude", "PARTICIPANT_NOT_IN_SESSION"),
-            ("codex", "agy,claude", "PARTICIPANT_NOT_IN_SESSION"),
             ("agy", "agy,codex,codex", "DUPLICATE_PARTICIPANT"),
             ("agy", "agy,codex,", "PARTICIPANT_NOT_IN_SESSION"),
         ):
@@ -169,26 +168,9 @@ class ConstantsUnitTests(HermeticUnitTestCase):
         )
         self.assertTrue(ok, errs)
 
-        ok, errs = validate_speech_act(
-            _valid_speech_act(
-                type="DECISION",
-                decision={
-                    "decision_id": "D-1",
-                    "chosen_option": "Option A",
-                    "rationale": "Safest",
-                    "residual_risks": [],
-                    "dissents": [],
-                    "scope": "src/",
-                    "allowed_paths": ["src/"],
-                    "acceptance_criteria": ["tests pass"],
-                    "implementer": "codex",
-                    "reviewer": "claude",
-                    "made_progress": True,
-                    "progress_evidence": "#2",
-                },
-            )
-        )
-        self.assertTrue(ok, errs)
+        # Sub-CLI speech acts reject DECISION type and decision field at the schema layer
+        self.assertFalse(validate_speech_act(_valid_speech_act(type="DECISION"))[0])
+        self.assertFalse(validate_speech_act(_valid_speech_act(decision=None))[0])
 
         # Invalid cases
         self.assertFalse(validate_speech_act(["not-a-dict"])[0])
@@ -208,26 +190,6 @@ class ConstantsUnitTests(HermeticUnitTestCase):
                         "severity": "bad",
                         "unverified_scope": "not-list",
                         "findings": [{"severity": "none", "location": 1, "issue": "x", "suggestion": "y"}],
-                    }
-                )
-            )[0]
-        )
-        self.assertFalse(
-            validate_speech_act(
-                _valid_speech_act(
-                    decision={
-                        "decision_id": "",
-                        "chosen_option": "x",
-                        "rationale": "x",
-                        "residual_risks": [],
-                        "dissents": [],
-                        "scope": "x",
-                        "allowed_paths": [],
-                        "acceptance_criteria": [],
-                        "implementer": "invalid",
-                        "reviewer": "invalid",
-                        "made_progress": "yes",
-                        "progress_evidence": 123,
                     }
                 )
             )[0]
@@ -365,7 +327,7 @@ class UsageUnitTests(HermeticUnitTestCase):
         limits = dict(DEFAULT_LIMITS)
         if limits_override:
             limits.update(limits_override)
-        usage = init_usage_state("agy", ("agy", "codex", "claude"))
+        usage = init_usage_state(("agy", "codex", "claude"))
         usage["clock_running_since"] = 1000.0
         return {
             "id": "RT-USAGE-1",

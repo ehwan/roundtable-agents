@@ -2,11 +2,10 @@
 
 ## Decision Rules
 - Unanimity is **not** required.
-- A valid `DECISION` recorded via `roundtable decide` (or moderator structured output) must include:
+- A valid `DECISION` recorded by the interactive host/moderator via `roundtable decide` must include:
   - `decision_id`, `chosen_option`, `rationale`, `residual_risks`, `dissents`, `scope`, `allowed_paths`, `acceptance_criteria`, `implementer`, and `reviewer`.
 - Unresolved `BLOCK` items prevent entering `phase implement` unless resolved via `roundtable unblock` or explicitly overridden with `--user-approved`.
-- `reviewer` MUST differ from `implementer` (`reviewer != implementer`). If the moderator is also the implementer, an independent review approval is mandatory before final completion.
-- The interactive host and configured sub-CLIs have equal eligibility for implementation and independent review. In a two-participant meeting, either participant can implement and the other reviews. The host records its own implementation snapshot or review directly.
+- `reviewer` MUST differ from `implementer` (`reviewer != implementer`). Both MUST be active sub-CLI participants; the interactive host/moderator orchestrates the gates and runs tests, while one sub-CLI implements and another independently reviews.
 
 ## Single-Writer & Git Baseline Protection
 1. **Read-Only Until Approved Implementation**: During `discuss`, `decide`, and `review`, project code is read-only. Initial transition to `phase implement` requires explicit `--user-approved` (optional `--approval-ref #seq`).

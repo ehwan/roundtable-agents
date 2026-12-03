@@ -115,7 +115,6 @@ def _sample_speech_act(**overrides: Any) -> dict[str, Any]:
         "requested_action": None,
         "knowledge_updates": [],
         "review": None,
-        "decision": None,
     }
     base.update(overrides)
     return base
@@ -724,19 +723,11 @@ class AgentAdapterTests(unittest.TestCase):
                 rendered["properties"]["target"]["enum"],
                 ["agy", "codex", "claude", "dummy", "moderator", "user", None],
             )
-            self.assertEqual(
-                rendered["properties"]["decision"]["properties"]["implementer"]["enum"],
-                ["agy", "codex", "claude", "dummy", None],
-            )
-            self.assertEqual(
-                rendered["properties"]["decision"]["properties"]["reviewer"]["enum"],
-                ["agy", "codex", "claude", "dummy", None],
-            )
+            self.assertNotIn("decision", rendered["properties"])
             ok, errs = validate_speech_act(_sample_speech_act(target="dummy"))
             self.assertTrue(ok, errs)
             self.assertEqual(resolve_participants("dummy", "dummy,agy"), ("dummy", "agy"))
-            with self.assertRaisesRegex(ValueError, "HOST_NOT_IN_DEFAULT_PARTICIPANTS"):
-                resolve_participants("dummy", None)
+            self.assertEqual(resolve_participants("dummy", None), ("agy", "codex", "claude"))
 
         # Back to exact bundled bytes once temporary adapter is removed
         self.assertEqual(load_schema_text(), SCHEMA_PATH.read_text(encoding="utf-8"))

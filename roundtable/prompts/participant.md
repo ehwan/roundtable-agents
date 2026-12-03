@@ -18,5 +18,5 @@ You are a **Discussion Participant**. Use the host and active participants named
 
 ## Output Rules
 - Return a single valid JSON object conforming to `RoundtableSpeechAct`.
-- Set `review: null` and `decision: null`.
+- Set `review: null`.
 - Never attempt to edit files in read-only discussion or invoke another CLI.

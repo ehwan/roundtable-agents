@@ -7,12 +7,21 @@ import time
 from typing import Any
 
 from .adapters import AGY_ADAPTER, CLAUDE_ADAPTER, CODEX_ADAPTER, get_adapter
-from .constants import DEFAULT_HOST, PARTICIPANTS, PARTICIPANT_LABELS, active_participants, session_host, session_participants
+from .constants import (
+    DEFAULT_HOST,
+    HOST_SPEAKER,
+    MODERATOR_SPEAKER,
+    PARTICIPANTS,
+    PARTICIPANT_LABELS,
+    active_participants,
+    session_host,
+    session_participants,
+)
 from .security import assert_safe_runtime_location
 from .storage import read_json, read_recent_live_events, read_transcript, state_path, validate_state_schema, utc_now
 
 
-def init_usage_state(host: str = DEFAULT_HOST, participants: tuple[str, ...] = PARTICIPANTS) -> dict[str, Any]:
+def init_usage_state(participants: tuple[str, ...] = PARTICIPANTS) -> dict[str, Any]:
     per_p: dict[str, Any] = {}
     for p in participants:
         per_p[p] = {
@@ -35,7 +44,7 @@ def init_usage_state(host: str = DEFAULT_HOST, participants: tuple[str, ...] = P
                 # Anthropic/Claude input_tokens excludes cache_read and cache_creation.
                 "input_includes_cache": get_adapter(p).input_includes_cache,
                 "last_session_cumulative": {},  # native_session_id -> cumulative snapshot for delta dedup
-                "scope_note": f"{get_adapter(p).label} 회의 토큰 미측정" if p == host else "CLI 보고값 기준",
+                "scope_note": "CLI 보고값 기준",
             },
             "last_updated": None,
         }
@@ -306,7 +315,7 @@ def record_call_usage(
     return True
 
 
-def _format_participant_usage_line(name: str, p_usage: dict[str, Any], is_inflight: bool, is_host: bool) -> str:
+def _format_participant_usage_line(name: str, p_usage: dict[str, Any], is_inflight: bool) -> str:
     label = PARTICIPANT_LABELS[name]
     tok = p_usage["tokens"]
     measured = tok["measured_calls"]
@@ -315,8 +324,6 @@ def _format_participant_usage_line(name: str, p_usage: dict[str, Any], is_inflig
     inflight_suffix = " · 현재 호출 처리 중" if is_inflight else ""
 
     if measured == 0:
-        if is_host:
-            return f"{label} 회의 토큰 미측정 · 호출 시도 {p_usage['attempts']}건 (완료 {completed}건){inflight_suffix}"
         return f"{label} 토큰 미측정 · 완료 {completed}건 (미측정 {unmeasured}건){inflight_suffix}"
 
     if tok.get("input_includes_cache"):
@@ -409,7 +416,14 @@ def build_readonly_status(
 
     if next_turn_info and next_turn_info.get("next_speaker"):
         speaker = next_turn_info["next_speaker"]
-        nxt_who = "사용자" if speaker == "user" else PARTICIPANT_LABELS.get(speaker, speaker)
+        if speaker == "user":
+            nxt_who = "사용자"
+        elif speaker == MODERATOR_SPEAKER:
+            nxt_who = f"중재자({PARTICIPANT_LABELS[host]})"
+        elif speaker == HOST_SPEAKER:
+            nxt_who = f"호스트({PARTICIPANT_LABELS[host]})"
+        else:
+            nxt_who = PARTICIPANT_LABELS.get(speaker, speaker)
         nxt_part = f"다음 {nxt_who} 예정 — {next_turn_info.get('reason', '')}"
     else:
         nxt_part = "다음 차례 대기 중"
@@ -437,9 +451,9 @@ def build_readonly_status(
         f"진전 없는 점검 {usage['no_progress_streak']}/{limits['max_no_progress']}"
     )
 
-    for p in [*(p for p in configured if p != host), host]:
+    for p in configured:
         is_inflight = bool(active_call and active_call.get("participant") == p)
-        lines.append(_format_participant_usage_line(p, usage["participants"][p], is_inflight, p == host))
+        lines.append(_format_participant_usage_line(p, usage["participants"][p], is_inflight))
 
     if active_blocks:
         blk_summary = "; ".join(f"#{b['seq']}({b['speaker']}): {b['reason']}" for b in active_blocks)
@@ -467,6 +481,7 @@ def build_readonly_status(
         "configured_participants": list(configured),
         "active_participants": active,
         "title": state["title"],
+        "mode": state.get("mode"),
         "phase": state["phase"],
         "status": state["status"],
         "profile": prof,

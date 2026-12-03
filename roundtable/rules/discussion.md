@@ -1,9 +1,8 @@
 # Discussion & Dynamic Turn Rules
 
 ## Roles
-- **Host (AGY, Codex, or Claude)**. Interactive session started by the user. Manages CLI invocations, turn scheduling, permissions, state persistence, and pause/resume. The host participates in discussion and has equal eligibility for implementation and independent review.
-- **Moderator (AGY, Codex, or Claude)**: Designated at session start. Synthesizes issues, evaluates progress, records `DECISION` with dissents, and renders final judgment.
-- **Participants**. The two or three CLIs selected at init. Propose options, challenge assumptions, ask targeted questions, and back factual claims with code paths, tests, or `#seq` transcript references.
+- **Host / Moderator (AGY, Codex, or Claude)**: Interactive session started by the user. Acts as the orchestrator and moderator (`speaker: "moderator"` / `"host"`): manages sub-CLI invocations, permissions, state persistence, stall checks, `DECISION` recording, `REQUEST_TOOL` mediation, host test execution, and pause/resume. The host is never invoked as a sub-CLI and does not directly implement or review repository changes.
+- **Participants**: The two or three sub-CLIs selected at init (each runs as an isolated non-interactive sub-CLI, including a sub-CLI matching the host CLI). Propose options, challenge assumptions, ask targeted questions, back factual claims with code paths, tests, or `#seq` transcript references, and serve as single-writer implementer or independent reviewer.
 
 ## Speech Act Types
 | Type | Meaning |
@@ -34,7 +33,7 @@ Duplicate queue items are deduplicated by `(speaker, kind, ref_seq)`. The queue 
 
 ## Profiles, Approval-Based Degrade & Operational Limits
 - Session profiles (`--profile fast|balanced|deep`) persist resolved call/time/revision budgets and exploration guidance in `state.json` (overrideable by explicit flags).
-- Report the exact sub-CLI failure to the user first. With explicit user approval, `roundtable degrade <ID> --drop <cli> --reason "<ERR>" --user-approved` can drop a sub-CLI if two active participants, the host, and the moderator all remain. `roundtable restore` re-enables a degraded participant. In a two-participant meeting, restore CLI access and use `roundtable resume <ID>` after an auth, quota, or CLI availability pause.
+- Report the exact sub-CLI failure to the user first. With explicit user approval, `roundtable degrade <ID> --drop <cli> --reason "<ERR>" --user-approved` can drop any failed sub-CLI participant if at least two active participants remain. `roundtable restore` re-enables a degraded participant. In a two-participant meeting, restore CLI access and use `roundtable resume <ID>` after an auth, quota, or CLI availability pause.
 - Default (`balanced`) limits: total calls `36` (discussion `18`), moderator checks `10`, stall threshold `3`, session active time `45 min` (`2700s`), per-call timeout `8 min` (`480s`), read-only transient retry `1`.
 - An 80% warning is emitted once per numeric limit. When total budget/time is exhausted, no further model calls are started; host reports saved state directly.
-- `--count-call` counts a recorded host turn toward call limits. Token budgets apply to reported sub-CLI usage before the next call. `strict` blocks subsequent calls after any unmeasured call. Host conversation tokens are unmeasured.
+- Token budgets apply uniformly to all configured sub-CLI participants before the next call. `strict` blocks subsequent calls after any unmeasured call.

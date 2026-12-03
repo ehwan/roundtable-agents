@@ -371,7 +371,7 @@ class BackwardCompatibilityTests(HermeticUnitTestCase):
         def record(summary: str) -> int:
             return self._launcher_json(
                 launcher, repo, "record", sid, "--speaker", "agy", "--role", "participant",
-                "--type", "PROPOSE", "--summary", summary, "--content", "Check v2 continuity", "--count-call",
+                "--type", "PROPOSE", "--summary", summary, "--content", "Check v2 continuity",
             )["entry"]["seq"]
 
         legacy_entries = transcript()
@@ -501,7 +501,10 @@ class BackwardCompatibilityTests(HermeticUnitTestCase):
         self.assertTrue(expected)
         with mock.patch("roundtable_rt.engine_step.read_json", side_effect=AssertionError("Unexpected state reread")):
             proposal = step_session(session_id)
-        self.assertIn(f"--snapshot-id {expected}", proposal["suggested_command"])
+        self.assertEqual(
+            proposal["suggested_command"],
+            f"roundtable invoke {session_id} --participant codex --role reviewer --mode read-only",
+        )
 
     def test_migration_chain_and_backup_before_write(self) -> None:
         sid, _ = self._stage_golden_v2_session()
@@ -545,7 +548,6 @@ class BackwardCompatibilityTests(HermeticUnitTestCase):
                 "requested_action": None,
                 "knowledge_updates": [],
                 "review": None,
-                "decision": None,
                 "unexpected_future_field": 123,
             }
         )
@@ -1114,7 +1116,6 @@ class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):
             "requested_action": None,
             "knowledge_updates": [],
             "review": None,
-            "decision": None,
         }
         make_executable_script(
             self.fake_bin / "agy",

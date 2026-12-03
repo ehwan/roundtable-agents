@@ -89,15 +89,15 @@ Use the Roundtable user config to pass environment variables to individual CLI p
 
 ## Hosts and Roles
 
-Choose which CLI to open as the interactive host. The host participates in discussion and launches the other configured CLIs.
+Choose which CLI to open as the interactive host. The host acts as the **orchestrator and moderator**, while all configured participants (`agy`, `codex`, `claude`) run as isolated sub-CLIs with their own `[models]`/`[effort]` settings, sandboxes, and token accounting.
 
-| Interactive host | Available meeting rosters | Invoke |
+| Interactive host | Available sub-CLI rosters | Invoke |
 | --- | --- | --- |
-| Antigravity (`agy`) | Antigravity, Codex, and Claude, or any two including Antigravity | `/roundtable`. Run `/skills reload` or start a new conversation if the skill is missing. |
-| Codex (`codex`) | Antigravity, Codex, and Claude, or any two including Codex | `$roundtable`. Restart Codex if the skill is missing. Include `$roundtable` again when replying to an approval prompt so Codex keeps the skill active across turns. |
-| Claude Code (`claude`) | Antigravity, Codex, and Claude, or any two including Claude | `/roundtable`. Open a new session and check project trust if the skill is missing. |
+| Antigravity (`agy`) | All three (`agy,codex,claude`), or any two | `/roundtable`. Run `/skills reload` or start a new conversation if the skill is missing. |
+| Codex (`codex`) | All three (`agy,codex,claude`), or any two | `$roundtable`. Restart Codex if the skill is missing. Include `$roundtable` again when replying to an approval prompt so Codex keeps the skill active across turns. |
+| Claude Code (`claude`) | All three (`agy,codex,claude`), or any two | `/roundtable`. Open a new session and check project trust if the skill is missing. |
 
-Every seated agent can host, participate as a sub-CLI, moderate, implement, or review. The moderator defaults to the host and can be assigned to another participant. Each change gets one writer and a different reviewer.
+The host moderates the meeting, mediates tools/tests, and records decisions. Any configured sub-CLI participant can discuss, implement, or independently review, and each change gets one writer and a different reviewer.
 
 ## How It Works
 

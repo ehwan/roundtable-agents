@@ -143,7 +143,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         name="host",
         value_type="str",
         default=DEFAULT_HOST,
-        description="Default interactive host CLI (agy, codex, or claude).",
+        description="Default interactive host CLI (orchestrator and moderator; agy, codex, or claude).",
         repo_policy="trusted_only",
         choices=PARTICIPANTS,
         example="agy",
@@ -156,23 +156,12 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         value_type="str_list",
         default=None,
         description=(
-            "Default meeting participant roster (at least 2 of agy, codex, claude). "
+            "Default sub-CLI meeting participant roster (at least 2 of agy, codex, claude). "
             "Unset defaults to [agy, codex, claude]."
         ),
         repo_policy="trusted_only",
         choices=PARTICIPANTS,
         example=["agy", "codex", "claude"],
-    ),
-    ConfigOption(
-        key="defaults.moderator",
-        section="defaults",
-        name="moderator",
-        value_type="str",
-        default=None,
-        description="Default moderator participant. Unset defaults to the session host.",
-        repo_policy="trusted_only",
-        choices=PARTICIPANTS,
-        example="agy",
     ),
     ConfigOption(
         key="defaults.mode",
@@ -1383,14 +1372,11 @@ def validate_config_dict(
 
     host = normalized.get("defaults.host")
     parts = normalized.get("defaults.participants")
-    mod = normalized.get("defaults.moderator")
-    if parts is not None and host is not None:
+    if parts is not None:
         try:
             resolve_participants(host, ",".join(parts))
         except ValueError as exc:
             errors.append(f"defaults.participants: {exc}")
-    if mod is not None and parts is not None and mod not in parts:
-        errors.append(f"defaults.moderator: {mod!r} is not in defaults.participants")
 
     return normalized, errors
 

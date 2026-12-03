@@ -161,9 +161,14 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         s = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "A02", "--agenda", "Check hierarchy"])
         sid = s["session_id"]
 
-        # Calling agy via invoke.sh must fail
-        rc, _, _ = self._run(self.invoke_sh, [sid, "--participant", "agy"], expect_ok=False)
+        # Invoking a sub-CLI with --role moderator must fail (moderator is always the interactive host)
+        rc, _, _ = self._run(self.invoke_sh, [sid, "--participant", "agy", "--role", "moderator"], expect_ok=False)
         self.assertNotEqual(rc, 0)
+
+        # Invoking participant agy (even when host == agy) succeeds as a sub-CLI
+        self._set_script("agy", [{"session_id": "agy-sub-1", "speech_act": {"summary": "agy sub-cli turn"}}])
+        agy_res = self._json(self.invoke_sh, [sid, "--participant", "agy", "--role", "participant"])
+        self.assertTrue(agy_res["ok"])
 
         # Sub-CLI attempting recursive invoke.sh must be blocked by ROUNDTABLE_SUBCLI=1
         self._set_script(
@@ -187,9 +192,9 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertNotEqual(rec_log["rc"], 0)
         self.assertIn("RECURSIVE_INVOCATION_FORBIDDEN", rec_log["stderr"])
 
-        # REQUEST_TOOL queued for AGY host adjudication
+        # REQUEST_TOOL queued for interactive host adjudication
         nxt = self._json(self.meeting_sh, ["next-turn", sid])
-        self.assertEqual(nxt["next_speaker"], "agy")
+        self.assertEqual(nxt["next_speaker"], "host")
         self.assertEqual(nxt["role"], "host")
 
     # A03: 3x resume across new processes, interleaved other meeting, delta-only + 32KiB split cursor rule
@@ -321,7 +326,6 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 "Ask codex",
                 "--content",
                 "What about edge case X?",
-                "--count-call",
             ],
         )
         nxt1 = self._json(self.meeting_sh, ["next-turn", sid])
@@ -384,8 +388,6 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             [
                 "decide",
                 sid,
-                "--by",
-                "agy",
                 "--decision-id",
                 "D-1",
                 "--chosen",
@@ -411,7 +413,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         # Unblock -> now entering implement succeeds!
         self._json(
             self.meeting_sh,
-            ["unblock", sid, "--block-seq", str(blk_seq), "--by", "agy", "--reason", "Auth guard added to D-1"],
+            ["unblock", sid, "--block-seq", str(blk_seq), "--by", "moderator", "--reason", "Auth guard added to D-1"],
         )
         ph = self._json(self.meeting_sh, ["phase", sid, "implement", "--user-approved"])
         self.assertEqual(ph["new_phase"], "implement")
@@ -431,8 +433,6 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 [
                     "decide",
                     sid,
-                    "--by",
-                    "agy",
                     "--decision-id",
                     "D-1",
                     "--chosen",
@@ -563,8 +563,6 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             [
                 "decide",
                 sid,
-                "--by",
-                "agy",
                 "--decision-id",
                 "D-1",
                 "--chosen",
@@ -820,8 +818,6 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             [
                 "decide",
                 sid,
-                "--by",
-                "agy",
                 "--decision-id",
                 "D-BAD",
                 "--chosen",
@@ -846,8 +842,6 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             [
                 "decide",
                 sid,
-                "--by",
-                "agy",
                 "--decision-id",
                 "D-1",
                 "--chosen",
@@ -933,8 +927,6 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             [
                 "decide",
                 sid,
-                "--by",
-                "agy",
                 "--decision-id",
                 "D-SEC",
                 "--chosen",
@@ -1034,7 +1026,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         for i in range(3):
             chk = self._json(
                 self.meeting_sh,
-                ["moderator-check", sid, "--by", "agy", "--made-progress", "false", "--evidence", f"repeat {i}"],
+                ["moderator-check", sid, "--made-progress", "false", "--evidence", f"repeat {i}"],
             )
         self.assertTrue(chk["stalled"])
         self.assertEqual(chk["no_progress_streak"], 3)
@@ -1046,7 +1038,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertIn("DISCUSSION_STALLED", r_blk["error_message"])
         self.assertEqual(len(self._get_calls("codex")), 0)
 
-        # Separate run hitting max_total_calls -> refuses even a summary/moderator call
+        # Separate run hitting max_total_calls -> refuses further sub-CLI calls
         s2 = self._json(
             self.meeting_sh,
             ["init", "--repo", str(repo), "--title", "A13-Cap", "--agenda", "Cap", "--max-total-calls", "1"],
@@ -1054,7 +1046,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         sid2 = s2["session_id"]
         self._set_script("codex", [{}])
         self._json(self.invoke_sh, [sid2, "--participant", "codex"])
-        r2 = self._json(self.invoke_sh, [sid2, "--participant", "codex", "--role", "moderator"], expect_ok=False)
+        r2 = self._json(self.invoke_sh, [sid2, "--participant", "codex", "--role", "participant"], expect_ok=False)
         self.assertTrue(r2["blocked_by_budget"])
         self.assertIn("MAX_TOTAL_CALLS_REACHED", r2["error_message"])
         self.assertEqual(len(self._get_calls("codex")), 1)
@@ -1501,8 +1493,6 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             [
                 "decide",
                 sid,
-                "--by",
-                "agy",
                 "--decision-id",
                 "D-KR",
                 "--chosen",
@@ -1561,7 +1551,6 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             "requested_action": None,
             "knowledge_updates": [],
             "review": None,
-            "decision": None,
         }
         ok_extra, errs_extra = validate_speech_act(dict(valid_full, extra_field=123))
         self.assertFalse(ok_extra)
@@ -1681,8 +1670,6 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             [
                 "decide",
                 sid_sym,
-                "--by",
-                "agy",
                 "--decision-id",
                 "D-SYM",
                 "--chosen",
@@ -1895,7 +1882,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self._json(
             self.meeting_sh,
             [
-                "decide", sid_b, "--by", "agy", "--decision-id", "D-B",
+                "decide", sid_b, "--decision-id", "D-B",
                 "--chosen", "edit", "--rationale", "test", "--scope", "src/",
                 "--implementer", "agy", "--reviewer", "claude", "--allowed-path", "src/",
             ],
@@ -1921,7 +1908,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         rc_bad_dec, _, err_bad_dec = self._run(
             self.meeting_sh,
             [
-                "decide", sid_b, "--by", "agy", "--decision-id", "D-BADRULE",
+                "decide", sid_b, "--decision-id", "D-BADRULE",
                 "--chosen", "bad", "--rationale", "bad", "--scope", "src/",
                 "--implementer", "codex", "--reviewer", "claude", "--allowed-path", "   ",
             ],
@@ -1935,7 +1922,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self._json(
             self.meeting_sh,
             [
-                "decide", sid_w, "--by", "agy", "--decision-id", "D-W",
+                "decide", sid_w, "--decision-id", "D-W",
                 "--chosen", "w", "--rationale", "w", "--scope", "*",
                 "--implementer", "codex", "--reviewer", "claude", "--allowed-path", "*",
             ],
@@ -1971,7 +1958,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self._json(
             self.meeting_sh,
             [
-                "decide", sid, "--by", "agy", "--decision-id", "D-WT",
+                "decide", sid, "--decision-id", "D-WT",
                 "--chosen", "Add sub", "--rationale", "Isolated in external worktree", "--scope", "src/",
                 "--implementer", "codex", "--reviewer", "claude", "--allowed-path", "src/",
             ],
@@ -2044,7 +2031,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self._json(
             self.meeting_sh,
             [
-                "decide", sid, "--by", "agy", "--decision-id", "D-B2",
+                "decide", sid, "--decision-id", "D-B2",
                 "--chosen", "Edit", "--rationale", "Test", "--scope", "src/",
                 "--implementer", "agy", "--reviewer", "claude", "--allowed-path", "src/",
             ],
@@ -2139,7 +2126,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         rc_dec, _, err_dec = self._run(
             self.meeting_sh,
             [
-                "decide", sid, "--by", "agy", "--decision-id", "D-DEG",
+                "decide", sid, "--decision-id", "D-DEG",
                 "--chosen", "x", "--rationale", "y", "--scope", "src/",
                 "--implementer", "codex", "--reviewer", "claude",
             ],
@@ -2156,7 +2143,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self._set_script("codex", [{"session_id": "cx-2w", "speech_act": {"type": "CONSENSUS", "summary": "ready", "content": "ready"}}])
         self._json(self.invoke_sh, [sid, "--participant", "codex"])
         nxt = self._json(self.meeting_sh, ["next-turn", sid])
-        self.assertEqual(nxt["next_speaker"], "agy")
+        self.assertEqual(nxt["next_speaker"], "moderator")
         self.assertEqual(nxt["role"], "moderator")
 
         # Restore claude
@@ -2328,11 +2315,12 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             "--host", "agy", "--participants", "agy,codex", "--max-total-calls", "5",
             "--max-discussion-calls", "5", "--token-budget", "codex:1000:strict",
         ])["session_id"]
-        for attempt in range(3):
-            self._json(self.meeting_sh, [
-                "record", sid, "--speaker", "agy", "--role", "participant", "--type", "PROPOSE",
-                "--summary", f"Discussion point {attempt + 1}", "--content", "Check launch", "--count-call",
-            ])
+        self._set_script("agy", [
+            {"speech_act": {"summary": f"Discussion point {attempt + 1}", "content": "Check launch"}}
+            for attempt in range(3)
+        ])
+        for _ in range(3):
+            self._json(self.invoke_sh, [sid, "--participant", "agy", "--role", "participant"])
         state_path = self.state_dir / "sessions" / sid / "state.json"
         baseline = json.loads(state_path.read_text(encoding="utf-8"))
         self.assertEqual(baseline["usage"]["total_calls_attempted"], 3)
@@ -2418,9 +2406,9 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             ("codex", "agy", "agy,codex"),
             ("claude", "agy", "agy,claude"),
         ):
-            for host_implements in (True, False):
-                with self.subTest(host=host, sub_cli=sub_cli, host_implements=host_implements):
-                    repo = _init_git_repo(self.tmp / f"{host}-{sub_cli}-{host_implements}")
+            for host_cli_implements in (True, False):
+                with self.subTest(host=host, sub_cli=sub_cli, host_cli_implements=host_cli_implements):
+                    repo = _init_git_repo(self.tmp / f"{host}-{sub_cli}-{host_cli_implements}")
                     expected_roster = selection.split(",")
                     meeting = self._json(self.meeting_sh, [
                         "init", "--repo", str(repo), "--title", "Host lifecycle", "--agenda", "Test host roles",
@@ -2429,17 +2417,15 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                     sid = meeting["session_id"]
                     state_path = self.state_dir / "sessions" / sid / "state.json"
                     self.assertEqual(meeting["host"], host)
-                    self.assertEqual(meeting["moderator"], host)
+                    self.assertEqual(meeting["moderator"], "moderator")
                     self.assertEqual(meeting["configured_participants"], expected_roster)
                     self.assertEqual(json.loads(state_path.read_text())["host_conversation_id"], "interactive-session")
 
-                    recorded = self._json(self.meeting_sh, [
-                        "record", sid, "--speaker", host, "--role", "participant", "--type", "QUESTION",
-                        "--target", sub_cli, "--summary", "Check", "--content", "Check this", "--count-call",
-                    ])
-                    self.assertEqual(
-                        json.loads(state_path.read_text())["participants"][host]["cursor"], recorded["entry"]["seq"]
-                    )
+                    self._set_script(host, [{"speech_act": {
+                        "type": "QUESTION", "target": sub_cli, "summary": "Check", "content": "Check this",
+                    }}])
+                    first_inv = self._json(self.invoke_sh, [sid, "--participant", host, "--role", "participant"])
+                    self.assertTrue(first_inv["ok"])
                     self.assertEqual(self._json(self.meeting_sh, ["next-turn", sid])["next_speaker"], sub_cli)
                     self._set_script(sub_cli, [{"speech_act": {
                         "type": "REQUEST_TOOL", "target": "moderator", "requested_action": "Inspect test result",
@@ -2448,29 +2434,28 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                     self.assertTrue(step["executed"])
                     self.assertEqual(step["invocation"]["participant"], sub_cli)
                     self.assertEqual(step["executed_turn"], {"speaker": sub_cli, "role": "participant", "mode": "read-only"})
-                    self.assertEqual(step["next_turn"]["next_speaker"], host)
+                    self.assertEqual(step["next_turn"]["next_speaker"], "host")
                     self.assertEqual(step["next_turn"]["role"], "host")
-                    self.assertIn(f" --speaker {host} ", step["suggested_command"])
+                    self.assertIn(" --speaker host ", step["suggested_command"])
                     prompt = Path(self._get_calls(sub_cli)[0]["prompt_file"]).read_text()
                     self.assertIn(f"HOST: {host} | ACTIVE PARTICIPANTS: {selection}", prompt)
 
                     host_step = self._json(self.meeting_sh, ["step", sid, "--execute"])
                     self.assertFalse(host_step["executed"])
-                    self.assertIn(f" --speaker {host} ", host_step["suggested_command"])
+                    self.assertIn(" --speaker host ", host_step["suggested_command"])
                     status = self._json(self.status_sh, [sid, "--json"])
                     self.assertEqual(status["host"], host)
                     self.assertEqual(status["active_participants"], expected_roster)
                     self.assertEqual(set(status["usage"]["participants"]), set(expected_roster))
-                    label = {"agy": "AGY", "codex": "Codex", "claude": "Claude"}
-                    host_usage = f"{label[host]} 회의 토큰 미측정"
-                    sub_usage = f"{label[sub_cli]} 토큰 미측정"
-                    self.assertEqual(status["usage"]["participants"][host]["tokens"]["scope_note"], host_usage)
+                    for participant in expected_roster:
+                        self.assertEqual(
+                            status["usage"]["participants"][participant]["tokens"]["scope_note"], "CLI 보고값 기준"
+                        )
                     self.assertEqual(status["usage"]["participants"][host]["attempts"], 1)
-                    self.assertLess(status["formatted"].index(sub_usage), status["formatted"].index(host_usage))
 
-                    implementer, reviewer = (host, sub_cli) if host_implements else (sub_cli, host)
+                    implementer, reviewer = (host, sub_cli) if host_cli_implements else (sub_cli, host)
                     self._json(self.meeting_sh, [
-                        "decide", sid, "--by", host, "--decision-id", "D-HOST",
+                        "decide", sid, "--decision-id", "D-HOST",
                         "--chosen", "Edit", "--rationale", "Test", "--scope", "src/",
                         "--implementer", implementer, "--reviewer", reviewer, "--allowed-path", "src/",
                     ])
@@ -2485,17 +2470,11 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                     self.assertEqual(approval["meta"]["attested_by"], "host_flag")
 
                     changed = "def add(a, b):\n    return b + a\n"
-                    if host_implements:
-                        step = self._json(self.meeting_sh, ["step", sid, "--execute"])
-                        self.assertFalse(step["executed"])
-                        self.assertEqual(step["suggested_command"], f"roundtable snapshot {sid} --kind post_impl")
-                        (work_root / "src/app.py").write_text(changed)
-                        self._json(self.meeting_sh, ["snapshot", sid, "--kind", "post_impl"])
-                    else:
-                        self._set_script(sub_cli, [{"write_files": {"src/app.py": changed}}])
-                        step = self._json(self.meeting_sh, ["step", sid, "--execute"])
-                        self.assertTrue(step["invocation"]["ok"])
-                        self.assertEqual(self._get_calls(sub_cli)[0]["cwd"], str(work_root))
+                    self._set_script(implementer, [{"write_files": {"src/app.py": changed}}])
+                    step = self._json(self.meeting_sh, ["step", sid, "--execute"])
+                    self.assertTrue(step["executed"])
+                    self.assertTrue(step["invocation"]["ok"])
+                    self.assertEqual(step["executed_turn"], {"speaker": implementer, "role": "implementer", "mode": "write"})
                     self.assertEqual((work_root / "src/app.py").read_text(), changed)
                     self.assertEqual((repo / "src/app.py").read_text(), changed)
 
@@ -2506,23 +2485,14 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                     step = self._json(self.meeting_sh, ["step", sid])
                     self.assertEqual(step["next_turn"]["next_speaker"], reviewer)
                     snap = observed["snapshot_id"]
-                    if host_implements:
-                        self._set_script(sub_cli, [{"speech_act": {"review": {
-                            "verdict": "APPROVE", "snapshot_id": snap, "severity": "none",
-                            "unverified_scope": [], "findings": [],
-                        }}}])
-                        step = self._json(self.meeting_sh, ["step", sid, "--execute"])
-                        self.assertTrue(step["invocation"]["ok"])
-                    else:
-                        step = self._json(self.meeting_sh, ["step", sid, "--execute"])
-                        self.assertFalse(step["executed"])
-                        self.assertIn(f"record-review {sid} --reviewer {host} ", step["suggested_command"])
-                        self.assertIn("--verdict <VERDICT>", step["suggested_command"])
-                        self.assertIn(f"--snapshot-id {snap}", step["suggested_command"])
-                        self._json(self.meeting_sh, [
-                            "record-review", sid, "--reviewer", host, "--verdict", "APPROVE",
-                            "--snapshot-id", snap, "--severity", "none", "--summary", "Approved", "--content", "Checked",
-                        ])
+                    self._set_script(reviewer, [{"speech_act": {"review": {
+                        "verdict": "APPROVE", "snapshot_id": snap, "severity": "none",
+                        "unverified_scope": [], "findings": [],
+                    }}}])
+                    step = self._json(self.meeting_sh, ["step", sid, "--execute"])
+                    self.assertTrue(step["executed"])
+                    self.assertTrue(step["invocation"]["ok"])
+                    self.assertEqual(step["executed_turn"], {"speaker": reviewer, "role": "reviewer", "mode": "read-only"})
                     state = json.loads(state_path.read_text())
                     self.assertEqual(state["review"]["reviewer"], reviewer)
                     self.assertEqual(state["review"]["approved_snapshot_id"], snap)
@@ -2536,6 +2506,8 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         for host, selection in (
             ("agy", "agy,codex"),
             ("agy", "agy,claude"),
+            ("agy", "codex,claude"),
+            ("codex", "agy,claude"),
             ("codex", "agy,codex"),
             ("claude", "agy,claude"),
             ("claude", "codex,claude"),
@@ -2543,7 +2515,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             with self.subTest(host=host, participants=selection):
                 meeting = self._json(self.meeting_sh, [*init, "--host", host, "--participants", selection])
                 participants = selection.split(",")
-                sub_cli = next(p for p in participants if p != host)
+                sub_cli = participants[0]
                 sid = meeting["session_id"]
                 status = self._json(self.status_sh, [sid, "--json"])
                 self.assertEqual(status["configured_participants"], participants)
@@ -2598,39 +2570,54 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertEqual(rebound["host_conversation_id"], "other-chat")
         self.assertNotIn("agy_conversation_id", rebound)
         status = self._json(self.status_sh, [sid, "--json"])
-        self.assertIn("AGY 회의 토큰 미측정", status["formatted"])
-        step = self._json(self.meeting_sh, ["step", sid, "--execute"])
+        self.assertIn("AGY 토큰 미측정", status["formatted"])
+        step = self._json(self.meeting_sh, ["step", sid])
         self.assertFalse(step["executed"])
-        self.assertIn(" --speaker agy ", step["suggested_command"])
+        self.assertEqual(
+            step["suggested_command"],
+            f"roundtable invoke {sid} --participant agy --role participant --mode read-only",
+        )
 
     def test_session_roster_rejects_invalid_roles_and_invocations(self) -> None:
         repo = _init_git_repo(self.tmp / "roster-rejections")
         init = ["init", "--repo", str(repo), "--title", "Roster", "--agenda", "Reject invalid participants"]
-        # All three hosts default to 3-way rosters and allow 2-way rosters including AGY
+        # All three hosts default to 3-way sub-CLI rosters and allow any 2-way roster (even without the host CLI)
         for host in ("agy", "codex", "claude"):
             default_m = self._json(self.meeting_sh, [*init, "--host", host])
             self.assertEqual(default_m["configured_participants"], ["agy", "codex", "claude"])
-        self.assertEqual(
-            self._json(self.meeting_sh, [*init, "--host", "codex", "--participants", "agy,codex"])["configured_participants"],
-            ["agy", "codex"],
-        )
+            self.assertEqual(default_m["moderator"], "moderator")
+        for host, selection, expected in (
+            ("agy", "codex,claude", ["codex", "claude"]),
+            ("codex", "agy,claude", ["agy", "claude"]),
+            ("codex", "agy,codex", ["agy", "codex"]),
+        ):
+            res_m = self._json(self.meeting_sh, [*init, "--host", host, "--participants", selection])
+            self.assertEqual(res_m["configured_participants"], expected)
+        # Token budgets apply uniformly to all configured sub-CLI participants, including the one matching host
+        for flags in (
+            ["--host", "codex", "--token-budget", "codex:50000:strict"],
+            ["--host", "claude", "--token-budget", "claude:50000"],
+            ["--token-budget", "agy:50000"],
+        ):
+            self.assertEqual(self._json(self.meeting_sh, [*init, *flags])["status"], "active")
 
         for flags, error in (
             (["--participants", "agy"], "MIN_PARTICIPANTS_REQUIRED"),
-            (["--participants", "codex,claude"], "PARTICIPANT_NOT_IN_SESSION"),
-            (["--host", "codex", "--participants", "agy,claude"], "PARTICIPANT_NOT_IN_SESSION"),
             (["--participants", "agy,codex,codex"], "DUPLICATE_PARTICIPANT"),
             (["--participants", "agy,codex,"], "PARTICIPANT_NOT_IN_SESSION"),
-            (["--participants", "agy,codex", "--moderator", "claude"], "PARTICIPANT_NOT_IN_SESSION"),
             (["--participants", "agy,codex", "--reviewer", "claude"], "PARTICIPANT_NOT_IN_SESSION"),
             (["--participants", "agy,codex", "--token-budget", "claude:50000"], "PARTICIPANT_NOT_IN_SESSION"),
-            (["--host", "codex", "--token-budget", "codex:50000:strict"], "UNMEASURED_HOST_BUDGET"),
-            (["--host", "claude", "--token-budget", "claude:50000"], "UNMEASURED_HOST_BUDGET"),
-            (["--token-budget", "agy:50000"], "UNMEASURED_HOST_BUDGET"),
         ):
             with self.subTest(init_flags=flags):
                 result = self._json(self.meeting_sh, [*init, *flags], expect_ok=False)
                 self.assertIn(error, result["error"])
+
+        # Removed --moderator flag is rejected by argparse
+        rc_mod, _, err_mod = self._run(
+            self.meeting_sh, [*init, "--participants", "agy,codex", "--moderator", "claude"], expect_ok=False
+        )
+        self.assertEqual(rc_mod, 2)
+        self.assertIn("unrecognized arguments: --moderator", err_mod)
 
         sid = self._json(self.meeting_sh, [*init, "--participants", "agy,codex"])["session_id"]
         other = self._json(
@@ -2651,25 +2638,28 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             (self.meeting_sh, [*record, "--speaker", "claude"], "PARTICIPANT_NOT_IN_SESSION"),
             (self.meeting_sh, [*record, "--speaker", "agy", "--target", "claude"], "PARTICIPANT_NOT_IN_SESSION"),
             (self.meeting_sh, review, "PARTICIPANT_NOT_IN_SESSION"),
-            (self.meeting_sh, [*decide, "--by", "claude"], "PARTICIPANT_NOT_IN_SESSION"),
-            (self.meeting_sh, [*decide, "--by", "agy", "--implementer", "claude"], "PARTICIPANT_NOT_IN_SESSION"),
-            (self.meeting_sh, [*decide, "--by", "agy", "--reviewer", "claude"], "PARTICIPANT_NOT_IN_SESSION"),
+            (self.meeting_sh, [*decide, "--implementer", "claude"], "PARTICIPANT_NOT_IN_SESSION"),
+            (self.meeting_sh, [*decide, "--reviewer", "claude"], "PARTICIPANT_NOT_IN_SESSION"),
             (self.invoke_sh, [sid, "--participant", "claude"], "PARTICIPANT_NOT_IN_SESSION"),
             (self.invoke_sh, [sid, "--participant", "claude", "--dry-run"], "PARTICIPANT_NOT_IN_SESSION"),
             (self.invoke_sh, [other, "--participant", "agy"], "PARTICIPANT_NOT_IN_SESSION"),
-            (self.invoke_sh, [other, "--participant", "codex"], "CANNOT_INVOKE_HOST"),
-            (self.invoke_sh, [other, "--participant", "codex", "--dry-run"], "CANNOT_INVOKE_HOST"),
-            (self.meeting_sh, ["replace-session", other, "--participant", "codex", "--reason", "x"], "CANNOT_REPLACE_HOST"),
             (self.meeting_sh, ["replace-session", sid, "--participant", "claude", "--reason", "x"], "PARTICIPANT_NOT_IN_SESSION"),
             (self.meeting_sh, ["restore", sid, "--participant", "claude"], "PARTICIPANT_NOT_IN_SESSION"),
-            (self.meeting_sh, ["restore", other, "--participant", "codex"], "CANNOT_RESTORE_HOST"),
-            (self.meeting_sh, ["degrade", other, "--drop", "codex", "--reason", "x", "--user-approved"], "CANNOT_DEGRADE_HOST"),
+            (self.meeting_sh, ["restore", other, "--participant", "codex"], "NOT_DEGRADED"),
+            (self.meeting_sh, ["degrade", other, "--drop", "codex", "--reason", "x", "--user-approved"], "MIN_PARTICIPANTS_REQUIRED"),
             (self.meeting_sh, ["degrade", other, "--drop", "claude", "--reason", "x", "--user-approved"], "MIN_PARTICIPANTS_REQUIRED"),
             (self.meeting_sh, ["resume", other, "--host", "claude", "--force-rebind"], "HOST_IMMUTABLE"),
         ):
             with self.subTest(command=flags):
                 result = self._json(script, flags, expect_ok=False)
                 self.assertIn(error, result["error"])
+
+        # Sub-CLI matching host can be dry-run invoked and replaced cleanly
+        self.assertTrue(self._json(self.invoke_sh, [other, "--participant", "codex", "--dry-run"])["ok"])
+        self.assertEqual(
+            self._json(self.meeting_sh, ["replace-session", other, "--participant", "codex", "--reason", "x"])["new_generation"],
+            2,
+        )
 
         resumed = self._json(self.meeting_sh, [
             "resume", other, "--host", "codex", "--host-conversation", "reopened", "--force-rebind",
@@ -2679,43 +2669,41 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertEqual(self._get_calls("codex"), [])
 
         three = self._json(self.meeting_sh, init)["session_id"]
-        self._json(self.meeting_sh, ["degrade", three, "--drop", "codex", "--reason", "x", "--user-approved"])
+        self._json(self.meeting_sh, ["degrade", three, "--drop", "agy", "--reason", "x", "--user-approved"])
         for flags in ([], ["--dry-run"]):
-            result = self._json(self.invoke_sh, [three, "--participant", "codex", *flags], expect_ok=False)
+            result = self._json(self.invoke_sh, [three, "--participant", "agy", *flags], expect_ok=False)
             self.assertIn("PARTICIPANT_NOT_IN_SESSION", result["error"])
-        self._json(self.meeting_sh, ["restore", three, "--participant", "codex"])
-        self.assertTrue(self._json(self.invoke_sh, [three, "--participant", "codex", "--dry-run"])["ok"])
+        self._json(self.meeting_sh, ["restore", three, "--participant", "agy"])
+        self.assertTrue(self._json(self.invoke_sh, [three, "--participant", "agy", "--dry-run"])["ok"])
 
     def test_sub_cli_response_uses_roster_and_tool_request_uses_host(self) -> None:
         repo = _init_git_repo(self.tmp / "response-roster")
         meeting = self._json(self.meeting_sh, [
             "init", "--repo", str(repo), "--title", "Responses", "--agenda", "Verify roster",
-            "--host", "codex", "--participants", "codex,claude", "--moderator", "claude",
+            "--host", "codex", "--participants", "codex,claude",
         ])
         sid = meeting["session_id"]
-        self.assertEqual(meeting["moderator"], "claude")
-        invalid_decision = {
-            "decision_id": "D-BAD", "chosen_option": "Edit", "rationale": "Test", "residual_risks": [],
-            "dissents": [], "scope": "src/", "allowed_paths": ["src/"], "acceptance_criteria": [],
-            "implementer": "agy", "reviewer": "codex", "made_progress": True, "progress_evidence": "New evidence",
-        }
+        self.assertEqual(meeting["moderator"], "moderator")
         self._set_script("claude", [
             {"speech_act": {"type": "QUESTION", "target": "agy", "reply_to": 1}},
-            {"speech_act": {"type": "DECISION", "decision": invalid_decision}},
+            {"speech_act": {"type": "DECISION"}},
             {"speech_act": {"type": "REQUEST_TOOL", "target": "moderator", "requested_action": "Run a test"}},
         ])
-        for field in ("target", "implementer"):
-            result = self._json(self.invoke_sh, [sid, "--participant", "claude", "--role", "moderator"], expect_ok=False)
-            self.assertEqual(result["error_type"], "POLICY_VALIDATION_FAILED")
-            self.assertIn(f"PARTICIPANT_NOT_IN_SESSION: {field}", result["error_message"])
+        for expected_type, expected_err in (
+            ("POLICY_VALIDATION_FAILED", "PARTICIPANT_NOT_IN_SESSION: target"),
+            ("SCHEMA_VALIDATION_FAILED", "invalid type: 'DECISION'"),
+        ):
+            result = self._json(self.invoke_sh, [sid, "--participant", "claude", "--role", "participant"], expect_ok=False)
+            self.assertEqual(result["error_type"], expected_type)
+            self.assertIn(expected_err, result["error_message"])
             self.assertEqual(result["cursor"], 0)
             status = self._json(self.status_sh, [sid, "--json"])
             self.assertIsNone(status["active_call"])
             self.assertEqual(status["last_seq"], 1)
-        result = self._json(self.invoke_sh, [sid, "--participant", "claude", "--role", "moderator"])
+        result = self._json(self.invoke_sh, [sid, "--participant", "claude", "--role", "participant"])
         self.assertTrue(result["ok"])
         turn = self._json(self.meeting_sh, ["next-turn", sid])
-        self.assertEqual((turn["next_speaker"], turn["role"]), ("codex", "host"))
+        self.assertEqual((turn["next_speaker"], turn["role"]), ("host", "host"))
 
     def test_run_sub_cli_drops_host_markers_and_preserves_login_environment(self) -> None:
         with mock.patch.object(sys, "path", [str(SKILL_SRC / "scripts"), *sys.path]):
@@ -2874,11 +2862,12 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         codex_home = str(self.tmp / "configured-codex-state")
         assignment = json.dumps(f"CODEX_HOME={codex_home}")
         Path(env["ROUNDTABLE_CONFIG"]).write_text(f"[cli]\ncodex_env = [{assignment}]\n", encoding="utf-8")
-        for host, flags, expected, sub_clis in (
-            ("codex", ["--host", "codex"], {"agy", "codex", "claude"}, {"agy", "claude"}),
-            ("claude", ["--host", "claude", "--participants", "claude,codex"], {"claude", "codex"}, {"codex"}),
-            ("claude", ["--host", "claude", "--participants", "agy,claude"], {"agy", "claude"}, {"agy"}),
-            ("agy", ["--host", "agy", "--participants", "agy,codex"], {"agy", "codex"}, {"codex"}),
+        for host, flags, expected in (
+            ("codex", ["--host", "codex"], {"agy", "codex", "claude"}),
+            ("claude", ["--host", "claude", "--participants", "claude,codex"], {"claude", "codex"}),
+            ("claude", ["--host", "claude", "--participants", "agy,claude"], {"agy", "claude"}),
+            ("agy", ["--host", "agy", "--participants", "agy,codex"], {"agy", "codex"}),
+            ("claude", ["--host", "claude", "--participants", "agy,codex"], {"agy", "codex"}),
         ):
             with self.subTest(host=host, flags=flags):
                 probe_log.write_text("")
@@ -2889,16 +2878,15 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 probes = probe_log.read_text().splitlines()
                 self.assertEqual({line.split()[0] for line in probes}, expected)
                 if "codex" in expected:
-                    expected_home = env["CODEX_HOME"] if host == "codex" else codex_home
-                    self.assertIn(f"codex --version | {expected_home}", probes)
+                    self.assertIn(f"codex --version | {codex_home}", probes)
                 self.assertIn(f"Host / participants: {host} /", stdout)
                 self.assertIn("Roundtable state:", stdout)
-                for sub_cli in sub_clis:
+                for sub_cli in expected:
                     self.assertIn(f"{sub_cli} state", stdout)
                     self.assertIn(f"{sub_cli} smoke passed", stdout)
                 for cli in ("agy", "codex", "claude"):
-                    self.assertEqual(len(self._get_calls(cli)), int(cli in sub_clis))
-                if "agy" not in expected:
+                    self.assertEqual(len(self._get_calls(cli)), int(cli in expected))
+                if "agy" not in expected and host != "agy":
                     self.assertNotIn("agy", stdout)
 
         probe_log.write_text("")
@@ -2910,10 +2898,10 @@ class RoundtableAcceptanceTests(unittest.TestCase):
 
         probe_log.write_text("")
         rc, _, stderr = self._run(
-            verify, ["--host", "claude", "--participants", "agy,codex"], env=env, expect_ok=False,
+            verify, ["--host", "claude", "--participants", "agy"], env=env, expect_ok=False,
         )
         self.assertNotEqual(rc, 0)
-        self.assertIn("PARTICIPANT_NOT_IN_SESSION", stderr)
+        self.assertIn("MIN_PARTICIPANTS_REQUIRED", stderr)
         self.assertEqual(probe_log.read_text(), "")
         rc, _, stderr = self._run(verify, ["--smoke"], env=dict(env, ROUNDTABLE_SUBCLI="1"), expect_ok=False)
         self.assertNotEqual(rc, 0)
@@ -2961,7 +2949,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             verify, ["--host", "agy", "--participants", "agy,codex,claude", "--no-auth"], env=base_env,
         )
         probes = probe_log.read_text().splitlines()
-        self.assertIn("agy --version | claudecode=host-marker | antigravity=host-agy | subcli=", probes)
+        self.assertIn("agy --version | claudecode= | antigravity= | subcli=", probes)
         self.assertIn("codex --version | claudecode= | antigravity= | subcli=", probes)
         self.assertIn("claude --version | claudecode= | antigravity= | subcli=", probes)
         self.assertIn("[WARN] CLAUDE_CODE_SKIP_PROMPT_HISTORY is set", stdout)
