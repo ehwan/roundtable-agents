@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from .adapters import registered_participant_ids
 from .constants import get_skill_dir
 from .platform_compat import private_temp_dir
 
@@ -64,7 +65,35 @@ def load_role_prompt_text(role: str) -> str:
 
 
 def load_schema_text() -> str:
-    return load_data_text("schemas", "speech_act.schema.json")
+    raw = load_data_text("schemas", "speech_act.schema.json")
+    participants = list(registered_participant_ids())
+    expected_target = [*participants, "moderator", "user", None]
+    expected_role_assignee = [*participants, None]
+    parsed = json.loads(raw)
+    props = parsed.get("properties")
+    if not isinstance(props, dict):
+        return raw
+    target_prop = props.get("target")
+    decision_prop = props.get("decision")
+    decision_props = decision_prop.get("properties") if isinstance(decision_prop, dict) else None
+    impl_prop = decision_props.get("implementer") if isinstance(decision_props, dict) else None
+    rev_prop = decision_props.get("reviewer") if isinstance(decision_props, dict) else None
+    if (
+        isinstance(target_prop, dict)
+        and isinstance(impl_prop, dict)
+        and isinstance(rev_prop, dict)
+        and target_prop.get("enum") == expected_target
+        and impl_prop.get("enum") == expected_role_assignee
+        and rev_prop.get("enum") == expected_role_assignee
+    ):
+        return raw
+    if isinstance(target_prop, dict):
+        target_prop["enum"] = expected_target
+    if isinstance(impl_prop, dict):
+        impl_prop["enum"] = expected_role_assignee
+    if isinstance(rev_prop, dict):
+        rev_prop["enum"] = expected_role_assignee
+    return json.dumps(parsed, indent=2) + "\n"
 
 
 def load_manifest() -> dict[str, Any] | None:

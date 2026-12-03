@@ -6,6 +6,7 @@ import json
 import time
 from typing import Any
 
+from .adapters import AGY_ADAPTER, CLAUDE_ADAPTER, CODEX_ADAPTER, get_adapter
 from .constants import DEFAULT_HOST, PARTICIPANTS, PARTICIPANT_LABELS, active_participants, session_host, session_participants
 from .security import assert_safe_runtime_location
 from .storage import read_json, read_recent_live_events, read_transcript, state_path, validate_state_schema, utc_now
@@ -30,11 +31,11 @@ def init_usage_state(host: str = DEFAULT_HOST, participants: tuple[str, ...] = P
                 "cache_creation_input_tokens": 0,
                 "output_tokens": 0,
                 "reasoning_tokens": 0,
-                # Provider semantics: OpenAI/Codex input_tokens already includes cached_input_tokens;
+                # Provider semantics: e.g. OpenAI/Codex input_tokens already includes cached_input_tokens;
                 # Anthropic/Claude input_tokens excludes cache_read and cache_creation.
-                "input_includes_cache": p == "codex",
+                "input_includes_cache": get_adapter(p).input_includes_cache,
                 "last_session_cumulative": {},  # native_session_id -> cumulative snapshot for delta dedup
-                "scope_note": f"{PARTICIPANT_LABELS[p]} 회의 토큰 미측정" if p == host else "CLI 보고값 기준",
+                "scope_note": f"{get_adapter(p).label} 회의 토큰 미측정" if p == host else "CLI 보고값 기준",
             },
             "last_updated": None,
         }
@@ -219,130 +220,18 @@ def parse_codex_usage(
     events: list[dict[str, Any]],
     default_scope: str = "per_call",
 ) -> dict[str, Any] | None:
-    """Extract Codex usage from JSONL events without double-counting cached or cumulative values.
-
-    Preserves explicit usage_scope ('per_call' vs 'session_cumulative'). When a stream contains
-    both explicit cumulative and unscoped turn events, prefers the explicit cumulative report.
-    For unscoped turn events, uses the caller-supplied verified producer contract `default_scope`
-    ('session_cumulative' for verified codex-cli binaries, 'per_call' otherwise) without guessing
-    from counter monotonicity.
-    """
-    if default_scope not in ("per_call", "session_cumulative"):
-        default_scope = "per_call"
-
-    explicit_per_call = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0}
-    found_explicit_per_call = False
-    unscoped_events: list[dict[str, int]] = []
-    cumulative_usage: dict[str, int] | None = None
-
-    for ev in events:
-        if not isinstance(ev, dict):
-            continue
-        ev_type = ev.get("type", "")
-        u = ev.get("usage")
-        if not isinstance(u, dict):
-            continue
-        scope = ev.get("usage_scope") or u.get("scope")
-        row = {
-            "input_tokens": int(u.get("input_tokens", 0) or 0),
-            "cached_input_tokens": int(u.get("cached_input_tokens", 0) or 0),
-            "output_tokens": int(u.get("output_tokens", 0) or 0),
-            "reasoning_tokens": int(u.get("reasoning_output_tokens", u.get("reasoning_tokens", 0)) or 0),
-        }
-        if scope == "session_cumulative" or ev_type == "session.usage":
-            cumulative_usage = row
-            continue
-        if scope == "per_call":
-            found_explicit_per_call = True
-            for k in explicit_per_call:
-                explicit_per_call[k] += row[k]
-            continue
-        if ev_type in ("turn.completed", "response.completed", "usage") or "input_tokens" in u:
-            unscoped_events.append(row)
-
-    if cumulative_usage is not None:
-        return {
-            "scope": "session_cumulative",
-            "input_includes_cache": True,
-            **cumulative_usage,
-            "cache_creation_input_tokens": 0,
-        }
-    if found_explicit_per_call:
-        return {
-            "scope": "per_call",
-            "input_includes_cache": True,
-            **explicit_per_call,
-            "cache_creation_input_tokens": 0,
-        }
-    if unscoped_events:
-        if default_scope == "session_cumulative":
-            return {
-                "scope": "session_cumulative",
-                "input_includes_cache": True,
-                **unscoped_events[-1],
-                "cache_creation_input_tokens": 0,
-            }
-        summed = {
-            k: sum(r[k] for r in unscoped_events)
-            for k in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens")
-        }
-        return {
-            "scope": "per_call",
-            "input_includes_cache": True,
-            **summed,
-            "cache_creation_input_tokens": 0,
-        }
-    return None
+    """Extract Codex usage from JSONL events without double-counting cached or cumulative values."""
+    return CODEX_ADAPTER.parse_usage(events, default_scope=default_scope)
 
 
 def parse_claude_usage(payload: dict[str, Any]) -> dict[str, Any] | None:
     """Extract Claude usage from `--output-format json` payload without double-counting."""
-    if not isinstance(payload, dict):
-        return None
-    u = payload.get("usage")
-    if not isinstance(u, dict):
-        return None
-    if not any(k in u for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")):
-        return None
-    scope = payload.get("usage_scope") or u.get("scope") or "per_call"
-    return {
-        "scope": scope,
-        "input_includes_cache": bool(u.get("input_includes_cache", False)),
-        "input_tokens": int(u.get("input_tokens", 0) or 0),
-        "cached_input_tokens": int(u.get("cache_read_input_tokens", u.get("cached_input_tokens", 0)) or 0),
-        "cache_creation_input_tokens": int(u.get("cache_creation_input_tokens", 0) or 0),
-        "output_tokens": int(u.get("output_tokens", 0) or 0),
-        "reasoning_tokens": int(u.get("reasoning_tokens", 0) or 0),
-    }
+    return CLAUDE_ADAPTER.parse_usage(payload)
 
 
 def parse_agy_usage(payload: dict[str, Any]) -> dict[str, Any] | None:
-    """Extract AGY usage from stream-json/json result payload without double-counting.
-
-    Empirically verified against `agy --output-format stream-json`: `result.usage` reports
-    session-cumulative totals across `--conversation` resumes, and `input_tokens` excludes
-    `cache_read_tokens` (`total_tokens == input_tokens + output_tokens`).
-    """
-    if not isinstance(payload, dict):
-        return None
-    u = payload.get("usage")
-    if not isinstance(u, dict):
-        return None
-    if not any(
-        k in u
-        for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cached_input_tokens", "thinking_tokens", "total_tokens")
-    ):
-        return None
-    scope = payload.get("usage_scope") or u.get("scope") or "session_cumulative"
-    return {
-        "scope": scope,
-        "input_includes_cache": bool(u.get("input_includes_cache", False)),
-        "input_tokens": int(u.get("input_tokens", 0) or 0),
-        "cached_input_tokens": int(u.get("cache_read_tokens", u.get("cached_input_tokens", 0)) or 0),
-        "cache_creation_input_tokens": int(u.get("cache_creation_input_tokens", 0) or 0),
-        "output_tokens": int(u.get("output_tokens", 0) or 0),
-        "reasoning_tokens": int(u.get("thinking_tokens", u.get("reasoning_tokens", 0)) or 0),
-    }
+    """Extract AGY usage from stream-json/json result payload without double-counting."""
+    return AGY_ADAPTER.parse_usage(payload)
 
 
 def record_call_usage(

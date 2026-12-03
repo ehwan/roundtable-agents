@@ -7,6 +7,18 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .adapters import (
+    AGY_EFFORT_LEVELS,
+    CLAUDE_EFFORT_LEVELS,
+    CODEX_EFFORT_LEVELS,
+    DEFAULT_PARTICIPANTS,
+    effort_levels_by_cli,
+    has_adapter,
+    host_adapter_ids,
+    participant_labels,
+    registered_participant_ids,
+)
+
 RUNTIME_VERSION = "0.3.0"
 SKILL_VERSION = RUNTIME_VERSION
 CLI_API_VERSION = 1
@@ -14,10 +26,10 @@ MIN_STATE_SCHEMA_VERSION = 2
 MAX_STATE_SCHEMA_VERSION = 2
 SPEECH_ACT_SCHEMA_VERSION = 1
 
-PARTICIPANTS = ("agy", "codex", "claude")
+PARTICIPANTS = registered_participant_ids()
 SUB_CLIS = PARTICIPANTS
-DEFAULT_HOST = "agy"
-PARTICIPANT_LABELS = {"agy": "AGY", "codex": "Codex", "claude": "Claude"}
+DEFAULT_HOST = DEFAULT_PARTICIPANTS[0]
+PARTICIPANT_LABELS = participant_labels()
 
 
 def session_host(state: dict[str, Any]) -> str:
@@ -25,7 +37,14 @@ def session_host(state: dict[str, Any]) -> str:
 
 
 def session_participants(state: dict[str, Any]) -> tuple[str, ...]:
-    return tuple(state.get("configured_participants", PARTICIPANTS))
+    # Fail closed if a persisted session references a removed or unregistered adapter ID.
+    configured = tuple(state.get("configured_participants", DEFAULT_PARTICIPANTS))
+    for participant in configured:
+        if not has_adapter(participant):
+            raise ValueError(
+                f"UNKNOWN_ADAPTER: session references unregistered participant {participant!r}"
+            )
+    return configured
 
 
 def active_participants(state: dict[str, Any]) -> list[str]:
@@ -39,13 +58,19 @@ def require_participant(participant: str, participants: tuple[str, ...] | list[s
 
 
 def resolve_participants(host: str | None, selection: str | None = None) -> tuple[str, ...]:
-    if host is not None and host not in PARTICIPANTS:
-        raise ValueError(f"Invalid host: {host!r}. Must be one of {PARTICIPANTS}")
+    registered = registered_participant_ids()
+    valid_hosts = host_adapter_ids()
+    if host is not None and host not in valid_hosts:
+        raise ValueError(f"Invalid host: {host!r}. Must be one of {valid_hosts}")
     if selection is None:
-        return PARTICIPANTS
+        if host is not None and host not in DEFAULT_PARTICIPANTS:
+            raise ValueError(
+                f"HOST_NOT_IN_DEFAULT_PARTICIPANTS: pass --participants explicitly when using host {host!r}"
+            )
+        return DEFAULT_PARTICIPANTS
     participants = tuple(part.strip() for part in selection.split(","))
     for participant in participants:
-        require_participant(participant, PARTICIPANTS, "participant")
+        require_participant(participant, registered, "participant")
     if len(set(participants)) != len(participants):
         raise ValueError("DUPLICATE_PARTICIPANT: each participant must be listed once")
     if host is not None:
@@ -63,14 +88,7 @@ LANGUAGES = ("auto", "ko", "en")
 PHASES = ("discuss", "decide", "implement", "review", "complete", "paused", "aborted")
 STATUSES = ("active", "paused", "completed", "aborted", "blocked")
 
-AGY_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
-CODEX_EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh")
-CLAUDE_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
-EFFORT_LEVELS_BY_CLI: dict[str, tuple[str, ...]] = {
-    "agy": AGY_EFFORT_LEVELS,
-    "codex": CODEX_EFFORT_LEVELS,
-    "claude": CLAUDE_EFFORT_LEVELS,
-}
+EFFORT_LEVELS_BY_CLI: dict[str, tuple[str, ...]] = effort_levels_by_cli()
 MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]*$")
 
 SPEECH_ACT_TYPES = (
@@ -351,8 +369,9 @@ def validate_speech_act(data: Any) -> tuple[bool, list[str]]:
     if not isinstance(data.get("content"), str) or not data["content"].strip():
         errors.append("content must be a non-empty string")
 
+    valid_participants = registered_participant_ids()
     target = data.get("target")
-    if target is not None and target not in ("agy", "codex", "claude", "moderator", "user"):
+    if target is not None and target not in (*valid_participants, "moderator", "user"):
         errors.append(f"invalid target: {target!r}")
 
     reply_to = data.get("reply_to")
@@ -441,9 +460,9 @@ def validate_speech_act(data: Any) -> tuple[bool, list[str]]:
                     errors.append(f"decision.{list_key} must be an array of strings")
             impl = decision.get("implementer")
             rev = decision.get("reviewer")
-            if impl is not None and impl not in PARTICIPANTS:
+            if impl is not None and impl not in valid_participants:
                 errors.append(f"invalid decision.implementer: {impl!r}")
-            if rev is not None and rev not in PARTICIPANTS:
+            if rev is not None and rev not in valid_participants:
                 errors.append(f"invalid decision.reviewer: {rev!r}")
             if not isinstance(decision.get("made_progress"), bool):
                 errors.append("decision.made_progress must be a boolean")

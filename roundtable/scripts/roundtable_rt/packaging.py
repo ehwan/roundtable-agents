@@ -21,6 +21,8 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+from .adapters import global_skill_dirs as _adapter_global_skill_dirs
+from .adapters import local_skill_dirs as _adapter_local_skill_dirs
 from .config import get_external_fallback_state_root, validate_configured_state_root
 from .constants import (
     CLI_API_VERSION,
@@ -65,19 +67,11 @@ def launcher_path_for(bin_dir: Path) -> Path:
 
 
 def global_skill_dirs() -> list[Path]:
-    home = Path.home()
-    return [
-        home / ".gemini" / "config" / "skills" / "roundtable",
-        home / ".agents" / "skills" / "roundtable",
-        home / ".claude" / "skills" / "roundtable",
-    ]
+    return _adapter_global_skill_dirs(Path.home())
 
 
 def local_skill_dirs(project: Path) -> list[Path]:
-    return [
-        project / ".agents" / "skills" / "roundtable",
-        project / ".claude" / "skills" / "roundtable",
-    ]
+    return _adapter_local_skill_dirs(project)
 
 
 def _ignored_entry(name: str) -> bool:

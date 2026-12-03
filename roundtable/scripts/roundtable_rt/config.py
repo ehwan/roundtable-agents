@@ -35,10 +35,8 @@ from .platform_compat import (
 from .platform_compat import lstat_is_link_like  # Junction-aware on Windows
 from .security import assert_safe_runtime_location
 
+from .adapters import all_host_env_names, all_host_env_prefixes, list_adapters
 from .constants import (
-    AGY_EFFORT_LEVELS,
-    CLAUDE_EFFORT_LEVELS,
-    CODEX_EFFORT_LEVELS,
     DEFAULT_HOST,
     DEFAULT_LIMITS,
     EFFORT_LEVELS_BY_CLI,
@@ -64,8 +62,8 @@ SUPPORTED_SYNTAX_NOTE = (
     "integers, floats, booleans (true/false), and single-line string arrays."
 )
 
-CLI_HOST_ENV_NAMES = frozenset({"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_THREAD_ID"})
-CLI_HOST_ENV_PREFIXES = ("CODEX_SANDBOX", "ANTIGRAVITY_")
+CLI_HOST_ENV_NAMES = all_host_env_names()
+CLI_HOST_ENV_PREFIXES = all_host_env_prefixes()
 _CLI_ENV_KEYS = frozenset(f"cli.{cli}_env" for cli in PARTICIPANTS)
 _CLI_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _CLI_SECRET_ENV_NAME = re.compile(r"(?:^|_)(?:KEY|TOKEN|PASSWORD|SECRET|CREDENTIALS?)(?:_|$)")
@@ -247,87 +245,33 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         nullable=False,
     ),
     # [models]
-    ConfigOption(
-        key="models.agy",
-        section="models",
-        name="agy",
-        value_type="str",
-        default=None,
-        description=(
-            "Explicit Antigravity sub-CLI model passed via `agy --model <model>`. "
-            "Unset uses Antigravity CLI's own default."
-        ),
-        repo_policy="safe",
-        example="gemini-4-neon-high",
-    ),
-    ConfigOption(
-        key="models.codex",
-        section="models",
-        name="codex",
-        value_type="str",
-        default=None,
-        description=(
-            "Explicit Codex sub-CLI model passed via `codex exec -m <model>`. "
-            "Unset uses Codex CLI's own default."
-        ),
-        repo_policy="safe",
-        example="gpt-5.4",
-    ),
-    ConfigOption(
-        key="models.claude",
-        section="models",
-        name="claude",
-        value_type="str",
-        default=None,
-        description=(
-            "Explicit Claude Code sub-CLI model passed via `claude --model <model>`. "
-            "Unset uses Claude Code's own default."
-        ),
-        repo_policy="safe",
-        example="claude-sonnet-4-6",
+    *(
+        ConfigOption(
+            key=f"models.{adapter.id}",
+            section="models",
+            name=adapter.id,
+            value_type="str",
+            default=None,
+            description=adapter.model_description,
+            repo_policy="safe",
+            example=adapter.model_example,
+        )
+        for adapter in list_adapters()
     ),
     # [effort]
-    ConfigOption(
-        key="effort.agy",
-        section="effort",
-        name="agy",
-        value_type="str",
-        default=None,
-        description=(
-            "Antigravity reasoning effort passed via `--effort <level>` "
-            "(low, medium, high, xhigh, or max). Unset uses Antigravity CLI default."
-        ),
-        repo_policy="safe",
-        choices=AGY_EFFORT_LEVELS,
-        example="high",
-    ),
-    ConfigOption(
-        key="effort.codex",
-        section="effort",
-        name="codex",
-        value_type="str",
-        default=None,
-        description=(
-            "Codex reasoning effort passed via `-c model_reasoning_effort=<level>` "
-            "(none, minimal, low, medium, high, or xhigh). Unset uses Codex CLI default."
-        ),
-        repo_policy="safe",
-        choices=CODEX_EFFORT_LEVELS,
-        example="medium",
-    ),
-    ConfigOption(
-        key="effort.claude",
-        section="effort",
-        name="claude",
-        value_type="str",
-        default=None,
-        description=(
-            "Claude Code thinking effort passed via `--effort <level>` "
-            "(low, medium, high, xhigh, or max). Unset uses Claude Code default."
-        ),
-        repo_policy="safe",
-        choices=CLAUDE_EFFORT_LEVELS,
-        example="high",
+    *(
+        ConfigOption(
+            key=f"effort.{adapter.id}",
+            section="effort",
+            name=adapter.id,
+            value_type="str",
+            default=None,
+            description=adapter.effort_description,
+            repo_policy="safe",
+            choices=adapter.effort_levels,
+            example=adapter.effort_example,
+        )
+        for adapter in list_adapters()
     ),
     # [limits]
     ConfigOption(
@@ -429,153 +373,78 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         min_value=1,
         example=DEFAULT_LIMITS["max_readonly_retries"],
     ),
-    # [token_budgets.agy]
-    ConfigOption(
-        key="token_budgets.agy.max_tokens",
-        section="token_budgets.agy",
-        name="max_tokens",
-        value_type="int",
-        default=None,
-        description="Optional cumulative reported token cap for Antigravity sub-CLI calls.",
-        repo_policy="lower_only",
-        min_value=1,
-        example=100000,
-    ),
-    ConfigOption(
-        key="token_budgets.agy.strict",
-        section="token_budgets.agy",
-        name="strict",
-        value_type="bool",
-        default=False,
-        description="When true, block the next Antigravity call if a previous call returned unmeasured token usage.",
-        repo_policy="trusted_only",
-        example=False,
-        nullable=False,
-    ),
-    # [token_budgets.codex]
-    ConfigOption(
-        key="token_budgets.codex.max_tokens",
-        section="token_budgets.codex",
-        name="max_tokens",
-        value_type="int",
-        default=None,
-        description="Optional cumulative reported token cap for Codex sub-CLI calls.",
-        repo_policy="lower_only",
-        min_value=1,
-        example=100000,
-    ),
-    ConfigOption(
-        key="token_budgets.codex.strict",
-        section="token_budgets.codex",
-        name="strict",
-        value_type="bool",
-        default=False,
-        description="When true, block the next Codex call if a previous call returned unmeasured token usage.",
-        repo_policy="trusted_only",
-        example=False,
-        nullable=False,
-    ),
-    # [token_budgets.claude]
-    ConfigOption(
-        key="token_budgets.claude.max_tokens",
-        section="token_budgets.claude",
-        name="max_tokens",
-        value_type="int",
-        default=None,
-        description="Optional cumulative reported token cap for Claude Code sub-CLI calls.",
-        repo_policy="lower_only",
-        min_value=1,
-        example=100000,
-    ),
-    ConfigOption(
-        key="token_budgets.claude.strict",
-        section="token_budgets.claude",
-        name="strict",
-        value_type="bool",
-        default=False,
-        description="When true, block the next Claude call if a previous call returned unmeasured token usage.",
-        repo_policy="trusted_only",
-        example=False,
-        nullable=False,
+    # [token_budgets.<adapter>]
+    *(
+        opt
+        for adapter in list_adapters()
+        for opt in (
+            ConfigOption(
+                key=f"token_budgets.{adapter.id}.max_tokens",
+                section=f"token_budgets.{adapter.id}",
+                name="max_tokens",
+                value_type="int",
+                default=None,
+                description=adapter.token_budget_max_description,
+                repo_policy="lower_only",
+                min_value=1,
+                example=100000,
+            ),
+            ConfigOption(
+                key=f"token_budgets.{adapter.id}.strict",
+                section=f"token_budgets.{adapter.id}",
+                name="strict",
+                value_type="bool",
+                default=False,
+                description=adapter.token_budget_strict_description,
+                repo_policy="trusted_only",
+                example=False,
+                nullable=False,
+            ),
+        )
     ),
     # [cli]
-    ConfigOption(
-        key="cli.agy_bin",
-        section="cli",
-        name="agy_bin",
-        value_type="str",
-        default=None,
-        description="Optional path or binary name for the Antigravity CLI (trusted user config or env only).",
-        repo_policy="forbidden",
-        example="agy",
-        env_var="ROUNDTABLE_AGY_BIN",
+    *(
+        ConfigOption(
+            key=f"cli.{adapter.id}_bin",
+            section="cli",
+            name=f"{adapter.id}_bin",
+            value_type="str",
+            default=None,
+            description=adapter.bin_description,
+            repo_policy="forbidden",
+            example=adapter.default_binary,
+            env_var=adapter.bin_env_var,
+        )
+        for adapter in list_adapters()
     ),
-    ConfigOption(
-        key="cli.codex_bin",
-        section="cli",
-        name="codex_bin",
-        value_type="str",
-        default=None,
-        description="Optional path or binary name for the Codex CLI (trusted user config or env only).",
-        repo_policy="forbidden",
-        example="codex",
-        env_var="ROUNDTABLE_CODEX_BIN",
+    *(
+        ConfigOption(
+            key=f"cli.{adapter.id}_env",
+            section="cli",
+            name=f"{adapter.id}_env",
+            value_type="str_list",
+            default=None,
+            description=adapter.env_description,
+            repo_policy="forbidden",
+            example=list(adapter.env_example),
+        )
+        for adapter in list_adapters()
     ),
-    ConfigOption(
-        key="cli.claude_bin",
-        section="cli",
-        name="claude_bin",
-        value_type="str",
-        default=None,
-        description="Optional path or binary name for the Claude Code CLI (trusted user config or env only).",
-        repo_policy="forbidden",
-        example="claude",
-        env_var="ROUNDTABLE_CLAUDE_BIN",
-    ),
-    ConfigOption(
-        key="cli.agy_env",
-        section="cli",
-        name="agy_env",
-        value_type="str_list",
-        default=None,
-        description="Environment assignments (NAME=value) for Antigravity subprocesses.",
-        repo_policy="forbidden",
-        example=["TZ=UTC"],
-    ),
-    ConfigOption(
-        key="cli.codex_env",
-        section="cli",
-        name="codex_env",
-        value_type="str_list",
-        default=None,
-        description="Environment assignments (NAME=value) for Codex subprocesses.",
-        repo_policy="forbidden",
-        example=["CODEX_HOME=/path/to/codex-home"],
-    ),
-    ConfigOption(
-        key="cli.claude_env",
-        section="cli",
-        name="claude_env",
-        value_type="str_list",
-        default=None,
-        description="Environment assignments (NAME=value) for Claude Code subprocesses.",
-        repo_policy="forbidden",
-        example=["CLAUDE_CONFIG_DIR=/path/to/claude-config"],
-    ),
-    ConfigOption(
-        key="cli.codex_usage_scope",
-        section="cli",
-        name="codex_usage_scope",
-        value_type="str",
-        default=None,
-        description=(
-            "Override Codex token usage scope detection (per_call or session_cumulative). "
-            "Unset auto-detects from the Codex CLI version."
-        ),
-        repo_policy="forbidden",
-        choices=("per_call", "session_cumulative"),
-        example="session_cumulative",
-        env_var="ROUNDTABLE_CODEX_USAGE_SCOPE",
+    *(
+        ConfigOption(
+            key=adapter.usage_scope_config_key,
+            section="cli",
+            name=adapter.usage_scope_config_name,
+            value_type="str",
+            default=None,
+            description=adapter.usage_scope_description or "",
+            repo_policy="forbidden",
+            choices=("per_call", "session_cumulative"),
+            example="session_cumulative",
+            env_var=adapter.usage_scope_env_var,
+        )
+        for adapter in list_adapters()
+        if adapter.usage_scope_config_key and adapter.usage_scope_config_name
     ),
 )
 
@@ -588,9 +457,7 @@ SECTION_ORDER: tuple[str, ...] = (
     "models",
     "effort",
     "limits",
-    "token_budgets.agy",
-    "token_budgets.codex",
-    "token_budgets.claude",
+    *(f"token_budgets.{adapter.id}" for adapter in list_adapters()),
     "cli",
 )
 
@@ -601,9 +468,10 @@ SECTION_HEADERS: dict[str, str] = {
     "models": "Default sub-CLI models",
     "effort": "Default sub-CLI thinking / reasoning effort levels",
     "limits": "Operational budget overrides (unset keys inherit from the resolved profile preset)",
-    "token_budgets.agy": "Optional cumulative token budget for Antigravity sub-CLI",
-    "token_budgets.codex": "Optional cumulative token budget for Codex sub-CLI",
-    "token_budgets.claude": "Optional cumulative token budget for Claude Code sub-CLI",
+    **{
+        f"token_budgets.{adapter.id}": f"Optional cumulative token budget for {adapter.display_name} sub-CLI"
+        for adapter in list_adapters()
+    },
     "cli": "Sub-CLI binary overrides and accounting (trusted user config or env only)",
 }
 

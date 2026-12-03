@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import queue
 import selectors
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -17,6 +15,18 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable
 
+from .adapters import (
+    AGY_ADAPTER,
+    CLAUDE_ADAPTER,
+    CODEX_ADAPTER,
+    AgentAdapter,
+    CommandContext,
+    ParseContext,
+    all_auth_error_markers,
+    all_synthetic_parse_errors,
+    extract_json_object,
+    get_adapter,
+)
 from .config import (
     CLI_HOST_ENV_NAMES,
     CLI_HOST_ENV_PREFIXES,
@@ -38,7 +48,6 @@ from .platform_compat import (
 )
 from .resources import load_schema_text, materialize_schema_file
 from .security import resolve_safe_executable
-from .usage import parse_agy_usage, parse_claude_usage, parse_codex_usage
 
 MAX_STDOUT_BYTES = 16 * 1024 * 1024
 MAX_STDERR_BYTES = 64 * 1024
@@ -53,9 +62,8 @@ AUTH_ERROR_MARKERS = (
     "invalid_api_key",
     "token expired",
     "session expired",
-    "please run `claude login`",
-    "please run `codex login`",
     "auth status",
+    *all_auth_error_markers(),
 )
 
 QUOTA_ERROR_MARKERS = (
@@ -91,17 +99,14 @@ TRANSIENT_ERROR_MARKERS = (
 
 
 def resolve_cli_binary(participant: str, *, repo_root: str | Path | None = None) -> str | None:
-    key_map = {
-        "agy": "cli.agy_bin",
-        "codex": "cli.codex_bin",
-        "claude": "cli.claude_bin",
-    }
-    if participant not in key_map:
-        raise ValueError(f"Unsupported sub-CLI participant: {participant}")
-    override = get_configured_cli_setting(key_map[participant])
+    try:
+        adapter = get_adapter(participant)
+    except ValueError as exc:
+        raise ValueError(f"Unsupported sub-CLI participant: {participant}") from exc
+    override = get_configured_cli_setting(f"cli.{adapter.id}_bin")
     if override:
         return resolve_safe_executable(override, repo_root=repo_root)
-    return resolve_safe_executable(participant, repo_root=repo_root)
+    return resolve_safe_executable(adapter.default_binary, repo_root=repo_root)
 
 
 def build_cli_environment(participant: str, *, include_subcli_markers: bool = True) -> dict[str, str]:
@@ -138,29 +143,7 @@ def classify_cli_error(returncode: int, stderr: str, stdout: str) -> str:
     return "CLI_ERROR"
 
 
-def _extract_json_object(text: str) -> dict[str, Any] | None:
-    """Parse a JSON object from raw model output (tolerating optional fenced block)."""
-    s = text.strip()
-    if not s:
-        return None
-    try:
-        parsed = json.loads(s)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-    # Fallback: strip ```json ... ``` fences if present
-    if s.startswith("```"):
-        lines = s.splitlines()
-        if len(lines) >= 3 and lines[-1].strip().startswith("```"):
-            inner = "\n".join(lines[1:-1]).strip()
-            try:
-                parsed = json.loads(inner)
-                if isinstance(parsed, dict):
-                    return parsed
-            except json.JSONDecodeError:
-                pass
-    return None
+_extract_json_object = extract_json_object
 
 
 def _activity_path(root: Path, value: Any) -> str | None:
@@ -178,97 +161,17 @@ def _activity_path(root: Path, value: Any) -> str | None:
 
 
 def _activity_events(participant: str, event: dict[str, Any], root: Path):
-    """Derive display-only activity from known fields, never from free-form output."""
-    if participant == "agy":
-        if event.get("event") != "step_update":
-            return
-        step = event.get("step_update")
-        if not isinstance(step, dict) or step.get("step_type") != "tool":
-            return
-        state = step.get("state")
-        if state not in ("ACTIVE", "DONE"):
-            return
-        tool = step.get("tool_name")
-        tool_info = step.get("tool_info")
-        tool_info = tool_info if isinstance(tool_info, dict) else {}
-        params = tool_info.get("parameters")
-        params = params if isinstance(params, dict) else {}
-        file_tools = (
-            "read_file",
-            "write_file",
-            "edit_file",
-            "write_to_file",
-            "replace_file_content",
-            "multi_replace_file_content",
-            "view_file",
-            "view_file_outline",
-            "view_code_item",
-            "list_dir",
-            "find_by_name",
-            "grep_search",
-        )
-        if tool in file_tools:
-            raw_path = (
-                params.get("Path")
-                or params.get("TargetFile")
-                or params.get("AbsolutePath")
-                or params.get("DirectoryPath")
-                or params.get("SearchPath")
-                or params.get("SearchDirectory")
-                or params.get("path")
+    """Derive display-only activity from adapter-parsed fields, never from free-form output."""
+    adapter = get_adapter(participant)
+    for raw_event in adapter.parse_activity(event):
+        if raw_event.raw_paths:
+            relative_paths = dict.fromkeys(
+                path for value in raw_event.raw_paths if (path := _activity_path(root, value)) is not None
             )
-            path = _activity_path(root, raw_path)
-        elif tool in ("run_command", "search_web", "read_url_content", "invoke_subagent"):
-            path = None
+            for path in relative_paths or (None,):
+                yield {"tool": raw_event.tool, "path": path, "summary": raw_event.summary}
         else:
-            return
-        summary = "started" if state == "ACTIVE" else ("failed" if tool_info.get("error") else "completed")
-        yield {"tool": tool, "path": path, "summary": summary}
-        return
-
-    event_type = event.get("type")
-    if participant == "codex":
-        if event_type not in ("item.started", "item.completed"):
-            return
-        item = event.get("item")
-        if not isinstance(item, dict):
-            return
-        tool = item.get("type")
-        if tool not in ("command_execution", "file_change", "mcp_tool_call", "web_search"):
-            return
-        paths = item.get("changes") if tool == "file_change" else None
-        paths = paths if isinstance(paths, list) else []
-        candidates = [row.get("path") for row in paths[:20] if isinstance(row, dict)]
-        summary = "started" if event_type == "item.started" else "completed"
-        if item.get("status") == "failed":
-            summary = "failed"
-        relative_paths = dict.fromkeys(
-            path for value in candidates if (path := _activity_path(root, value)) is not None
-        )
-        for path in relative_paths or (None,):
-            yield {"tool": tool, "path": path, "summary": summary}
-        return
-
-    if event_type != "assistant" or not isinstance(event.get("message"), dict):
-        return
-    blocks = event["message"].get("content")
-    if not isinstance(blocks, list):
-        return
-    for block in blocks:
-        if not isinstance(block, dict) or block.get("type") != "tool_use":
-            continue
-        tool = block.get("name")
-        inputs = block.get("input")
-        inputs = inputs if isinstance(inputs, dict) else {}
-        if tool in ("Read", "Edit", "Write", "NotebookEdit"):
-            path = _activity_path(root, inputs.get("file_path") or inputs.get("notebook_path"))
-        elif tool in ("Glob", "Grep"):
-            path = _activity_path(root, inputs.get("path"))
-        elif tool == "Bash":
-            path = None
-        else:
-            continue
-        yield {"tool": tool, "path": path, "summary": "requested"}
+            yield {"tool": raw_event.tool, "path": None, "summary": raw_event.summary}
 
 
 class _OutputLimitExceeded(Exception):
@@ -495,176 +398,75 @@ def build_cli_command(
     effort: str | None = None,
     schema_text: str | None = None,
 ) -> tuple[list[str], str]:
-    """Build verified non-interactive command line for Antigravity, Codex, or Claude Code."""
+    """Build verified non-interactive command line for a registered CLI adapter."""
     if mode not in ("read-only", "write"):
         raise ValueError(f"Invalid invocation mode: {mode}")
 
+    adapter = get_adapter(participant)
     validated_model = validate_model_name(participant, model) if model is not None else None
     validated_effort = validate_effort_level(participant, effort) if effort is not None else None
 
-    if participant == "agy":
-        if mode == "read-only":
-            agy_settings: dict[str, Any] = {
-                "agentMode": "",
-                "toolPermission": "request-review",
-                "allowNonWorkspaceAccess": False,
-                "enableTerminalSandbox": True,
-                "disableSlashCommands": True,
-                "permissions": {
-                    "deny": [
-                        "write_file(*)",
-                        "command(*)",
-                        "read_url(*)",
-                        "execute_url(*)",
-                        "mcp(*)",
-                    ]
-                },
-            }
-        else:
-            agy_settings = {
-                "agentMode": "accept-edits",
-                "toolPermission": "proceed-in-sandbox",
-                "allowNonWorkspaceAccess": False,
-                "enableTerminalSandbox": True,
-                "disableSlashCommands": True,
-                "permissions": {
-                    "deny": [
-                        "read_url(*)",
-                        "execute_url(*)",
-                        "mcp(*)",
-                    ]
-                },
-            }
-        cmd = [
-            binary,
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--json-schema",
-            str(schema_path),
-            "--settings",
-            json.dumps(agy_settings, separators=(",", ":")),
-            "--disable-slash-commands",
-            "--sandbox",
-        ]
-        if mode == "write":
-            cmd.extend(["--mode", "accept-edits"])
-        if validated_model:
-            cmd.extend(["--model", validated_model])
-        if validated_effort:
-            cmd.extend(["--effort", validated_effort])
-        if native_session_id:
-            cmd.extend(["--conversation", native_session_id])
-        return cmd, repo_root
-
-    if participant == "codex":
-        sandbox = "read-only" if mode == "read-only" else "workspace-write"
-        cmd: list[str] = [binary, "exec", "-s", sandbox, "-C", repo_root]
-        if validated_effort:
-            # Strict single-key allowlist: never allow generic `-c` passthrough.
-            cmd.extend(["-c", f"model_reasoning_effort={validated_effort}"])
-        if native_session_id:
-            cmd.append("resume")
-        cmd.extend(["--json", "--output-schema", str(schema_path)])
-        if last_message_path is not None:
-            cmd.extend(["-o", str(last_message_path)])
-        if validated_model:
-            cmd.extend(["-m", validated_model])
-        if native_session_id:
-            cmd.append(native_session_id)
-        # `-` tells codex exec / codex exec resume to read prompt from stdin
-        cmd.append("-")
-        return cmd, repo_root
-
-    if participant == "claude":
-        raw_schema = schema_text if schema_text is not None else (
+    resolved_schema_text = schema_text
+    if adapter.schema_delivery == "inline" and resolved_schema_text is None:
+        resolved_schema_text = (
             schema_path.read_text(encoding="utf-8") if schema_path is not None else load_schema_text()
         )
-        schema_compact = json.dumps(json.loads(raw_schema), separators=(",", ":"))
-        cmd = [
-            binary,
-            "-p",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--json-schema",
-            schema_compact,
-            "--permission-prompts",
-            "none",
-            "--strict-mcp-config",
-            "--disable-slash-commands",
-        ]
-        if mode == "read-only":
-            cmd.extend(
-                [
-                    "--restricted",
-                    "--tools",
-                    "Read,Glob,Grep",
-                    "--disallowedTools",
-                    "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Agent",
-                    "--permission-mode",
-                    "plan",
-                ]
-            )
-        else:
-            cmd.extend(
-                [
-                    "--tools",
-                    "Read,Glob,Grep,Edit,Write,Bash",
-                    "--disallowedTools",
-                    "Agent,WebFetch,WebSearch",
-                    "--permission-mode",
-                    "acceptEdits",
-                ]
-            )
-        if validated_model:
-            cmd.extend(["--model", validated_model])
-        if validated_effort:
-            cmd.extend(["--effort", validated_effort])
-        if native_session_id:
-            cmd.extend(["--resume", native_session_id])
-        return cmd, repo_root
 
-    raise ValueError(f"Unsupported participant: {participant}")
+    ctx = CommandContext(
+        binary=binary,
+        repo_root=repo_root,
+        mode=mode,
+        native_session_id=native_session_id,
+        schema_path=schema_path,
+        schema_text=resolved_schema_text,
+        last_message_path=last_message_path,
+        model=validated_model,
+        effort=validated_effort,
+    )
+    return adapter.build_command(ctx), repo_root
 
 
 _CODEX_USAGE_SCOPE_CACHE: dict[tuple[str, str | None], str] = {}
+_EXTRA_USAGE_SCOPE_CACHE: dict[tuple[str, str, str | None], str] = {}
 
 
-def detect_codex_default_usage_scope(
-    binary: str, repo_root: str | Path | None = None, *, env: dict[str, str]
+def _detect_default_usage_scope(
+    adapter: AgentAdapter,
+    binary: str,
+    repo_root: str | Path | None = None,
+    *,
+    env: dict[str, str],
 ) -> str:
-    """Detect whether the resolved Codex binary emits session-cumulative turn.completed usage.
+    """Detect whether a CLI binary emits session-cumulative token usage via adapter probe rules."""
+    if adapter.usage_scope_config_key:
+        configured_override = (get_configured_cli_setting(adapter.usage_scope_config_key) or "").strip().lower()
+        if configured_override in ("per_call", "session_cumulative"):
+            return configured_override
 
-    Verified empirically: official `codex-cli` (e.g. 0.172.0) reports session-cumulative totals
-    inside `turn.completed.usage` across `codex exec resume`. Non-codex-cli mocks/wrappers
-    default to `per_call` unless overridden by ROUNDTABLE_CODEX_USAGE_SCOPE, user config, or explicit event scope.
-    """
-    configured_override = (get_configured_cli_setting("cli.codex_usage_scope") or "").strip().lower()
-    if configured_override in ("per_call", "session_cumulative"):
-        return configured_override
-    # The standalone launcher can load a different Codex installation from each CODEX_HOME.
-    codex_home = env.get("CODEX_HOME")
-    if codex_home and not Path(codex_home).is_absolute():
+    probe_argv = adapter.version_probe_argv(binary, is_windows=IS_WINDOWS)
+    if probe_argv is None:
+        return "per_call"
+
+    cache_env_key = adapter.usage_scope_cache_env_key
+    env_home = env.get(cache_env_key) if cache_env_key else None
+    if env_home and not Path(env_home).is_absolute():
         base_dir = Path(repo_root) if repo_root is not None else Path.cwd()
-        cache_home: str | None = str((base_dir / codex_home).resolve())
+        cache_home: str | None = str((base_dir / env_home).resolve())
     else:
-        cache_home = codex_home
-    cache_key = (binary, cache_home)
-    cached = _CODEX_USAGE_SCOPE_CACHE.get(cache_key)
+        cache_home = env_home
+
+    if adapter.id == "codex":
+        cache_key_codex = (binary, cache_home)
+        cached = _CODEX_USAGE_SCOPE_CACHE.get(cache_key_codex)
+    else:
+        cache_key_extra = (adapter.id, binary, cache_home)
+        cached = _EXTRA_USAGE_SCOPE_CACHE.get(cache_key_extra)
     if cached:
         return cached
-    base = os.path.basename(binary)
-    if IS_WINDOWS:
-        stem, ext = os.path.splitext(base)
-        base = stem if ext.lower() in (".exe", ".cmd", ".bat", ".com") else base
-    if base != "codex":
-        _CODEX_USAGE_SCOPE_CACHE[cache_key] = "per_call"
-        return "per_call"
+
     scope = "per_call"
     try:
-        argv = prepare_argv([binary, "--version"], repo_root=repo_root)
+        argv = prepare_argv(probe_argv, repo_root=repo_root)
         if IS_WINDOWS and Path(argv[0]).suffix.lower() in (".cmd", ".bat"):
             # Never run an unrecognised batch wrapper just to sniff a version string.
             raise ValueError("batch launcher")
@@ -674,17 +476,22 @@ def detect_codex_default_usage_scope(
             env=env,
             cwd=str(repo_root) if repo_root is not None else None,
         )
-        ver_out = (proc.stdout + b"\n" + proc.stderr).decode("utf-8", errors="replace").lower()
-        m = re.search(r"codex-cli\s+(\d+)\.(\d+)\.(\d+)", ver_out)
-        if proc.returncode == 0 and m:
-            ver_tuple = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
-            # Verified empirically on codex-cli 0.172.0: turn.completed.usage is session-cumulative on resume
-            if ver_tuple >= (0, 170, 0):
-                scope = "session_cumulative"
+        scope = adapter.usage_scope_from_version(proc.returncode, proc.stdout, proc.stderr)
     except Exception:
         scope = "per_call"
-    _CODEX_USAGE_SCOPE_CACHE[cache_key] = scope
+
+    if adapter.id == "codex":
+        _CODEX_USAGE_SCOPE_CACHE[cache_key_codex] = scope
+    else:
+        _EXTRA_USAGE_SCOPE_CACHE[cache_key_extra] = scope
     return scope
+
+
+def detect_codex_default_usage_scope(
+    binary: str, repo_root: str | Path | None = None, *, env: dict[str, str]
+) -> str:
+    """Detect whether the resolved Codex binary emits session-cumulative turn.completed usage."""
+    return _detect_default_usage_scope(CODEX_ADAPTER, binary, repo_root, env=env)
 
 
 def parse_codex_output(
@@ -692,185 +499,23 @@ def parse_codex_output(
     last_message_path: Path | None,
     default_usage_scope: str = "per_call",
 ) -> dict[str, Any]:
-    events: list[dict[str, Any]] = []
-    thread_id: str | None = None
-    last_agent_text: str | None = None
-    error_messages: list[str] = []
-
-    for raw in stdout.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            ev = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(ev, dict):
-            continue
-        events.append(ev)
-        ev_type = ev.get("type", "")
-        if ev_type == "thread.started" and isinstance(ev.get("thread_id"), str):
-            thread_id = ev["thread_id"]
-        elif ev_type == "item.completed":
-            item = ev.get("item") or {}
-            if isinstance(item, dict) and item.get("type") in ("agent_message", "message", "assistant_message"):
-                txt = item.get("text")
-                if isinstance(txt, str) and txt.strip():
-                    last_agent_text = txt
-        elif ev_type in ("error", "turn.failed"):
-            err = ev.get("message") or (ev.get("error") or {}).get("message") or json.dumps(ev)
-            error_messages.append(str(err))
-
-    if last_message_path and last_message_path.exists():
-        file_txt = last_message_path.read_text(encoding="utf-8", errors="replace").strip()
-        if file_txt:
-            last_agent_text = file_txt
-
-    usage = parse_codex_usage(events, default_scope=default_usage_scope)
-    speech_act = _extract_json_object(last_agent_text or "")
-    return {
-        "native_session_id": thread_id,
-        "speech_act": speech_act,
-        "raw_text": last_agent_text,
-        "usage": usage,
-        "error_messages": error_messages,
-        "event_count": len(events),
-    }
+    last_message_text = (
+        last_message_path.read_text(encoding="utf-8", errors="replace")
+        if last_message_path and last_message_path.exists()
+        else None
+    )
+    return CODEX_ADAPTER.parse_output(
+        stdout,
+        ParseContext(last_message_text=last_message_text, default_usage_scope=default_usage_scope),
+    )
 
 
 def parse_claude_output(stdout: str) -> dict[str, Any]:
-    raw = stdout.strip()
-    payload: dict[str, Any] | None = None
-    if raw:
-        try:
-            obj = json.loads(raw)
-            if isinstance(obj, dict):
-                if obj.get("type") in (None, "result"):
-                    payload = obj
-            elif isinstance(obj, list):
-                for item in reversed(obj):
-                    if isinstance(item, dict) and item.get("type") == "result":
-                        payload = item
-                        break
-        except json.JSONDecodeError:
-            # Handle newline-delimited JSON fallback
-            for line in reversed(raw.splitlines()):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                    if isinstance(item, dict) and item.get("type") == "result":
-                        payload = item
-                        break
-                except json.JSONDecodeError:
-                    continue
-
-    if payload is None:
-        return {
-            "native_session_id": None,
-            "speech_act": None,
-            "raw_text": raw,
-            "usage": None,
-            "is_error": True,
-            "error_messages": ["Invalid JSON output from Claude CLI"],
-        }
-
-    sid = payload.get("session_id") if isinstance(payload.get("session_id"), str) else None
-    is_error = bool(payload.get("is_error", False))
-    usage = parse_claude_usage(payload)
-
-    speech_act: dict[str, Any] | None = None
-    if isinstance(payload.get("structured_output"), dict):
-        speech_act = payload["structured_output"]
-    elif isinstance(payload.get("result"), dict):
-        speech_act = payload["result"]
-    elif isinstance(payload.get("result"), str):
-        speech_act = _extract_json_object(payload["result"])
-
-    errs: list[str] = []
-    if is_error:
-        errs.append(str(payload.get("result") or payload.get("error") or "Claude returned is_error=true"))
-
-    return {
-        "native_session_id": sid,
-        "speech_act": speech_act,
-        "raw_text": str(payload.get("result") or ""),
-        "usage": usage,
-        "is_error": is_error,
-        "error_messages": errs,
-    }
+    return CLAUDE_ADAPTER.parse_output(stdout, ParseContext())
 
 
 def parse_agy_output(stdout: str) -> dict[str, Any]:
-    raw = stdout.strip()
-    conv_id: str | None = None
-    payload: dict[str, Any] | None = None
-
-    if raw:
-        try:
-            obj = json.loads(raw)
-            if isinstance(obj, dict):
-                if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
-                    payload = obj["result"]
-                elif obj.get("event") == "init" and isinstance(obj.get("conversation_id"), str):
-                    conv_id = obj["conversation_id"]
-                elif "status" in obj or "structured_output" in obj or "response" in obj:
-                    payload = obj
-        except json.JSONDecodeError:
-            for line in raw.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(item, dict):
-                    continue
-                ev = item.get("event")
-                if ev == "init" and isinstance(item.get("conversation_id"), str) and item["conversation_id"]:
-                    conv_id = item["conversation_id"]
-                elif ev == "result" and isinstance(item.get("result"), dict):
-                    payload = item["result"]
-
-    if payload is None:
-        return {
-            "native_session_id": conv_id,
-            "speech_act": None,
-            "raw_text": raw,
-            "usage": None,
-            "is_error": True,
-            "error_messages": ["Invalid JSON output from AGY CLI"],
-        }
-
-    res_conv = payload.get("conversation_id")
-    if isinstance(res_conv, str) and res_conv:
-        conv_id = res_conv
-
-    status = str(payload.get("status") or "").upper()
-    is_error = status != "SUCCESS"
-    usage = parse_agy_usage(payload)
-
-    speech_act: dict[str, Any] | None = None
-    if isinstance(payload.get("structured_output"), dict):
-        speech_act = payload["structured_output"]
-    elif isinstance(payload.get("response"), str):
-        speech_act = _extract_json_object(payload["response"])
-
-    errs: list[str] = []
-    if is_error:
-        err_text = payload.get("error") or f"AGY returned status={status or 'UNKNOWN'}"
-        errs.append(str(err_text))
-
-    return {
-        "native_session_id": conv_id,
-        "speech_act": speech_act,
-        "raw_text": str(payload.get("response") or ""),
-        "usage": usage,
-        "is_error": is_error,
-        "error_messages": errs,
-    }
+    return AGY_ADAPTER.parse_output(stdout, ParseContext())
 
 
 def run_sub_cli(
@@ -901,6 +546,7 @@ def run_sub_cli(
         }
 
     try:
+        adapter = get_adapter(participant)
         binary = (
             resolve_cli_binary(participant, repo_root=repo_root)
             if verified_binary is None
@@ -918,13 +564,13 @@ def run_sub_cli(
     try:
         schema_path: Path | None = None
         schema_text: str | None = None
-        if participant in ("agy", "codex"):
+        if adapter.schema_delivery == "file":
             schema_path = stack.enter_context(materialize_schema_file())
         else:
             schema_text = load_schema_text()
 
-        if participant == "codex":
-            fd, name = tempfile.mkstemp(prefix="rt-codex-last-", suffix=".json", dir=private_temp_dir())
+        if adapter.needs_last_message_file:
+            fd, name = tempfile.mkstemp(prefix=f"rt-{adapter.id}-last-", suffix=".json", dir=private_temp_dir())
             tmp_last_msg = Path(name)
             os.close(fd)
             os.chmod(name, 0o600)
@@ -979,11 +625,7 @@ def run_sub_cli(
                 for activity in _activity_events(participant, event, root):
                     on_event(activity)
 
-        stdin_payload = (
-            (json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False) + "\n").encode("utf-8")
-            if participant == "agy"
-            else prompt_text.encode("utf-8")
-        )
+        stdin_payload = adapter.encode_stdin(prompt_text)
         try:
             stdout_b, stderr_b = _stream_process(
                 proc, stdin_payload, max(1, int(timeout_seconds)),
@@ -1012,13 +654,20 @@ def run_sub_cli(
         stdout = stdout_b.decode("utf-8", errors="replace")
         stderr = stderr_b.decode("utf-8", errors="replace")
 
-        if participant == "codex":
-            default_scope = detect_codex_default_usage_scope(binary, cwd, env=env)
-            parsed = parse_codex_output(stdout, tmp_last_msg, default_usage_scope=default_scope)
-        elif participant == "agy":
-            parsed = parse_agy_output(stdout)
-        else:
-            parsed = parse_claude_output(stdout)
+        default_scope = (
+            _detect_default_usage_scope(adapter, binary, cwd, env=env)
+            if (adapter.capabilities.supports_usage_scope_override or adapter.usage_scope_config_key is not None)
+            else "per_call"
+        )
+        last_message_text = (
+            tmp_last_msg.read_text(encoding="utf-8", errors="replace")
+            if tmp_last_msg and tmp_last_msg.exists()
+            else None
+        )
+        parsed = adapter.parse_output(
+            stdout,
+            ParseContext(last_message_text=last_message_text, default_usage_scope=default_scope),
+        )
         extracted_sid = parsed.get("native_session_id") or native_session_id
         usage = parsed.get("usage")
 
@@ -1028,7 +677,7 @@ def run_sub_cli(
             # For nonzero exit codes, prefer actual stderr (and non-synthetic parsed errors)
             # over synthetic parse errors caused by empty stdout.
             if proc.returncode != 0:
-                synthetic = {"Invalid JSON output from Claude CLI", "Invalid JSON output from AGY CLI"}
+                synthetic = all_synthetic_parse_errors()
                 non_synthetic = [e for e in parsed_errs if e not in synthetic]
                 detail_parts: list[str] = []
                 if stderr_clean:

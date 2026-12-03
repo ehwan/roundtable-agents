@@ -138,7 +138,7 @@ def _parse_token_budgets(specs: list[str] | None) -> dict[str, dict[str, Any]]:
         if len(parts) not in (2, 3):
             raise ValueError(f"Invalid --token-budget format: {spec!r}. Expected cli:max_tokens[:strict]")
         cli = parts[0].strip()
-        if cli not in ("codex", "claude", "agy"):
+        if cli not in PARTICIPANTS:
             raise ValueError(f"Unknown CLI in --token-budget: {cli!r}")
         max_tok = int(parts[1])
         strict = len(parts) == 3 and parts[2].strip().lower() in ("strict", "true", "1")
