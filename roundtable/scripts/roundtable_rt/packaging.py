@@ -437,7 +437,8 @@ def _atomic_write_text(path: Path, content: str, mode: int) -> None:
                 pass
 
 
-def _has_active_sessions(state_roots: list[Path]) -> str | None:
+def _session_install_blockers(state_roots: list[Path]) -> list[str]:
+    blockers: list[str] = []
     checked: set[Path] = set()
     for root in state_roots:
         resolved_root = Path(root).expanduser().resolve()
@@ -449,33 +450,52 @@ def _has_active_sessions(state_roots: list[Path]) -> str | None:
                 state = read_json(state_path)
             except FileNotFoundError:
                 continue
+            except (OSError, ValueError) as exc:
+                blockers.append(f"Cannot read saved session at {state_path}. {exc}")
+                continue
             if not isinstance(state, dict):
-                return f"Cannot verify saved session status at {state_path}"
+                blockers.append(f"Cannot verify saved session status at {state_path}.")
+                continue
             call = state.get("active_call") or {}
             if not isinstance(call, dict):
-                return f"Cannot verify active call at {state_path}"
+                blockers.append(f"Cannot verify active call at {state_path}.")
+                continue
             running = any(
                 type(pid) is int and is_pid_alive(pid) for pid in (call.get("pid"), call.get("host_pid"))
             )
             active = state.get("status") == "active"
-            if active or running:
-                try:
-                    session_id = validate_session_id(state_path.parent.name)
-                except ValueError:
-                    return f"Cannot manage a session with an invalid ID at {state_path!s}."
-                message = f"Active roundtable session {session_id}."
-                if running:
-                    message += " Wait for the current call to finish."
-                if active:
-                    message += f" Run 'roundtable pause {session_id}' if the session is still active."
-                return message + " Then retry the installation, or use --force to install now."
-    return None
+            if not (active or running):
+                continue
+            try:
+                session_id = validate_session_id(state_path.parent.name)
+            except ValueError:
+                blockers.append(f"Cannot manage a session with an invalid ID at {state_path}.")
+                continue
+
+            message = f"Session {session_id} (state directory: {resolved_root})."
+            if running:
+                message += " Wait for the current call to finish."
+            else:
+                message += " The session is open with no running call."
+            if active:
+                message += " If the session is still active, run" if running else " Run"
+                message += (
+                    f" 'roundtable pause {session_id}' to pause it, or"
+                    f" 'roundtable phase {session_id} aborted' to end it and keep its records."
+                )
+            blockers.append(message)
+    return blockers
 
 
 def require_inactive_sessions(state_roots: list[Path]) -> None:
-    reason = _has_active_sessions(state_roots)
-    if reason is not None:
-        raise ValueError(reason)
+    blockers = _session_install_blockers(state_roots)
+    if blockers:
+        raise ValueError("\n".join([
+            f"Installation blocked by session records ({len(blockers)}).",
+            *blockers,
+            "Run 'roundtable list' to see saved sessions in the current state directory.",
+            "Retry after resolving the listed blockers, or use --force to install now.",
+        ]))
 
 
 _INSTALLATION_FIELDS = ("current", "previous", "version", "cli_api", "sha256", "python", "python_version")

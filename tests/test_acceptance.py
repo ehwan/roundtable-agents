@@ -1392,12 +1392,26 @@ class RoundtableAcceptanceTests(unittest.TestCase):
 
         repo = _init_git_repo(self.tmp / "sync-repo")
         sid = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "Sync Guard", "--agenda", "Guard"])["session_id"]
+        abort_sid = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "Abort Guard", "--agenda", "Guard"])["session_id"]
         rc, _, error = sync([], expect_ok=False)
         self.assertNotEqual(rc, 0)
-        self.assertIn(f"roundtable pause {sid}", json.loads(error)["error"])
+        message = json.loads(error)["error"]
+        for blocked_sid in (sid, abort_sid):
+            self.assertIn(f"roundtable pause {blocked_sid}", message)
+            self.assertIn(f"roundtable phase {blocked_sid} aborted", message)
+        self.assertIn("no running call", message)
+        self.assertIn("roundtable list", message)
         self.assertTrue(stale.exists())
 
         self._json(self.meeting_sh, ["pause", sid])
+        rc, _, error = sync([], expect_ok=False)
+        self.assertNotEqual(rc, 0)
+        message = json.loads(error)["error"]
+        self.assertNotIn(sid, message)
+        self.assertIn(abort_sid, message)
+
+        aborted = self._json(self.meeting_sh, ["phase", abort_sid, "aborted"])
+        self.assertEqual(aborted["status"], "aborted")
         sync([])
         self.assertFalse(stale.exists())
 

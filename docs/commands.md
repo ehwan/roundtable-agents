@@ -228,13 +228,14 @@ Installation and self-verification in a plain folder work without Git. Discussio
 
 ### Update with an active session
 
-If the installer reports an active session, wait for any running call to finish. Run the pause command printed by the installer from the session's repository with its usual state directory settings.
+The installer lists all blocking sessions it finds, including open sessions with no running call. Run `roundtable list` to see saved sessions in your current state directory and `roundtable status <ID>` to check whether a call is running. If the installer shows a different state directory, use that directory through `ROUNDTABLE_STATE_DIR` when listing or managing those sessions.
 
-```bash
-roundtable pause RT-20261130-101012-a8c4
-```
+Wait for any running calls to finish. For each session that stays open, run one of the commands printed by the installer.
 
-If pause reports `RECOVERY_REQUIRED`, run `roundtable recover RT-20261130-101012-a8c4` and retry the pause. Once the session is paused, rerun the installer. Use installer `--force` to update while the session is active.
+- To pause the session so you can continue it later, run `roundtable pause RT-20261130-101012-a8c4`.
+- To end the session and keep its records, run `roundtable phase RT-20261130-101012-a8c4 aborted`.
+
+If either command reports `RECOVERY_REQUIRED`, run `roundtable recover RT-20261130-101012-a8c4` and retry the command. After all listed blockers are resolved, rerun the installer. Pass `--force` to install immediately without changing session state.
 
 ### `scripts/dev_sync.sh` (Repository Development Only)
 
