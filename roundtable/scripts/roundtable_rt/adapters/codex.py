@@ -26,6 +26,39 @@ _CODEX_VERSION_RE = re.compile(r"codex-cli\s+(\d+)\.(\d+)\.(\d+)")
 # opts in with `cli.codex_windows_sandbox`, and a blocked call produces a warning.
 CODEX_WINDOWS_SANDBOX_CHOICES: tuple[str, ...] = ("unelevated", "elevated")
 
+# Codex's own tool-router log line for a command refused before it starts, as printed on
+# stderr (never model text, which `--json` delivers on stdout), for example:
+#   ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message:
+#   "Rejected(\"`...`\") rejected: blocked by policy\")" }
+_CODEX_POLICY_REJECTION_RE = re.compile(r"exec_command failed:.*blocked by policy", re.IGNORECASE)
+
+
+def codex_commands_blocked_without_sandbox(stdout: str, stderr: str) -> bool:
+    """True when Codex logged a policy rejection and no shell command ran during the call.
+
+    A rejection alone is not enough: a policy can refuse one command while others run.
+    Any ``command_execution`` item that finished with an exit code proves commands can start.
+    """
+    if not any(_CODEX_POLICY_REJECTION_RE.search(line) for line in stderr.splitlines()):
+        return False
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{") or '"command_execution"' not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        item = event.get("item") if isinstance(event, dict) else None
+        if (
+            isinstance(item, dict)
+            and event.get("type") == "item.completed"
+            and item.get("type") == "command_execution"
+            and isinstance(item.get("exit_code"), int)
+        ):
+            return False
+    return True
+
 
 class CodexAdapter(AgentAdapter):
     """Built-in adapter for the official Codex CLI (``codex``)."""
@@ -95,7 +128,6 @@ class CodexAdapter(AgentAdapter):
         "(unelevated or elevated). Unset passes nothing, so Codex uses its own config. Without "
         "any backend, Codex rejects every shell command and cannot read the repository."
     )
-    windows_sandbox_blocked_markers = ("blocked by policy",)
 
     def build_command(self, ctx: CommandContext) -> list[str]:
         sandbox = "read-only" if ctx.mode == "read-only" else "workspace-write"
@@ -135,6 +167,9 @@ class CodexAdapter(AgentAdapter):
         if item.get("status") == "failed":
             summary = "failed"
         yield RawActivityEvent(tool=tool, summary=summary, raw_paths=candidates)
+
+    def commands_blocked_without_sandbox(self, stdout: str, stderr: str) -> bool:
+        return codex_commands_blocked_without_sandbox(stdout, stderr)
 
     def version_probe_argv(self, binary: str, *, is_windows: bool = False) -> list[str] | None:
         base = os.path.basename(binary)

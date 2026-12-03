@@ -823,6 +823,21 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertEqual("windows.sandbox=unelevated" in args, IS_WINDOWS)
         self.assertFalse(any(w.startswith("WINDOWS_SANDBOX_UNSET") for w in r_set["warnings"]))
 
+        # A normal answer that merely quotes the phrase is not a refusal.
+        s_quote = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "A08b-q", "--agenda", "Quote", "--blind-rounds", "0"])
+        self._set_script("codex", [{"speech_act": {"content": "Docs say Codex may log 'rejected: blocked by policy'."}}])
+        r_quote = self._json(self.invoke_sh, [s_quote["session_id"], "--participant", "codex"])
+        self.assertTrue(r_quote["ok"])
+        self.assertFalse(any(w.startswith("WINDOWS_SANDBOX_UNSET") for w in r_quote["warnings"]))
+
+        # A failed call that logged the refusal still carries the warning (Windows only).
+        s_fail = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "A08b-f", "--agenda", "Fail", "--blind-rounds", "0"])
+        self._set_script("codex", [{"exit_code": 1, "stderr": blocked}])
+        r_fail = self._json(self.invoke_sh, [s_fail["session_id"], "--participant", "codex"], expect_ok=False)
+        self.assertFalse(r_fail["ok"])
+        fail_warnings = [w for w in r_fail["warnings"] if w.startswith("WINDOWS_SANDBOX_UNSET")]
+        self.assertEqual(len(fail_warnings), 1 if IS_WINDOWS else 0)
+
     # A09: Discussion/revision cap, no independent reviewer, failing tests cannot pass complete
     def test_A09_caps_and_mandatory_review_test_gates(self) -> None:
         repo = _init_git_repo(self.tmp / "repo_a09")

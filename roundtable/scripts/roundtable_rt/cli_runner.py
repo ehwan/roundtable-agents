@@ -32,6 +32,7 @@ from .config import (
     CLI_HOST_ENV_PREFIXES,
     get_configured_cli_environment,
     get_configured_cli_setting,
+    validate_config_entry,
     validate_effort_level,
     validate_model_name,
 )
@@ -433,35 +434,43 @@ def resolve_windows_sandbox(participant: str, *, is_windows: bool = IS_WINDOWS) 
 
     Opt-in only (``cli.<cli>_windows_sandbox`` or its env var). Roundtable never selects a
     backend itself, because the CLI may load a stronger one from config sources Roundtable
-    cannot see, and a ``-c`` override would replace it. Invalid values are ignored.
+    cannot see, and a ``-c`` override would replace it. The value goes through the same
+    validation as ``roundtable config``, so a value that config rejects is never passed.
     """
     adapter = get_adapter(participant)
-    if not is_windows or not adapter.windows_sandbox_config_key:
+    key = adapter.windows_sandbox_config_key
+    if not is_windows or not key:
         return None
-    value = (get_configured_cli_setting(adapter.windows_sandbox_config_key) or "").strip().lower()
-    return value if value in adapter.windows_sandbox_choices else None
+    raw = get_configured_cli_setting(key)
+    if raw is None:
+        return None
+    try:
+        return validate_config_entry(key, raw)
+    except ValueError:
+        return None
 
 
 def windows_sandbox_warnings(
     participant: str,
-    output: str,
+    stdout: str,
+    stderr: str,
     windows_sandbox: str | None,
     *,
     is_windows: bool = IS_WINDOWS,
 ) -> list[str]:
-    """Warn when a native Windows call shows commands rejected for lack of a sandbox backend."""
+    """Warn when a native Windows call could not start any shell command and no backend is selected."""
     adapter = get_adapter(participant)
-    if not is_windows or windows_sandbox or not adapter.windows_sandbox_config_key:
-        return []
-    lowered = output.lower()
-    if not any(marker in lowered for marker in adapter.windows_sandbox_blocked_markers):
-        return []
     key = adapter.windows_sandbox_config_key
+    if not is_windows or windows_sandbox or not key:
+        return []
+    if not adapter.commands_blocked_without_sandbox(stdout, stderr):
+        return []
     return [
-        f"WINDOWS_SANDBOX_UNSET: {participant} rejected shell commands ('blocked by policy'), so it "
-        f"could not read or run anything in the repository this turn. Choose a Windows sandbox "
-        f"backend for {adapter.display_name}: set [windows] sandbox in its config.toml, or run "
-        f"`roundtable config set {key} unelevated --user` (or elevated, once provisioned)."
+        f"WINDOWS_SANDBOX_UNSET: {participant} refused every shell command it tried ('blocked by "
+        f"policy'), so it could not read or run anything in the repository this turn. On native "
+        f"Windows this usually means no sandbox backend is configured for {adapter.display_name}. "
+        f"Set [windows] sandbox in its config.toml, or run `roundtable config set {key} "
+        f"unelevated --user` (or elevated, once provisioned)."
     ]
 
 
@@ -694,6 +703,7 @@ def run_sub_cli(
         elapsed = round(time.monotonic() - started, 3)
         stdout = stdout_b.decode("utf-8", errors="replace")
         stderr = stderr_b.decode("utf-8", errors="replace")
+        runner_warnings = windows_sandbox_warnings(participant, stdout, stderr, windows_sandbox)
 
         default_scope = (
             _detect_default_usage_scope(adapter, binary, cwd, env=env)
@@ -743,6 +753,7 @@ def run_sub_cli(
                 "speech_act": None,
                 "usage": usage,
                 "stderr_redacted": redact_secrets(stderr[:2048]),
+                "warnings": runner_warnings,
             }
 
         speech_act = parsed.get("speech_act")
@@ -758,6 +769,7 @@ def run_sub_cli(
                 "speech_act": None,
                 "usage": usage,
                 "stderr_redacted": redact_secrets(stderr[:2048]),
+                "warnings": runner_warnings,
             }
 
         valid, val_errors = validate_speech_act(speech_act)
@@ -773,6 +785,7 @@ def run_sub_cli(
                 "speech_act": None,
                 "usage": usage,
                 "stderr_redacted": redact_secrets(stderr[:2048]),
+                "warnings": runner_warnings,
             }
 
         return {
@@ -785,7 +798,7 @@ def run_sub_cli(
             "native_session_id": extracted_sid,
             "speech_act": speech_act,
             "usage": usage,
-            "warnings": windows_sandbox_warnings(participant, stderr + "\n" + stdout, windows_sandbox),
+            "warnings": runner_warnings,
         }
     finally:
         stack.close()

@@ -141,8 +141,6 @@ class AgentAdapter(ABC):
     windows_sandbox_env_var: str | None = None
     windows_sandbox_choices: tuple[str, ...] = ()
     windows_sandbox_description: str | None = None
-    # Output markers meaning the CLI refused commands because no sandbox backend is set
-    windows_sandbox_blocked_markers: tuple[str, ...] = ()
 
     @abstractmethod
     def build_command(self, ctx: CommandContext) -> list[str]:
@@ -176,3 +174,11 @@ class AgentAdapter(ABC):
     def usage_scope_from_version(self, returncode: int, stdout: bytes, stderr: bytes) -> str:
         """Derive default usage scope from a version probe's exit code and output."""
         return "per_call"
+
+    def commands_blocked_without_sandbox(self, stdout: str, stderr: str) -> bool:
+        """Return True when the CLI's own logs show every shell command refused by policy.
+
+        Used only on native Windows while no sandbox backend is selected, to explain a
+        participant that could not read the repository. Must not match model-authored text.
+        """
+        return False
