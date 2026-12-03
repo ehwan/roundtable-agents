@@ -12,6 +12,7 @@ from .base import (
     ParseContext,
     RawActivityEvent,
     extract_json_object,
+    split_lines,
 )
 
 AGY_EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
@@ -240,7 +241,7 @@ class AgyAdapter(AgentAdapter):
                     elif "status" in obj or "structured_output" in obj or "response" in obj:
                         payload = obj
             except json.JSONDecodeError:
-                for line in raw.splitlines():
+                for line in split_lines(raw):
                     line = line.strip()
                     if not line:
                         continue

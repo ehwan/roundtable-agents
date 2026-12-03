@@ -48,6 +48,7 @@ from roundtable_rt.cli_runner import (  # noqa: E402
     resolve_windows_sandbox,
     windows_sandbox_warnings,
 )
+from roundtable_rt.adapters.base import extract_json_object, split_lines  # noqa: E402
 from roundtable_rt.adapters.codex import codex_commands_blocked_without_sandbox  # noqa: E402
 from roundtable_rt.config import SCHEMA_BY_KEY, render_config_template, validate_config_entry  # noqa: E402
 from roundtable_rt.constants import (  # noqa: E402
@@ -790,6 +791,63 @@ class AgentAdapterTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             caps = json.loads(proc.stdout)
             self.assertEqual(caps["cli_api"], 1)
+
+
+class JsonlLineSplittingTests(unittest.TestCase):
+    """CLI JSONL is split on "\\n" only: str.splitlines would cut records at raw U+2028 and friends."""
+
+    # Line breaks for str.splitlines that JSON permits unescaped inside strings (Rust and Node
+    # CLIs emit them raw). Control characters such as \x1c are escaped in valid JSON anyway.
+    SEPARATORS = (" ", " ", "\x85")
+
+    @staticmethod
+    def _raw(obj: dict) -> str:
+        return json.dumps(obj, ensure_ascii=False)
+
+    def test_split_lines_keeps_unicode_separators_inside_records(self) -> None:
+        for sep in self.SEPARATORS:
+            record = self._raw({"text": f"a{sep}b"})
+            self.assertEqual(split_lines(f"{record}\n{record}\r\n"), [record, record + "\r", ""])
+            self.assertGreater(len(record.splitlines()), 1, "precondition: splitlines would cut it")
+
+    def test_parsers_keep_records_with_raw_unicode_separators(self) -> None:
+        for sep in self.SEPARATORS:
+            act = dict(_sample_speech_act(), content=f"line one{sep}line two")
+            with self.subTest(cli="codex", sep=repr(sep)), tempfile.TemporaryDirectory() as tmp:
+                empty_last = Path(tmp) / "last.json"
+                empty_last.write_text("", encoding="utf-8")
+                stdout = "\n".join([
+                    self._raw({"type": "thread.started", "thread_id": "thr-u"}),
+                    self._raw({"type": "item.completed", "item": {"type": "agent_message", "text": self._raw(act)}}),
+                ])
+                parsed = parse_codex_output(stdout, empty_last)
+                self.assertEqual(parsed["native_session_id"], "thr-u")
+                self.assertEqual(parsed["speech_act"], act)
+            with self.subTest(cli="agy", sep=repr(sep)):
+                stdout = "\n".join([
+                    self._raw({"event": "init", "conversation_id": "conv-u"}),
+                    self._raw({"event": "result", "result": {"status": "SUCCESS", "structured_output": act}}),
+                ])
+                self.assertEqual(parse_agy_output(stdout)["speech_act"], act)
+            with self.subTest(cli="claude", sep=repr(sep)):
+                stdout = "\n".join([
+                    self._raw({"type": "system", "subtype": "init", "session_id": "ses-u"}),
+                    self._raw({"type": "result", "session_id": "ses-u", "is_error": False, "structured_output": act}),
+                ])
+                self.assertEqual(parse_claude_output(stdout)["speech_act"], act)
+            with self.subTest(cli="fenced", sep=repr(sep)):
+                self.assertEqual(extract_json_object(f"```json\n{self._raw(act)}\n```"), act)
+
+    def test_blocked_hint_sees_started_command_with_raw_separator(self) -> None:
+        fixture = REPO_ROOT / "tests" / "fixtures" / "codex_windows_blocked_0173"
+        stdout = (fixture / "stdout.jsonl").read_text(encoding="utf-8")
+        stderr = (fixture / "stderr.txt").read_text(encoding="utf-8")
+        for sep in self.SEPARATORS:
+            started = self._raw({
+                "type": "item.started",
+                "item": {"id": "i9", "type": "command_execution", "command": f"echo a{sep}b", "status": "in_progress"},
+            })
+            self.assertFalse(codex_commands_blocked_without_sandbox(stdout + "\n" + started, stderr), repr(sep))
 
 
 class CodexWindowsSandboxTests(unittest.TestCase):

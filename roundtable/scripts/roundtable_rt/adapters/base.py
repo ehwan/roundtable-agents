@@ -64,6 +64,16 @@ class RawActivityEvent:
     raw_paths: tuple[Any, ...] = ()
 
 
+def split_lines(text: str) -> list[str]:
+    """Split CLI JSONL or log text into physical lines on ``\n`` only (``\r`` is left for callers to strip).
+
+    ``str.splitlines`` also breaks on U+2028, U+2029, U+0085, and ASCII separators, which JSON
+    allows raw inside strings and which Rust and Node CLIs emit unescaped, so it would cut one
+    valid JSONL record into undecodable fragments.
+    """
+    return text.split("\n")
+
+
 def extract_json_object(text: str) -> dict[str, Any] | None:
     """Parse a JSON object from raw model output (tolerating an optional fenced block)."""
     s = text.strip()
@@ -76,7 +86,7 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
     except json.JSONDecodeError:
         pass
     if s.startswith("```"):
-        lines = s.splitlines()
+        lines = split_lines(s)
         if len(lines) >= 3 and lines[-1].strip().startswith("```"):
             inner = "\n".join(lines[1:-1]).strip()
             try:

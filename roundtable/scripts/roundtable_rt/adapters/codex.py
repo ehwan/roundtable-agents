@@ -14,6 +14,7 @@ from .base import (
     ParseContext,
     RawActivityEvent,
     extract_json_object,
+    split_lines,
 )
 
 CODEX_EFFORT_LEVELS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh")
@@ -47,9 +48,9 @@ def codex_commands_blocked_without_sandbox(stdout: str, stderr: str) -> bool:
     any such event, started or completed and with or without an exit code, proves that commands
     can launch, and the hint is suppressed.
     """
-    if not any(_CODEX_POLICY_REJECTION_RE.search(line) for line in stderr.splitlines()):
+    if not any(_CODEX_POLICY_REJECTION_RE.search(line) for line in split_lines(stderr)):
         return False
-    for line in stdout.splitlines():
+    for line in split_lines(stdout):
         line = line.strip()
         if not line.startswith("{") or '"command_execution"' not in line:
             continue
@@ -284,7 +285,7 @@ class CodexAdapter(AgentAdapter):
         last_agent_text: str | None = None
         error_messages: list[str] = []
 
-        for raw in stdout.splitlines():
+        for raw in split_lines(stdout):
             line = raw.strip()
             if not line:
                 continue

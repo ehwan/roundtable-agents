@@ -12,6 +12,7 @@ from .base import (
     ParseContext,
     RawActivityEvent,
     extract_json_object,
+    split_lines,
 )
 
 CLAUDE_EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
@@ -189,7 +190,7 @@ class ClaudeAdapter(AgentAdapter):
                             payload = item
                             break
             except json.JSONDecodeError:
-                for line in reversed(raw.splitlines()):
+                for line in reversed(split_lines(raw)):
                     line = line.strip()
                     if not line:
                         continue
