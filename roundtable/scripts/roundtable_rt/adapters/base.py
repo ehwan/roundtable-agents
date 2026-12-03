@@ -39,6 +39,9 @@ class CommandContext:
     last_message_path: Path | None = None
     model: str | None = None
     effort: str | None = None
+    # Native Windows only: sandbox backend the adapter should request explicitly.
+    # ``cli_runner`` sets it when the CLI's own config does not choose one.
+    windows_sandbox: str | None = None
 
 
 @dataclass(frozen=True)
@@ -133,6 +136,10 @@ class AgentAdapter(ABC):
     usage_scope_env_var: str | None = None
     usage_scope_cache_env_key: str | None = None
 
+    # Native Windows sandbox default. When set, ``cli_runner`` passes it through
+    # ``CommandContext.windows_sandbox`` unless the CLI's own config already picks one.
+    windows_sandbox_default: str | None = None
+
     @abstractmethod
     def build_command(self, ctx: CommandContext) -> list[str]:
         """Build verified non-interactive argv for read-only or write mode."""
@@ -165,3 +172,11 @@ class AgentAdapter(ABC):
     def usage_scope_from_version(self, returncode: int, stdout: bytes, stderr: bytes) -> str:
         """Derive default usage scope from a version probe's exit code and output."""
         return "per_call"
+
+    def native_config_path(self, env: dict[str, str], home: Path) -> Path | None:
+        """Return the CLI's own user config file for ``env``, or None if not applicable."""
+        return None
+
+    def config_sets_windows_sandbox(self, config_text: str) -> bool:
+        """Return True when the CLI's own config text already selects a Windows sandbox."""
+        return False

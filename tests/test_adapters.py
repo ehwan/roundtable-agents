@@ -44,7 +44,9 @@ from roundtable_rt.cli_runner import (  # noqa: E402
     parse_claude_output,
     parse_codex_output,
     resolve_cli_binary,
+    resolve_windows_sandbox,
 )
+from roundtable_rt.adapters.codex import codex_config_sets_windows_sandbox  # noqa: E402
 from roundtable_rt.config import render_config_template  # noqa: E402
 from roundtable_rt.constants import (  # noqa: E402
     DEFAULT_PARTICIPANTS,
@@ -786,6 +788,85 @@ class AgentAdapterTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             caps = json.loads(proc.stdout)
             self.assertEqual(caps["cli_api"], 1)
+
+
+class CodexWindowsSandboxTests(unittest.TestCase):
+    """Native Windows Codex needs an explicit sandbox backend or read-only exec rejects every command."""
+
+    def _codex_argv(self, mode: str, sid: str | None, windows_sandbox: str | None) -> list[str]:
+        cmd, _ = build_cli_command(
+            "codex",
+            "/bin/codex",
+            "/tmp/repo",
+            mode,
+            sid,
+            schema_path=Path("/tmp/schema.json"),
+            effort="medium",
+            windows_sandbox=windows_sandbox,
+        )
+        return cmd
+
+    def test_build_command_adds_sandbox_override_before_resume(self) -> None:
+        for mode in ("read-only", "write"):
+            plain = self._codex_argv(mode, None, None)
+            self.assertNotIn("windows.sandbox=unelevated", plain)
+            cmd = self._codex_argv(mode, None, "unelevated")
+            idx = cmd.index("windows.sandbox=unelevated")
+            self.assertEqual(cmd[idx - 1], "-c")
+            self.assertEqual(cmd[: idx - 1], plain[: idx - 1])
+            resumed = self._codex_argv(mode, "thr-1", "unelevated")
+            self.assertLess(resumed.index("windows.sandbox=unelevated"), resumed.index("resume"))
+
+    def test_build_command_ignores_unknown_sandbox_values(self) -> None:
+        self.assertEqual(self._codex_argv("read-only", None, "none; rm"), self._codex_argv("read-only", None, None))
+
+    def test_other_adapters_never_receive_the_override(self) -> None:
+        for participant in ("agy", "claude"):
+            self.assertIsNone(get_adapter(participant).windows_sandbox_default)
+            self.assertIsNone(resolve_windows_sandbox(participant, {}, is_windows=True, home=Path("/nonexistent")))
+
+    def test_config_detection(self) -> None:
+        detected = [
+            '[windows]\nsandbox = "elevated"\n',
+            '[ windows ] # comment\n  sandbox="unelevated"\n',
+            '["windows"]\n"sandbox" = "elevated"\n',
+            'model = "x"\nwindows.sandbox = "elevated"\n[features]\n',
+            'windows = { sandbox = "elevated" }\n',
+        ]
+        not_detected = [
+            "",
+            "# [windows]\n# sandbox = 'elevated'\n",
+            '[features]\nsandbox = "x"\n',
+            '[profiles.fast.windows]\nsandbox = "elevated"\n',
+            '[features]\nwindows.sandbox = "elevated"\n',
+            '[windows]\nsandbox_mode = "x"\n',
+            '[[windows]]\nsandbox = "elevated"\n',
+            'sandbox_mode = "read-only"\n',
+        ]
+        for text in detected:
+            self.assertTrue(codex_config_sets_windows_sandbox(text), text)
+        for text in not_detected:
+            self.assertFalse(codex_config_sets_windows_sandbox(text), text)
+
+    def test_resolve_respects_platform_and_user_codex_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            codex_home = Path(tmp) / "codex-home"
+            (home / ".codex").mkdir(parents=True)
+            codex_home.mkdir()
+
+            self.assertIsNone(resolve_windows_sandbox("codex", {}, is_windows=False, home=home))
+            # No config file at all -> default backend.
+            self.assertEqual(resolve_windows_sandbox("codex", {}, is_windows=True, home=home), "unelevated")
+
+            (home / ".codex" / "config.toml").write_text('[windows]\nsandbox = "elevated"\n', encoding="utf-8")
+            self.assertIsNone(resolve_windows_sandbox("codex", {}, is_windows=True, home=home))
+
+            # CODEX_HOME (for example from cli.codex_env) takes precedence over ~/.codex.
+            env = {"CODEX_HOME": str(codex_home)}
+            self.assertEqual(resolve_windows_sandbox("codex", env, is_windows=True, home=home), "unelevated")
+            (codex_home / "config.toml").write_bytes('﻿[windows]\nsandbox = "unelevated"\n'.encode("utf-8"))
+            self.assertIsNone(resolve_windows_sandbox("codex", env, is_windows=True, home=home))
 
 
 if __name__ == "__main__":

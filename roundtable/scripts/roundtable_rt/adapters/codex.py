@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from pathlib import Path
 from typing import Any, Iterator
 
 from .base import (
@@ -19,6 +20,51 @@ from .base import (
 CODEX_EFFORT_LEVELS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh")
 
 _CODEX_VERSION_RE = re.compile(r"codex-cli\s+(\d+)\.(\d+)\.(\d+)")
+
+# Native Windows: without a configured sandbox backend, `codex exec -s read-only` rejects
+# every shell command ("blocked by policy"), so participants cannot read the repository.
+# "unelevated" needs no administrator setup and keeps the requested -s policy.
+CODEX_WINDOWS_SANDBOX_DEFAULT = "unelevated"
+
+_TOML_TABLE_RE = re.compile(r"^\[\s*([^\[\]]+?)\s*\]\s*(?:#.*)?$")
+_TOML_KEY = r'(?:{name}|"{name}"|\'{name}\')'
+_SANDBOX_KEY_RE = re.compile(r"^" + _TOML_KEY.format(name="sandbox") + r"\s*=")
+_DOTTED_SANDBOX_RE = re.compile(
+    r"^" + _TOML_KEY.format(name="windows") + r"\s*\.\s*" + _TOML_KEY.format(name="sandbox") + r"\s*="
+)
+_INLINE_SANDBOX_RE = re.compile(
+    r"^" + _TOML_KEY.format(name="windows") + r"\s*=\s*\{[^}]*\b" + _TOML_KEY.format(name="sandbox") + r"\s*="
+)
+
+
+def _toml_table_name(header: str) -> str:
+    return ".".join(part.strip().strip("\"'") for part in header.split("."))
+
+
+def codex_config_sets_windows_sandbox(config_text: str) -> bool:
+    """Detect a top-level ``windows.sandbox`` choice in Codex's ``config.toml`` text.
+
+    Recognizes a ``[windows]`` table key, a dotted ``windows.sandbox`` key, and an inline
+    ``windows = { sandbox = ... }`` table. Profile-scoped settings are ignored because the
+    sub-CLI never selects a profile.
+    """
+    table = ""
+    for raw_line in config_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[["):
+            table = "[["  # array-of-tables never holds windows.sandbox
+            continue
+        header = _TOML_TABLE_RE.match(line)
+        if header:
+            table = _toml_table_name(header.group(1))
+            continue
+        if table == "windows" and _SANDBOX_KEY_RE.match(line):
+            return True
+        if table == "" and (_DOTTED_SANDBOX_RE.match(line) or _INLINE_SANDBOX_RE.match(line)):
+            return True
+    return False
 
 
 class CodexAdapter(AgentAdapter):
@@ -80,12 +126,16 @@ class CodexAdapter(AgentAdapter):
     usage_scope_env_var = "ROUNDTABLE_CODEX_USAGE_SCOPE"
     usage_scope_cache_env_key = "CODEX_HOME"
 
+    windows_sandbox_default = CODEX_WINDOWS_SANDBOX_DEFAULT
+
     def build_command(self, ctx: CommandContext) -> list[str]:
         sandbox = "read-only" if ctx.mode == "read-only" else "workspace-write"
         cmd: list[str] = [ctx.binary, "exec", "-s", sandbox, "-C", ctx.repo_root]
         if ctx.effort:
             # Strict single-key allowlist: never allow generic `-c` passthrough.
             cmd.extend(["-c", f"model_reasoning_effort={ctx.effort}"])
+        if ctx.windows_sandbox in ("unelevated", "elevated"):
+            cmd.extend(["-c", f"windows.sandbox={ctx.windows_sandbox}"])
         if ctx.native_session_id:
             cmd.append("resume")
         cmd.extend(["--json", "--output-schema", str(ctx.schema_path)])
@@ -116,6 +166,13 @@ class CodexAdapter(AgentAdapter):
         if item.get("status") == "failed":
             summary = "failed"
         yield RawActivityEvent(tool=tool, summary=summary, raw_paths=candidates)
+
+    def native_config_path(self, env: dict[str, str], home: Path) -> Path | None:
+        codex_home = env.get("CODEX_HOME", "").strip()
+        return (Path(codex_home) if codex_home else home / ".codex") / "config.toml"
+
+    def config_sets_windows_sandbox(self, config_text: str) -> bool:
+        return codex_config_sets_windows_sandbox(config_text)
 
     def version_probe_argv(self, binary: str, *, is_windows: bool = False) -> list[str] | None:
         base = os.path.basename(binary)

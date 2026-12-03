@@ -397,6 +397,7 @@ def build_cli_command(
     model: str | None = None,
     effort: str | None = None,
     schema_text: str | None = None,
+    windows_sandbox: str | None = None,
 ) -> tuple[list[str], str]:
     """Build verified non-interactive command line for a registered CLI adapter."""
     if mode not in ("read-only", "write"):
@@ -422,8 +423,40 @@ def build_cli_command(
         last_message_path=last_message_path,
         model=validated_model,
         effort=validated_effort,
+        windows_sandbox=windows_sandbox,
     )
     return adapter.build_command(ctx), repo_root
+
+
+_NATIVE_CONFIG_READ_LIMIT = 1024 * 1024
+
+
+def resolve_windows_sandbox(
+    participant: str,
+    env: dict[str, str],
+    *,
+    is_windows: bool = IS_WINDOWS,
+    home: Path | None = None,
+) -> str | None:
+    """Return the Windows sandbox backend to request for ``participant``, or None.
+
+    Applies only on native Windows to adapters that declare a default. A sandbox the
+    user already chose in the CLI's own config always wins, so Roundtable never
+    replaces a stronger backend (for example ``elevated``) with its default.
+    """
+    adapter = get_adapter(participant)
+    if not is_windows or not adapter.windows_sandbox_default:
+        return None
+    path = adapter.native_config_path(env, home if home is not None else Path.home())
+    if path is not None:
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read(_NATIVE_CONFIG_READ_LIMIT)
+        except OSError:
+            raw = b""
+        if adapter.config_sets_windows_sandbox(raw.decode("utf-8-sig", errors="replace")):
+            return None
+    return adapter.windows_sandbox_default
 
 
 _CODEX_USAGE_SCOPE_CACHE: dict[tuple[str, str | None], str] = {}
@@ -586,6 +619,7 @@ def run_sub_cli(
             model=model,
             effort=effort,
             schema_text=schema_text,
+            windows_sandbox=resolve_windows_sandbox(participant, env),
         )
 
         try:
