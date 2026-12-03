@@ -34,6 +34,7 @@ In a Git repository, each meeting defaults to project-local state under `<REPO_R
   - `roundtable status` — Read-only progress, usage, and live activity with `--watch`
   - `roundtable view` — Read-only repository session list, transcripts, summaries, decisions, and reviews
   - `roundtable verify --self` — Verify runtime archive manifest, Python 3.10+ interpreter, thin skills, and repo-local skill shadowing
+  - `roundtable verify --host-access --repo <REPO> [--participants <LIST>] [--json]` — Host-only, provider-free check of repo read/traverse, state/temp write, CLI executable and home-path access, and TCP socket creation
   - `roundtable self status` / `roundtable self rollback` — Inspect retained immutable archives and roll back atomically
 
 ## Install and Invoke
@@ -112,7 +113,11 @@ roundtable config show --setup --repo "<REPO_ROOT>" [--recipe review|plan|brains
 
 If `roundtable` is not on `PATH`, use `~/.local/bin/roundtable` (Windows PowerShell: `& "$env:USERPROFILE\.local\bin\roundtable.cmd"`) for every command below.
 
-Check `state_dir.writable` on every preview. If the configured state root is unwritable, report the exact path and error to the user. Handle onboarding in this order.
+Check `state_dir.writable` on every preview. If the configured state root is unwritable, report the exact path and error to the user.
+
+On a new host, sandbox, or after a participant `TIMEOUT`, run the provider-free host check from the same shell that will launch participants, before any charged call: `roundtable verify --host-access --repo "<REPO_ROOT>" --participants <LIST> --json`. Report every `confidence: "confirmed"` failure (`denied`, `missing`, `error`) with its `path`, `operation`, and `errno`. A confirmed `network` `denied` (`EPERM`/`EACCES`, or `WSAEACCES` on Windows, from every available address family) means only that this host process cannot create TCP sockets. Participants launched from it likely cannot reach providers either, so ask the user to allow network for the host instead of retrying. A permission denial in only some families is advisory, including when another family fails with a resource error such as `EMFILE`. In that case report each family's cause, keep provider reachability unverified, and do not ask the user for network permission. Entries with status `not_probed` or `repairable` mean the check did not create or repair the directory. Treat `advisory` entries and the `unverified` list (provider reachability, login, quota, child-sandbox access) as not checked, not as passed. A `TIMEOUT` result may carry `timeout_hint` (`PERMISSION_DENIED`, `NETWORK_ERROR`, `AUTH_EXPIRED`, `QUOTA_EXCEEDED`) taken from redacted stderr, and the private invoke error log keeps that stderr excerpt.
+
+Handle onboarding in this order.
 
 1. When `first_global_run` is true, there is no user config file. Present the four `durable_setup_keys` (`defaults.blind_rounds`, `defaults.cross_implement`, `defaults.review_policy`, and `defaults.profile`) with their effective values and sources, `recommended` values, `description`, and `choices` or `min` and `max` from `settings`. Offer three ways to apply the user's selections.
    - **This meeting only.** Continue with inherited settings or apply selected values with `init --blind-rounds`, `--cross-implement`, `--review-policy`, and `--profile`.

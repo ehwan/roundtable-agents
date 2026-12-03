@@ -287,7 +287,25 @@ Verify the installed user-space runtime archive manifest, pinned Python 3.10+ in
 ```bash
 roundtable verify --self
 roundtable verify --self --repo /path/to/repo --json
+roundtable verify --host-access --repo /path/to/repo --participants codex,claude --json
 ```
+
+`--host-access` is a host-only preflight that makes no provider request, runs no participant or repository program (Git runs with the hardened read-only argv), reads no credential files, and creates no directories and changes no permissions or DACLs, including on Windows. Each entry in `checks` reports `check`, `actor` (`host`), `operation`, `path`, `status` (`ok`, `denied`, `missing`, `error`, `unsupported`, `not_applicable`, `repairable`, `not_probed`), `confidence`, and a safe `errno`/`error` when available. `work_root` is the Git top level the meeting uses. Participant binaries and relative CLI homes are resolved against it, even when started from a subfolder.
+
+| Check | What is exercised | Confidence |
+| --- | --- | --- |
+| `repo` | open + list the repository directory and POSIX traverse permission | confirmed |
+| `repo` (write) | `os.access` only; the worktree is never written | advisory |
+| `git` | `git rev-parse --is-inside-work-tree --show-toplevel`. Only a path with no Git boundary is `not_applicable`. Under a boundary, a failure (metadata access denied, `dubious ownership`) is `denied`/`error` with a redacted stderr excerpt | confirmed |
+| `state` | strict validation, then create + drop an anonymous temp file in the existing dedicated state directory. A missing directory reports its nearest ancestor without writing. A directory only `init` can repair reports `repairable`. On Windows, a repository-local state directory (or one that could be, because its configured or resolved name is `.roundtable-tmp`) is never validated. Its validator opens a lock file under `%LOCALAPPDATA%\roundtable\locks` with `O_CREAT`, so the check reports `not_probed`. External state roots are validated and write-probed normally | confirmed / advisory |
+| `temp` | create + drop an anonymous temp file in the runner's private temp directory. On Windows, a missing directory is `not_probed` and a non-private one is `repairable`; neither is created or repaired | confirmed / advisory |
+| `network` | create and close an unconnected TCP socket per family (`AF_INET`, `AF_INET6`). A denial is confirmed only when every available family fails with a permission error (`EPERM`/`EACCES`, or the Winsock `WSAEACCES` on Windows). Partial denials are advisory, including a mix with resource errors such as `EMFILE`, which are reported as `error`. A missing family is `unsupported` | confirmed / advisory |
+| `executable` | resolve the participant binary exactly as `invoke` does and check execute access, without running it. `missing` fails only for explicitly listed participants | confirmed / advisory |
+| `cli_home` | `os.access` on the effective login/cache home from the child environment: `CLAUDE_CONFIG_DIR`/`~/.claude`, `CODEX_HOME`/`~/.codex`, or AGY `~/.gemini/antigravity-cli` (estimated, so every result for it, including `stat` denials, stays advisory). Values are taken literally, without `~` expansion, and relative values are joined to `work_root`. Contents are never opened | advisory |
+
+`ok` is false only for confirmed `denied`, `missing`, or `error` entries. Socket results describe only the host process. They do not prove DNS, proxy, TLS, provider reachability, login, quota, or access inside a participant's own sandbox, which are listed under `unverified`. Without `--self`, the output contains only the host-access result. Passing both flags returns `{"ok", "self", "host_access"}`. `verify --self` alone is unchanged.
+
+When a participant call hits `TIMEOUT`, the error type stays `TIMEOUT` and partial stdout is discarded. The stderr captured before the process tree was killed is redacted over the whole capture. An unterminated private key block, cut off by the kill or by the 64 KiB capture cap, is removed from its `BEGIN` marker to the end. Control characters are then removed, and the text is trimmed to its last 2048 characters. It is returned as `stderr_redacted` and written to the private `invoke-error-<participant>` diagnostic log. When stderr matches a known marker, `timeout_hint` (`PERMISSION_DENIED`, `NETWORK_ERROR`, `AUTH_EXPIRED`, `QUOTA_EXCEEDED`) is set and appended to the error message. Attempt accounting, refunds, and cursor preservation are unchanged.
 
 ### `roundtable install`
 
