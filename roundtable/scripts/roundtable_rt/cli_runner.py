@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import selectors
 import subprocess
 import tempfile
@@ -97,6 +98,73 @@ TRANSIENT_ERROR_MARKERS = (
     "overloaded",
     "connection reset",
 )
+
+# Host/child access denials that can stall a CLI until timeout (e.g. sandboxed socket creation).
+PERMISSION_DENIED_MARKERS = (
+    "operation not permitted",
+    "permission denied",
+    "eperm",
+    "eacces",
+    "access is denied",
+)
+
+NETWORK_ERROR_MARKERS = (
+    "enotfound",
+    "eai_again",
+    "getaddrinfo",
+    "econnrefused",
+    "enetunreach",
+    "ehostunreach",
+    "network is unreachable",
+    "name resolution",
+)
+
+MAX_TIMEOUT_STDERR_CHARS = 2048
+
+# A private key block whose END marker was lost (process killed on timeout, or the capture hit
+# MAX_STDERR_BYTES) never matches the complete-block pattern in SECRET_PATTERNS.
+_UNTERMINATED_PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*\Z")
+
+
+def redact_captured_text(text: str) -> str:
+    """Redact complete secrets, then drop any unterminated private key block through end of capture."""
+    redacted = redact_secrets(text)
+    # Complete blocks are already replaced, so any remaining BEGIN marker is unterminated.
+    return _UNTERMINATED_PRIVATE_KEY.sub("[REDACTED_PRIVATE_KEY]", redacted) if redacted else redacted
+
+
+def sanitize_diagnostic_text(text: str, limit: int = MAX_TIMEOUT_STDERR_CHARS, *, keep_tail: bool = True) -> str:
+    """Redact secrets and drop control characters before truncating diagnostic text.
+
+    Redaction runs on the whole captured text first so truncation cannot split a secret into an
+    unmatched (and therefore unredacted) fragment.
+    """
+    redacted = redact_captured_text(text)
+    cleaned = "".join(
+        ch for ch in redacted
+        if ch in "\n\t" or not unicodedata.category(ch).startswith("C")
+    )
+    cleaned = cleaned.strip()
+    if len(cleaned) > limit:
+        # On timeout the tail usually carries the final, most specific error.
+        cleaned = cleaned[-limit:] if keep_tail else cleaned[:limit]
+    return cleaned
+
+
+def classify_timeout_hint(stderr: str) -> str | None:
+    """Best-effort cause hint for a TIMEOUT from captured stderr; ``None`` when nothing matches."""
+    lowered = stderr.lower()
+    if not lowered:
+        return None
+    if any(m in lowered for m in AUTH_ERROR_MARKERS):
+        return "AUTH_EXPIRED"
+    if any(m in lowered for m in QUOTA_ERROR_MARKERS):
+        return "QUOTA_EXCEEDED"
+    if any(m in lowered for m in PERMISSION_DENIED_MARKERS):
+        return "PERMISSION_DENIED"
+    if any(m in lowered for m in NETWORK_ERROR_MARKERS) or any(m in lowered for m in TRANSIENT_ERROR_MARKERS):
+        return "NETWORK_ERROR"
+    return None
 
 
 def resolve_cli_binary(participant: str, *, repo_root: str | Path | None = None) -> str | None:
@@ -262,8 +330,12 @@ def _stream_process(
         if not stderr_done.wait(remaining()):
             raise subprocess.TimeoutExpired(proc.args, timeout)
         return stdout, stderr
-    except BaseException:
+    except BaseException as exc:
         kill_process_tree(proc)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            # Hand the bounded stderr buffer (not stdout) to the caller for diagnostics; the
+            # drainer finishes in ``finally`` before the caller reads it.
+            exc.stderr = stderr
         raise
     finally:
         stop.set()
@@ -370,8 +442,10 @@ def _stream_process_threaded(
         if threads[2].is_alive():
             raise subprocess.TimeoutExpired(proc.args, timeout)
         return stdout, stderr
-    except BaseException:
+    except BaseException as exc:
         kill_process_tree(proc)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            exc.stderr = stderr  # Bounded stderr only; partial stdout never becomes a speech act.
         raise
     finally:
         # Closing the Job Object reaps descendants that still hold the pipes open, so the
@@ -689,6 +763,14 @@ def run_sub_cli(
                 f"{participant} call exceeded timeout ({timeout_seconds}s)"
                 if timed_out else f"{participant} stdout exceeded {MAX_STDOUT_BYTES} bytes"
             )
+            stderr_clean = ""
+            timeout_hint = None
+            if timed_out:
+                raw_stderr = exc.stderr if isinstance(exc.stderr, (bytes, bytearray)) else b""
+                stderr_clean = sanitize_diagnostic_text(bytes(raw_stderr).decode("utf-8", errors="replace"))
+                timeout_hint = classify_timeout_hint(stderr_clean)
+                if timeout_hint:
+                    detail += f"; stderr suggests {timeout_hint}"
             return {
                 "ok": False,
                 "spawned": True,
@@ -699,7 +781,8 @@ def run_sub_cli(
                 "native_session_id": native_session_id,
                 "speech_act": None,
                 "usage": None,
-                "stderr_redacted": "",
+                "stderr_redacted": stderr_clean,
+                "timeout_hint": timeout_hint,
             }
 
         elapsed = round(time.monotonic() - started, 3)
@@ -748,13 +831,13 @@ def run_sub_cli(
                 "ok": False,
                 "spawned": True,
                 "error_type": err_type,
-                "error_message": redact_secrets(err_detail[:1024]),
+                "error_message": redact_captured_text(err_detail)[:1024],
                 "returncode": proc.returncode,
                 "elapsed_seconds": elapsed,
                 "native_session_id": extracted_sid,
                 "speech_act": None,
                 "usage": usage,
-                "stderr_redacted": redact_secrets(stderr[:2048]),
+                "stderr_redacted": redact_captured_text(stderr)[:2048],
                 "warnings": runner_warnings,
             }
 
@@ -770,7 +853,7 @@ def run_sub_cli(
                 "native_session_id": extracted_sid,
                 "speech_act": None,
                 "usage": usage,
-                "stderr_redacted": redact_secrets(stderr[:2048]),
+                "stderr_redacted": redact_captured_text(stderr)[:2048],
                 "warnings": runner_warnings,
             }
 
@@ -786,7 +869,7 @@ def run_sub_cli(
                 "native_session_id": extracted_sid,
                 "speech_act": None,
                 "usage": usage,
-                "stderr_redacted": redact_secrets(stderr[:2048]),
+                "stderr_redacted": redact_captured_text(stderr)[:2048],
                 "warnings": runner_warnings,
             }
 

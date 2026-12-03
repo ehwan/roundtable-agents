@@ -3246,6 +3246,7 @@ def invoke_participant(
                     "remediation_hint": remediation_hint,
                     "returncode": result.get("returncode"),
                     "stderr": result.get("stderr_redacted", ""),
+                    "timeout_hint": result.get("timeout_hint"),
                     "cursor_preserved": state["participants"][participant]["cursor"],
                 },
             )

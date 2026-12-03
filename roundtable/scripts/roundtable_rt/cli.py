@@ -169,6 +169,20 @@ def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def _print_host_access(res: dict[str, Any]) -> None:
+    print(f"Host access     : {res['repo']} (participants: {', '.join(res['participants']) or '-'})")
+    for c in res["checks"]:
+        label = {"ok": "OK", "not_applicable": "N/A"}.get(c["status"], c["status"].upper())
+        tag = "" if c["confidence"] == "confirmed" else " (advisory)"
+        who = f"{c['participant']}: " if c.get("participant") else ""
+        where = f" {c['path']}" if c.get("path") else ""
+        err = f" [{c['errno'] or 'error'}: {c['error']}]" if c.get("error") else ""
+        note = f" - {c['detail']}" if c.get("detail") else ""
+        print(f"  [{label}]{tag} {c['check']}: {who}{c['operation']}{where}{err}{note}")
+    print("  Not verified by the host: " + "; ".join(res["unverified"]))
+    print("Host access check passed." if res["ok"] else f"Host access check failed ({res['failures']} confirmed failure(s)).")
+
+
 MAX_TEXT_FILE_BYTES = 1024 * 1024
 _TEXT_FILE_DESTS: dict[str, tuple[str, bool]] = {}
 
@@ -540,6 +554,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ver = sub.add_parser("verify", help="Verify Roundtable installation integrity (--self) or host environment")
     p_ver.add_argument("--self", dest="verify_self", action="store_true", help="Verify runtime archive manifest, Python interpreter, thin skills, and repo shadowing")
     p_ver.add_argument("--bin-dir", default=None, help="User-space bin directory containing roundtable launcher (default ~/.local/bin)")
+    p_ver.add_argument("--host-access", dest="host_access", action="store_true", help="Check host repo/state/temp/CLI-home access and TCP socket creation without any provider call")
+    p_ver.add_argument("--participants", default=None, help="Comma-separated participants for --host-access (default: all registered)")
     p_ver.add_argument("--repo", default=None, help="Target repository path to check for project-local skill shadowing")
     p_ver.add_argument("--json", dest="as_json", action="store_true")
 
@@ -1158,8 +1174,36 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "verify":
+            if args.participants is not None and not args.host_access:
+                raise ValueError("--participants requires --host-access")
+            host_res = None
+            if args.host_access:
+                from .preflight import verify_host_access
+
+                selected = None
+                if args.participants is not None:
+                    selected = [p.strip() for p in args.participants.split(",") if p.strip()]
+                host_res = verify_host_access(args.repo, selected)
+                if not args.verify_self:
+                    if args.as_json:
+                        _print_json(host_res)
+                    else:
+                        _print_host_access(host_res)
+                    return 0 if host_res["ok"] else 1
             bin_dir = Path(args.bin_dir).expanduser() if args.bin_dir else None
             res = verify_self(bin_dir=bin_dir, repo_root=args.repo)
+            if host_res is not None:
+                combined = {"ok": bool(res["ok"] and host_res["ok"]), "self": res, "host_access": host_res}
+                if args.as_json:
+                    _print_json(combined)
+                else:
+                    _print_host_access(host_res)
+                    for warn in res["warnings"]:
+                        print(f"  [WARN] {warn}", file=sys.stderr)
+                    for err in res["errors"]:
+                        print(f"  [FAIL] {err}", file=sys.stderr)
+                    print("Self-verification passed." if res["ok"] else "Self-verification failed.")
+                return 0 if combined["ok"] else 1
             if args.as_json:
                 _print_json(res)
             else:
