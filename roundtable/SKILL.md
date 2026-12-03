@@ -192,10 +192,11 @@ Meetings that start in discussion open with one blind round by default. Use `def
    ```
    - Never drop out of Roundtable to edit files solo after approval unless the user explicitly opts out. For a completed read-only meeting (`plan`, `brainstorm`, `review`, or `discuss`), start a new `full`-mode meeting (`roundtable init ... --mode full`) seeded with the approved scope or decision in `--agenda`.
    - Invoke the designated sub-CLI implementer with `roundtable step <ID> --execute` (or `roundtable invoke <ID> --participant <IMPL> --role implementer --mode write --task "<TASK>"`).
-3. Execute tests directly on the host (`run-test` runs argv without shell by default and never runs a program located inside the repository in argv mode; pass `--shell` to run a repository test script on purpose. It checks for tree mutation and binds observed `exit_code=0` to `snapshot_id`):
+3. After implementation, run the agreed tests on the host before review. Implementers can run focused checks for feedback while editing. Reuse a passing host result for the agreed tests if it already matches the current `snapshot_id`.
    ```bash
    roundtable run-test <ID> --command "<TEST_CMD>"
    ```
+   `run-test` checks for tree mutation and binds the observed exit code to `snapshot_id`. It uses argv by default and refuses programs inside the repository in that mode. Pass `--shell` to run a repository test script on purpose.
 4. Release write lock and capture the review target snapshot:
    ```bash
    roundtable phase <ID> review
@@ -203,7 +204,7 @@ Meetings that start in discussion open with one blind round by default. Use `def
 5. Run the independent sub-CLI reviewer (`reviewer != implementer`) in read-only mode against the exact `snapshot_id`:
    - Run `roundtable step <ID> --execute` (or `roundtable invoke <ID> --participant <REV> --role reviewer --mode read-only --task "Review snapshot"`).
 6. Verdict handling:
-   - `REQUEST_CHANGES`: return to `phase implement` (authorized per unconsumed `REQUEST_CHANGES`, up to `max_revisions`), re-test with `run-test`, and re-review the new `snapshot_id`.
+   - `REQUEST_CHANGES`: return to `phase implement` (authorized per unconsumed `REQUEST_CHANGES`, up to `max_revisions`). If the snapshot changes, run the agreed tests on the new snapshot before re-review.
    - `REDESIGN`: return to `phase discuss`.
    - `APPROVE`: verify designated reviewer approval + observed `run-test` pass on the exact snapshot, then finalize:
      ```bash
