@@ -121,8 +121,9 @@ For a live smoke run, record the exact versions of the host and participant CLIs
 
 | Date | Roundtable commit | OS / build | Python | CLI versions | Check | Result |
 | --- | --- | --- | --- | --- | --- | --- |
-| 2026-12-03 | Unrecorded | Native Windows (build unrecorded) | Unrecorded | Codex CLI 0.172.0 and 0.173.0 | Shell command refusal with the Windows sandbox backend unset | The policy refusal appeared in Codex stderr. [0.172.0 sample](../tests/test_adapters.py#L921) · [0.173.0 capture](../tests/fixtures/codex_windows_blocked_0173/stderr.txt) |
+| 2026-12-03 | `23b192f` (0.172.0) · `df2c34f` (0.173.0) | Windows 11 Pro 10.0.26300.9974 (x86-64) | 3.15.2 | Codex CLI 0.172.0 and 0.173.0 | Shell command refusal with the Windows sandbox backend unset | The policy refusal appeared in Codex stderr. [0.172.0 sample](../tests/test_adapters.py#L921) · [0.173.0 capture](../tests/fixtures/codex_windows_blocked_0173/stderr.txt) |
 | 2026-12-03 | `e6b705c` | Ubuntu 22.04.5 LTS on WSL2 (x86-64) | 3.10.12 | Mock sub-CLIs | `python3 -B -m unittest discover -s tests -v` | 219 passed, 9 Windows-only skips, 0 failed. |
+| 2026-12-03 | `31b5eea` | Windows 11 Pro 10.0.26300.9974 (x86-64) | 3.15.2 | Mock sub-CLIs | `python -B -m unittest discover -s tests` | 228 ran, 12 skipped, 0 failed. |
 
 ### Install from source
 
