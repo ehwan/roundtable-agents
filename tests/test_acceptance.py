@@ -1394,15 +1394,21 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         sid = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "Sync Guard", "--agenda", "Guard"])["session_id"]
         rc, _, error = sync([], expect_ok=False)
         self.assertNotEqual(rc, 0)
-        self.assertIn(sid, error)
+        self.assertIn(f"roundtable pause {sid}", json.loads(error)["error"])
         self.assertTrue(stale.exists())
 
         self._json(self.meeting_sh, ["pause", sid])
+        sync([])
+        self.assertFalse(stale.exists())
+
+        stale.touch()
         state_path = self.state_dir / "sessions" / sid / "state.json"
         state = json.loads(state_path.read_text())
         state["active_call"] = {"pid": os.getpid()}
         state_path.write_text(json.dumps(state))
-        self.assertNotEqual(sync([], expect_ok=False)[0], 0)
+        rc, _, error = sync([], expect_ok=False)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Wait for the current call to finish", json.loads(error)["error"])
         self.assertTrue(stale.exists())
 
         inode = destination.stat().st_ino

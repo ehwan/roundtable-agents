@@ -226,6 +226,16 @@ python3 -I -B packaging/build_zipapp.py --out-dir dist
 
 Installation and self-verification in a plain folder work without Git. Discussion and planning in plain folders also work without it. Git is required for meetings in Git repositories, snapshot verification, and diff-based review.
 
+### Update with an active session
+
+If the installer reports an active session, wait for any running call to finish. Run the pause command printed by the installer from the session's repository with its usual state directory settings.
+
+```bash
+roundtable pause RT-20261130-101012-a8c4
+```
+
+If pause reports `RECOVERY_REQUIRED`, run `roundtable recover RT-20261130-101012-a8c4` and retry the pause. Once the session is paused, rerun the installer. Use installer `--force` to update while the session is active.
+
 ### `scripts/dev_sync.sh` (Repository Development Only)
 
 Refresh the development install directly from the source checkout. The Bash helper runs the Python installer against the checkout. Use `--check` to compare the installed host skills with the source or `--force` to replace an installation while a session is active.

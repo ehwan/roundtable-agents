@@ -35,7 +35,7 @@ from .constants import (
 )
 from .git_ops import is_git_repo, resolve_repo_root
 from .platform_compat import IS_WINDOWS, SUPPORTS_DIR_FD, private_temp_dir, directory_lock, is_link_like, is_pid_alive, is_windows_alias_stub, lock_fd, replace_file
-from .platform_compat import lstat_is_link_like  # Junction-aware on Windows
+from .platform_compat import lstat_is_link_like, validate_session_id
 from .security import get_runtime_path, is_path_within, is_zipapp_runtime, resolve_safe_executable
 from .storage import read_json
 
@@ -457,8 +457,18 @@ def _has_active_sessions(state_roots: list[Path]) -> str | None:
             running = any(
                 type(pid) is int and is_pid_alive(pid) for pid in (call.get("pid"), call.get("host_pid"))
             )
-            if state.get("status") == "active" or running:
-                return f"Active roundtable session {state_path.parent.name}; close it or use --force"
+            active = state.get("status") == "active"
+            if active or running:
+                try:
+                    session_id = validate_session_id(state_path.parent.name)
+                except ValueError:
+                    return f"Cannot manage a session with an invalid ID at {state_path!s}."
+                message = f"Active roundtable session {session_id}."
+                if running:
+                    message += " Wait for the current call to finish."
+                if active:
+                    message += f" Run 'roundtable pause {session_id}' if the session is still active."
+                return message + " Then retry the installation, or use --force to install now."
     return None
 
 
