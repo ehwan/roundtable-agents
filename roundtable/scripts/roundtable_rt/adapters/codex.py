@@ -14,11 +14,54 @@ from .base import (
     ParseContext,
     RawActivityEvent,
     extract_json_object,
+    split_lines,
 )
 
 CODEX_EFFORT_LEVELS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh")
 
 _CODEX_VERSION_RE = re.compile(r"codex-cli\s+(\d+)\.(\d+)\.(\d+)")
+
+# Native Windows: without a sandbox backend, `codex exec` rejects every shell command with
+# "blocked by policy", so a participant cannot read the repository. Roundtable never picks a
+# backend on its own (Codex may load one from config sources Roundtable cannot see); the user
+# opts in with `cli.codex_windows_sandbox`, and a blocked call produces a warning.
+CODEX_WINDOWS_SANDBOX_CHOICES: tuple[str, ...] = ("unelevated", "elevated")
+
+# Codex's own tool-router log line for a command refused before it starts. Codex writes it to
+# stderr; model text never goes there under `--json`. Observed verbatim in codex-cli 0.172.0 and
+# 0.173.0 (tests/fixtures/codex_windows_blocked_0173):
+#   <ts> ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message:
+#   "Rejected(\"`<command>` rejected: blocked by policy\")" }
+# The pattern requires that prefix and anchors the refusal reason at the end of the line, so a
+# command or file name that merely contains the phrase, with another failure reason, never matches.
+_CODEX_POLICY_REJECTION_RE = re.compile(
+    r"\bERROR codex_core::tools::router: error=exec_command failed: CreateProcess \{ message: "
+    r'"Rejected\(\\"`.*` rejected: blocked by policy\\"\)" \}\s*$'
+)
+
+
+def codex_commands_blocked_without_sandbox(stdout: str, stderr: str) -> bool:
+    """Best-effort hint: Codex logged a policy refusal and no shell command started at all.
+
+    A refusal alone is not enough, because a policy can refuse one command while others run.
+    A refused command emits no ``command_execution`` event (observed in 0.172.0 and 0.173.0), so
+    any such event, started or completed and with or without an exit code, proves that commands
+    can launch, and the hint is suppressed.
+    """
+    if not any(_CODEX_POLICY_REJECTION_RE.search(line) for line in split_lines(stderr)):
+        return False
+    for line in split_lines(stdout):
+        line = line.strip()
+        if not line.startswith("{") or '"command_execution"' not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        item = event.get("item") if isinstance(event, dict) else None
+        if isinstance(item, dict) and item.get("type") == "command_execution":
+            return False
+    return True
 
 
 class CodexAdapter(AgentAdapter):
@@ -80,12 +123,24 @@ class CodexAdapter(AgentAdapter):
     usage_scope_env_var = "ROUNDTABLE_CODEX_USAGE_SCOPE"
     usage_scope_cache_env_key = "CODEX_HOME"
 
+    windows_sandbox_config_key = "cli.codex_windows_sandbox"
+    windows_sandbox_config_name = "codex_windows_sandbox"
+    windows_sandbox_env_var = "ROUNDTABLE_CODEX_WINDOWS_SANDBOX"
+    windows_sandbox_choices = CODEX_WINDOWS_SANDBOX_CHOICES
+    windows_sandbox_description = (
+        "Native Windows only: Codex sandbox backend passed as `-c windows.sandbox=<value>` "
+        "(unelevated or elevated). Unset passes nothing, so Codex uses its own config. Without "
+        "any backend, Codex rejects every shell command and cannot read the repository."
+    )
+
     def build_command(self, ctx: CommandContext) -> list[str]:
         sandbox = "read-only" if ctx.mode == "read-only" else "workspace-write"
         cmd: list[str] = [ctx.binary, "exec", "-s", sandbox, "-C", ctx.repo_root]
         if ctx.effort:
             # Strict single-key allowlist: never allow generic `-c` passthrough.
             cmd.extend(["-c", f"model_reasoning_effort={ctx.effort}"])
+        if ctx.windows_sandbox in CODEX_WINDOWS_SANDBOX_CHOICES:
+            cmd.extend(["-c", f"windows.sandbox={ctx.windows_sandbox}"])
         if ctx.native_session_id:
             cmd.append("resume")
         cmd.extend(["--json", "--output-schema", str(ctx.schema_path)])
@@ -116,6 +171,9 @@ class CodexAdapter(AgentAdapter):
         if item.get("status") == "failed":
             summary = "failed"
         yield RawActivityEvent(tool=tool, summary=summary, raw_paths=candidates)
+
+    def commands_blocked_without_sandbox(self, stdout: str, stderr: str) -> bool:
+        return codex_commands_blocked_without_sandbox(stdout, stderr)
 
     def version_probe_argv(self, binary: str, *, is_windows: bool = False) -> list[str] | None:
         base = os.path.basename(binary)
@@ -227,7 +285,7 @@ class CodexAdapter(AgentAdapter):
         last_agent_text: str | None = None
         error_messages: list[str] = []
 
-        for raw in stdout.splitlines():
+        for raw in split_lines(stdout):
             line = raw.strip()
             if not line:
                 continue

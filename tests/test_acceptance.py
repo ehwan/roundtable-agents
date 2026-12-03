@@ -799,6 +799,53 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertEqual(r_q["error_type"], "QUOTA_EXCEEDED")
         self.assertEqual(r_q["status"], "paused")
 
+    # A08b: Codex Windows sandbox is opt-in; blocked commands surface a warning instead of passing silently
+    def test_A08b_codex_windows_sandbox_opt_in_and_blocked_warning(self) -> None:
+        repo = _init_git_repo(self.tmp / "repo_a08b")
+        s = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "A08b", "--agenda", "Sandbox", "--blind-rounds", "0"])
+        sid = s["session_id"]
+        # Real codex-cli 0.173.0 stderr for commands refused without a Windows sandbox backend.
+        blocked = (WORKSPACE_ROOT / "tests" / "fixtures" / "codex_windows_blocked_0173" / "stderr.txt").read_text(encoding="utf-8")
+        self._set_script("codex", [{"stderr_text": blocked}, {"stderr_text": blocked}])
+
+        # Unset: nothing is passed; on Windows the blocked call is reported, never silently OK.
+        r_unset = self._json(self.invoke_sh, [sid, "--participant", "codex"])
+        self.assertTrue(r_unset["ok"])
+        self.assertFalse(any(a.startswith("windows.sandbox=") for a in self._get_calls("codex")[0]["args"]))
+        unset_warnings = [w for w in r_unset["warnings"] if w.startswith("WINDOWS_SANDBOX_UNSET")]
+        self.assertEqual(len(unset_warnings), 1 if IS_WINDOWS else 0)
+
+        # Opt-in: the selected backend is passed on Windows only, and the warning goes away.
+        env = dict(self.env, ROUNDTABLE_CODEX_WINDOWS_SANDBOX="unelevated")
+        rc, out, err = self._run(self.invoke_sh, [sid, "--participant", "codex"], env=env)
+        r_set = json.loads(out.strip() or err.strip())
+        self.assertTrue(r_set["ok"])
+        args = self._get_calls("codex")[1]["args"]
+        self.assertEqual("windows.sandbox=unelevated" in args, IS_WINDOWS)
+        self.assertFalse(any(w.startswith("WINDOWS_SANDBOX_UNSET") for w in r_set["warnings"]))
+
+        # A normal answer that merely quotes the phrase is not a refusal.
+        s_quote = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "A08b-q", "--agenda", "Quote", "--blind-rounds", "0"])
+        self._set_script("codex", [{"speech_act": {"content": "Docs say Codex may log 'rejected: blocked by policy'."}}])
+        r_quote = self._json(self.invoke_sh, [s_quote["session_id"], "--participant", "codex"])
+        self.assertTrue(r_quote["ok"])
+        self.assertFalse(any(w.startswith("WINDOWS_SANDBOX_UNSET") for w in r_quote["warnings"]))
+
+        # A failed call that logged the refusal still carries the warning (Windows only).
+        s_fail = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "A08b-f", "--agenda", "Fail", "--blind-rounds", "0"])
+        self._set_script("codex", [{"exit_code": 1, "stderr": blocked}])
+        r_fail = self._json(self.invoke_sh, [s_fail["session_id"], "--participant", "codex"], expect_ok=False)
+        self.assertFalse(r_fail["ok"])
+        fail_warnings = [w for w in r_fail["warnings"] if w.startswith("WINDOWS_SANDBOX_UNSET")]
+        self.assertEqual(len(fail_warnings), 1 if IS_WINDOWS else 0)
+
+        # An invalid opt-in value fails loudly on every platform instead of being ignored.
+        bad_env = dict(self.env, ROUNDTABLE_CODEX_WINDOWS_SANDBOX="Elevated")
+        rc, out, err = self._run(self.invoke_sh, [sid, "--participant", "codex"], expect_ok=False, env=bad_env)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("cli.codex_windows_sandbox: invalid value 'Elevated'", out + err)
+        self.assertEqual(len(self._get_calls("codex")), 1, "codex must not be launched with an invalid value")
+
     # A09: Discussion/revision cap, no independent reviewer, failing tests cannot pass complete
     def test_A09_caps_and_mandatory_review_test_gates(self) -> None:
         repo = _init_git_repo(self.tmp / "repo_a09")

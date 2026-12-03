@@ -88,6 +88,8 @@ def main() -> int:
         print(json.dumps(event), flush=True)
     if behavior.get("stderr_bytes"):
         print("x" * behavior["stderr_bytes"], file=sys.stderr, flush=True)
+    if behavior.get("stderr_text"):
+        print(behavior["stderr_text"], file=sys.stderr, flush=True)
     if behavior.get("stdout_bytes"):
         sys.stdout.write("x" * behavior["stdout_bytes"])
         sys.stdout.flush()

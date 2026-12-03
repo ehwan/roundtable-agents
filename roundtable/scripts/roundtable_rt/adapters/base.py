@@ -39,6 +39,8 @@ class CommandContext:
     last_message_path: Path | None = None
     model: str | None = None
     effort: str | None = None
+    # Native Windows only: sandbox backend the user chose for this CLI, or None to pass nothing.
+    windows_sandbox: str | None = None
 
 
 @dataclass(frozen=True)
@@ -62,6 +64,16 @@ class RawActivityEvent:
     raw_paths: tuple[Any, ...] = ()
 
 
+def split_lines(text: str) -> list[str]:
+    """Split CLI JSONL or log text into physical lines on ``\n`` only (``\r`` is left for callers to strip).
+
+    ``str.splitlines`` also breaks on U+2028, U+2029, U+0085, and ASCII separators, which JSON
+    allows raw inside strings and which Rust and Node CLIs emit unescaped, so it would cut one
+    valid JSONL record into undecodable fragments.
+    """
+    return text.split("\n")
+
+
 def extract_json_object(text: str) -> dict[str, Any] | None:
     """Parse a JSON object from raw model output (tolerating an optional fenced block)."""
     s = text.strip()
@@ -74,7 +86,7 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
     except json.JSONDecodeError:
         pass
     if s.startswith("```"):
-        lines = s.splitlines()
+        lines = split_lines(s)
         if len(lines) >= 3 and lines[-1].strip().startswith("```"):
             inner = "\n".join(lines[1:-1]).strip()
             try:
@@ -133,6 +145,13 @@ class AgentAdapter(ABC):
     usage_scope_env_var: str | None = None
     usage_scope_cache_env_key: str | None = None
 
+    # Optional user-selected native Windows sandbox backend (opt-in; never auto-selected)
+    windows_sandbox_config_key: str | None = None
+    windows_sandbox_config_name: str | None = None
+    windows_sandbox_env_var: str | None = None
+    windows_sandbox_choices: tuple[str, ...] = ()
+    windows_sandbox_description: str | None = None
+
     @abstractmethod
     def build_command(self, ctx: CommandContext) -> list[str]:
         """Build verified non-interactive argv for read-only or write mode."""
@@ -165,3 +184,11 @@ class AgentAdapter(ABC):
     def usage_scope_from_version(self, returncode: int, stdout: bytes, stderr: bytes) -> str:
         """Derive default usage scope from a version probe's exit code and output."""
         return "per_call"
+
+    def commands_blocked_without_sandbox(self, stdout: str, stderr: str) -> bool:
+        """Return True when the CLI's own logs show every shell command refused by policy.
+
+        Used only on native Windows while no sandbox backend is selected, to explain a
+        participant that could not read the repository. Must not match model-authored text.
+        """
+        return False

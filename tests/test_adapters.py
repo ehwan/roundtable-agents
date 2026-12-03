@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -44,8 +45,12 @@ from roundtable_rt.cli_runner import (  # noqa: E402
     parse_claude_output,
     parse_codex_output,
     resolve_cli_binary,
+    resolve_windows_sandbox,
+    windows_sandbox_warnings,
 )
-from roundtable_rt.config import render_config_template  # noqa: E402
+from roundtable_rt.adapters.base import extract_json_object, split_lines  # noqa: E402
+from roundtable_rt.adapters.codex import codex_commands_blocked_without_sandbox  # noqa: E402
+from roundtable_rt.config import SCHEMA_BY_KEY, render_config_template, validate_config_entry  # noqa: E402
 from roundtable_rt.constants import (  # noqa: E402
     DEFAULT_PARTICIPANTS,
     PARTICIPANTS,
@@ -786,6 +791,196 @@ class AgentAdapterTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             caps = json.loads(proc.stdout)
             self.assertEqual(caps["cli_api"], 1)
+
+
+class JsonlLineSplittingTests(unittest.TestCase):
+    """CLI JSONL is split on "\\n" only: str.splitlines would cut records at raw U+2028 and friends."""
+
+    # Line breaks for str.splitlines that JSON permits unescaped inside strings (Rust and Node
+    # CLIs emit them raw). Control characters such as \x1c are escaped in valid JSON anyway.
+    SEPARATORS = (" ", " ", "\x85")
+
+    @staticmethod
+    def _raw(obj: dict) -> str:
+        return json.dumps(obj, ensure_ascii=False)
+
+    def test_split_lines_keeps_unicode_separators_inside_records(self) -> None:
+        for sep in self.SEPARATORS:
+            record = self._raw({"text": f"a{sep}b"})
+            self.assertEqual(split_lines(f"{record}\n{record}\r\n"), [record, record + "\r", ""])
+            self.assertGreater(len(record.splitlines()), 1, "precondition: splitlines would cut it")
+
+    def test_parsers_keep_records_with_raw_unicode_separators(self) -> None:
+        for sep in self.SEPARATORS:
+            act = dict(_sample_speech_act(), content=f"line one{sep}line two")
+            with self.subTest(cli="codex", sep=repr(sep)), tempfile.TemporaryDirectory() as tmp:
+                empty_last = Path(tmp) / "last.json"
+                empty_last.write_text("", encoding="utf-8")
+                stdout = "\n".join([
+                    self._raw({"type": "thread.started", "thread_id": "thr-u"}),
+                    self._raw({"type": "item.completed", "item": {"type": "agent_message", "text": self._raw(act)}}),
+                ])
+                parsed = parse_codex_output(stdout, empty_last)
+                self.assertEqual(parsed["native_session_id"], "thr-u")
+                self.assertEqual(parsed["speech_act"], act)
+            with self.subTest(cli="agy", sep=repr(sep)):
+                stdout = "\n".join([
+                    self._raw({"event": "init", "conversation_id": "conv-u"}),
+                    self._raw({"event": "result", "result": {"status": "SUCCESS", "structured_output": act}}),
+                ])
+                self.assertEqual(parse_agy_output(stdout)["speech_act"], act)
+            with self.subTest(cli="claude", sep=repr(sep)):
+                stdout = "\n".join([
+                    self._raw({"type": "system", "subtype": "init", "session_id": "ses-u"}),
+                    self._raw({"type": "result", "session_id": "ses-u", "is_error": False, "structured_output": act}),
+                ])
+                self.assertEqual(parse_claude_output(stdout)["speech_act"], act)
+            with self.subTest(cli="fenced", sep=repr(sep)):
+                self.assertEqual(extract_json_object(f"```json\n{self._raw(act)}\n```"), act)
+
+    def test_blocked_hint_sees_started_command_with_raw_separator(self) -> None:
+        fixture = REPO_ROOT / "tests" / "fixtures" / "codex_windows_blocked_0173"
+        stdout = (fixture / "stdout.jsonl").read_text(encoding="utf-8")
+        stderr = (fixture / "stderr.txt").read_text(encoding="utf-8")
+        for sep in self.SEPARATORS:
+            started = self._raw({
+                "type": "item.started",
+                "item": {"id": "i9", "type": "command_execution", "command": f"echo a{sep}b", "status": "in_progress"},
+            })
+            self.assertFalse(codex_commands_blocked_without_sandbox(stdout + "\n" + started, stderr), repr(sep))
+
+
+class CodexWindowsSandboxTests(unittest.TestCase):
+    """Codex Windows sandbox is opt-in: Roundtable never picks a backend on its own."""
+
+    def _codex_argv(self, mode: str, sid: str | None, windows_sandbox: str | None) -> list[str]:
+        cmd, _ = build_cli_command(
+            "codex",
+            "/bin/codex",
+            "/tmp/repo",
+            mode,
+            sid,
+            schema_path=Path("/tmp/schema.json"),
+            effort="medium",
+            windows_sandbox=windows_sandbox,
+        )
+        return cmd
+
+    def test_build_command_adds_selected_backend_before_resume(self) -> None:
+        for backend in ("unelevated", "elevated"):
+            for mode in ("read-only", "write"):
+                plain = self._codex_argv(mode, None, None)
+                self.assertFalse(any(arg.startswith("windows.sandbox=") for arg in plain))
+                cmd = self._codex_argv(mode, None, backend)
+                idx = cmd.index(f"windows.sandbox={backend}")
+                self.assertEqual(cmd[idx - 1], "-c")
+                self.assertEqual(cmd[: idx - 1], plain[: idx - 1])
+                resumed = self._codex_argv(mode, "thr-1", backend)
+                self.assertLess(resumed.index(f"windows.sandbox={backend}"), resumed.index("resume"))
+
+    def test_build_command_ignores_unknown_backend_values(self) -> None:
+        self.assertEqual(self._codex_argv("read-only", None, "none; rm"), self._codex_argv("read-only", None, None))
+
+    def test_resolve_is_opt_in_and_rejects_what_config_rejects(self) -> None:
+        env_var = "ROUNDTABLE_CODEX_WINDOWS_SANDBOX"
+        with mock.patch("roundtable_rt.config._load_trusted_user_config_silent", return_value={}):
+            with mock.patch.dict("os.environ", {}, clear=False):
+                os.environ.pop(env_var, None)
+                # Unset: never auto-selected, even on Windows.
+                self.assertIsNone(resolve_windows_sandbox("codex", is_windows=True))
+            for value, expected in (("unelevated", "unelevated"), (" elevated ", "elevated")):
+                with mock.patch.dict("os.environ", {env_var: value}):
+                    self.assertEqual(resolve_windows_sandbox("codex", is_windows=True), expected)
+                    # Valid values are accepted everywhere but only take effect on native Windows.
+                    self.assertIsNone(resolve_windows_sandbox("codex", is_windows=False))
+            for value in ("Elevated", "ELEVATED", "bogus"):
+                with mock.patch.dict("os.environ", {env_var: value}):
+                    with self.assertRaises(ValueError) as config_err:
+                        validate_config_entry("cli.codex_windows_sandbox", value)
+                    # Same error as `roundtable config`, on every platform, never silently ignored.
+                    for is_windows in (True, False):
+                        with self.assertRaises(ValueError) as runner_err:
+                            resolve_windows_sandbox("codex", is_windows=is_windows)
+                        self.assertEqual(str(runner_err.exception), str(config_err.exception))
+            with mock.patch.dict("os.environ", {env_var: "bogus"}):
+                for participant in ("agy", "claude"):
+                    self.assertIsNone(resolve_windows_sandbox(participant, is_windows=True))
+        with mock.patch(
+            "roundtable_rt.config._load_trusted_user_config_silent",
+            return_value={"cli.codex_windows_sandbox": "elevated"},
+        ), mock.patch.dict("os.environ", {}, clear=False):
+            os.environ.pop(env_var, None)
+            self.assertEqual(resolve_windows_sandbox("codex", is_windows=True), "elevated")
+
+    # Real codex-cli 0.173.0 output for a turn whose commands were all refused because no
+    # Windows sandbox backend was configured (thread id zeroed).
+    FIXTURE_DIR = REPO_ROOT / "tests" / "fixtures" / "codex_windows_blocked_0173"
+    REAL_STDOUT = (FIXTURE_DIR / "stdout.jsonl").read_text(encoding="utf-8")
+    REAL_STDERR = (FIXTURE_DIR / "stderr.txt").read_text(encoding="utf-8")
+    # Real codex-cli 0.172.0 stderr line from the same situation.
+    REAL_STDERR_0172 = (
+        "2026-12-03T11:36:37.972956Z ERROR codex_core::tools::router: error=exec_command failed: "
+        "CreateProcess { message: \"Rejected(\\\"`\\\\\\\"C:\\\\\\\\\\\\\\\\WINDOWS\\\\\\\\\\\\\\\\System32"
+        "\\\\\\\\\\\\\\\\WindowsPowerShell\\\\\\\\\\\\\\\\v1.0\\\\\\\\\\\\\\\\powershell.exe\\\\\\\" -Command "
+        "'Get-Content -LiteralPath csvutil.py -Raw'` rejected: blocked by policy\\\")\" }"
+    )
+
+    @staticmethod
+    def _event(event_type: str, item: dict) -> str:
+        return json.dumps({"type": event_type, "item": item})
+
+    def test_real_blocked_output_is_detected(self) -> None:
+        # Refused commands emit no command_execution events; the model text quotes the phrase.
+        self.assertNotIn('"command_execution"', self.REAL_STDOUT)
+        self.assertIn("blocked by policy", self.REAL_STDOUT)
+        self.assertTrue(codex_commands_blocked_without_sandbox(self.REAL_STDOUT, self.REAL_STDERR))
+        self.assertTrue(codex_commands_blocked_without_sandbox("", self.REAL_STDERR_0172))
+
+    def test_any_started_command_suppresses_the_hint(self) -> None:
+        cmd = {"id": "item_9", "type": "command_execution", "command": "dir"}
+        for event in (
+            self._event("item.started", dict(cmd, exit_code=None, status="in_progress")),
+            self._event("item.completed", dict(cmd, exit_code=None, status="failed")),
+            self._event("item.completed", dict(cmd, exit_code=0, status="completed")),
+            self._event("item.completed", dict(cmd, exit_code=1, status="failed")),
+        ):
+            stdout = self.REAL_STDOUT + "\n" + event
+            self.assertFalse(codex_commands_blocked_without_sandbox(stdout, self.REAL_STDERR), event)
+
+    def test_rejection_regex_needs_codex_router_line_and_final_reason(self) -> None:
+        router = "2026-12-03T00:00:00Z ERROR codex_core::tools::router: error=exec_command failed: "
+        lookalikes = [
+            # Phrase only in a file name, with a different failure reason.
+            router + 'CreateProcess { message: "NotFound(\\"blocked by policy.txt\\")" }',
+            router + 'CreateProcess { message: "Rejected(\\"`cat \'blocked by policy.txt\'`\\") rejected: file not found\\")" }',
+            # Right reason text, but not Codex's router log line.
+            "user note: rejected: blocked by policy",
+            'WARN other::module: error=exec_command failed: CreateProcess { message: "Rejected(\\"`x`\\") rejected: blocked by policy\\")" }',
+            # Model text on stdout is never inspected for the refusal.
+            "",
+        ]
+        for stderr in lookalikes:
+            self.assertFalse(codex_commands_blocked_without_sandbox(self.REAL_STDOUT, stderr), stderr)
+        self.assertFalse(get_adapter("claude").commands_blocked_without_sandbox(self.REAL_STDOUT, self.REAL_STDERR))
+
+    def test_blocked_commands_produce_a_warning_only_when_unset_on_windows(self) -> None:
+        warnings = windows_sandbox_warnings("codex", self.REAL_STDOUT, self.REAL_STDERR, None, is_windows=True)
+        self.assertEqual(len(warnings), 1)
+        self.assertTrue(warnings[0].startswith("WINDOWS_SANDBOX_UNSET: codex"))
+        self.assertIn("roundtable config set cli.codex_windows_sandbox unelevated --user", warnings[0])
+        for args in (
+            ("codex", self.REAL_STDOUT, self.REAL_STDERR, "unelevated", True),
+            ("codex", self.REAL_STDOUT, self.REAL_STDERR, None, False),
+            ("claude", self.REAL_STDOUT, self.REAL_STDERR, None, True),
+        ):
+            self.assertEqual(windows_sandbox_warnings(*args[:4], is_windows=args[4]), [])
+
+    def test_config_option_is_user_only_with_choices(self) -> None:
+        opt = SCHEMA_BY_KEY["cli.codex_windows_sandbox"]
+        self.assertEqual(opt.repo_policy, "forbidden")
+        self.assertEqual(opt.choices, ("unelevated", "elevated"))
+        self.assertIsNone(opt.default)
+        self.assertEqual(opt.env_var, "ROUNDTABLE_CODEX_WINDOWS_SANDBOX")
 
 
 if __name__ == "__main__":

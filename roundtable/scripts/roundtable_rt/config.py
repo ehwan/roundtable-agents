@@ -465,6 +465,22 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         for adapter in list_adapters()
         if adapter.usage_scope_config_key and adapter.usage_scope_config_name
     ),
+    *(
+        ConfigOption(
+            key=adapter.windows_sandbox_config_key,
+            section="cli",
+            name=adapter.windows_sandbox_config_name,
+            value_type="str",
+            default=None,
+            description=adapter.windows_sandbox_description or "",
+            repo_policy="forbidden",
+            choices=adapter.windows_sandbox_choices,
+            example=adapter.windows_sandbox_choices[0],
+            env_var=adapter.windows_sandbox_env_var,
+        )
+        for adapter in list_adapters()
+        if adapter.windows_sandbox_config_key and adapter.windows_sandbox_config_name
+    ),
 )
 
 SCHEMA_BY_KEY: dict[str, ConfigOption] = {opt.key: opt for opt in CONFIG_SCHEMA}
@@ -1459,7 +1475,7 @@ def get_configured_state_root(repo_root: str | Path | None = None, *, resolve: b
 
 
 def get_configured_cli_setting(key: str) -> str | None:
-    """Read a trusted user-only CLI setting (cli.agy_bin, cli.codex_bin, cli.claude_bin, cli.codex_usage_scope)."""
+    """Read a trusted user-only CLI setting (cli.<name>_bin, cli.codex_usage_scope, cli.codex_windows_sandbox)."""
     opt = SCHEMA_BY_KEY[key]
     if opt.env_var:
         env_val = os.environ.get(opt.env_var)
