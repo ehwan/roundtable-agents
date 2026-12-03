@@ -39,8 +39,7 @@ class CommandContext:
     last_message_path: Path | None = None
     model: str | None = None
     effort: str | None = None
-    # Native Windows only: sandbox backend the adapter should request explicitly.
-    # ``cli_runner`` sets it when the CLI's own config does not choose one.
+    # Native Windows only: sandbox backend the user chose for this CLI, or None to pass nothing.
     windows_sandbox: str | None = None
 
 
@@ -136,9 +135,14 @@ class AgentAdapter(ABC):
     usage_scope_env_var: str | None = None
     usage_scope_cache_env_key: str | None = None
 
-    # Native Windows sandbox default. When set, ``cli_runner`` passes it through
-    # ``CommandContext.windows_sandbox`` unless the CLI's own config already picks one.
-    windows_sandbox_default: str | None = None
+    # Optional user-selected native Windows sandbox backend (opt-in; never auto-selected)
+    windows_sandbox_config_key: str | None = None
+    windows_sandbox_config_name: str | None = None
+    windows_sandbox_env_var: str | None = None
+    windows_sandbox_choices: tuple[str, ...] = ()
+    windows_sandbox_description: str | None = None
+    # Output markers meaning the CLI refused commands because no sandbox backend is set
+    windows_sandbox_blocked_markers: tuple[str, ...] = ()
 
     @abstractmethod
     def build_command(self, ctx: CommandContext) -> list[str]:
@@ -172,11 +176,3 @@ class AgentAdapter(ABC):
     def usage_scope_from_version(self, returncode: int, stdout: bytes, stderr: bytes) -> str:
         """Derive default usage scope from a version probe's exit code and output."""
         return "per_call"
-
-    def native_config_path(self, env: dict[str, str], home: Path) -> Path | None:
-        """Return the CLI's own user config file for ``env``, or None if not applicable."""
-        return None
-
-    def config_sets_windows_sandbox(self, config_text: str) -> bool:
-        """Return True when the CLI's own config text already selects a Windows sandbox."""
-        return False

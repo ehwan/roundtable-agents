@@ -2979,6 +2979,11 @@ def invoke_participant(
                         update_worktree_lock_pid(active_root, session_id, None, None, expected_invocation_id=inv_id)
             raise
 
+        # Runner diagnostics (for example WINDOWS_SANDBOX_UNSET); retries must not repeat them.
+        for runner_warning in result.get("warnings") or []:
+            if runner_warning not in warnings:
+                warnings.append(runner_warning)
+
         # Phase 3: validate ownership & post-conditions, commit transcript FIRST, then update state atomically
         with session_lock(session_id):
             if mode == "write" and pre_integrity is not None:

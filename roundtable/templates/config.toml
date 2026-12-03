@@ -191,3 +191,7 @@
 # Override Codex token usage scope detection (per_call or session_cumulative). Unset auto-detects from the Codex CLI version.
 # (type: str; allowed: per_call | session_cumulative; default: unset; env: $ROUNDTABLE_CODEX_USAGE_SCOPE)
 # codex_usage_scope = "session_cumulative"
+
+# Native Windows only: Codex sandbox backend passed as `-c windows.sandbox=<value>` (unelevated or elevated). Unset passes nothing, so Codex uses its own config. Without any backend, Codex rejects every shell command and cannot read the repository.
+# (type: str; allowed: unelevated | elevated; default: unset; env: $ROUNDTABLE_CODEX_WINDOWS_SANDBOX)
+# codex_windows_sandbox = "unelevated"

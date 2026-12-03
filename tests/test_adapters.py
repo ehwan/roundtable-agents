@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -45,9 +46,9 @@ from roundtable_rt.cli_runner import (  # noqa: E402
     parse_codex_output,
     resolve_cli_binary,
     resolve_windows_sandbox,
+    windows_sandbox_warnings,
 )
-from roundtable_rt.adapters.codex import codex_config_sets_windows_sandbox  # noqa: E402
-from roundtable_rt.config import render_config_template  # noqa: E402
+from roundtable_rt.config import SCHEMA_BY_KEY, render_config_template  # noqa: E402
 from roundtable_rt.constants import (  # noqa: E402
     DEFAULT_PARTICIPANTS,
     PARTICIPANTS,
@@ -791,7 +792,7 @@ class AgentAdapterTests(unittest.TestCase):
 
 
 class CodexWindowsSandboxTests(unittest.TestCase):
-    """Native Windows Codex needs an explicit sandbox backend or read-only exec rejects every command."""
+    """Codex Windows sandbox is opt-in: Roundtable never picks a backend on its own."""
 
     def _codex_argv(self, mode: str, sid: str | None, windows_sandbox: str | None) -> list[str]:
         cmd, _ = build_cli_command(
@@ -806,67 +807,59 @@ class CodexWindowsSandboxTests(unittest.TestCase):
         )
         return cmd
 
-    def test_build_command_adds_sandbox_override_before_resume(self) -> None:
-        for mode in ("read-only", "write"):
-            plain = self._codex_argv(mode, None, None)
-            self.assertNotIn("windows.sandbox=unelevated", plain)
-            cmd = self._codex_argv(mode, None, "unelevated")
-            idx = cmd.index("windows.sandbox=unelevated")
-            self.assertEqual(cmd[idx - 1], "-c")
-            self.assertEqual(cmd[: idx - 1], plain[: idx - 1])
-            resumed = self._codex_argv(mode, "thr-1", "unelevated")
-            self.assertLess(resumed.index("windows.sandbox=unelevated"), resumed.index("resume"))
+    def test_build_command_adds_selected_backend_before_resume(self) -> None:
+        for backend in ("unelevated", "elevated"):
+            for mode in ("read-only", "write"):
+                plain = self._codex_argv(mode, None, None)
+                self.assertFalse(any(arg.startswith("windows.sandbox=") for arg in plain))
+                cmd = self._codex_argv(mode, None, backend)
+                idx = cmd.index(f"windows.sandbox={backend}")
+                self.assertEqual(cmd[idx - 1], "-c")
+                self.assertEqual(cmd[: idx - 1], plain[: idx - 1])
+                resumed = self._codex_argv(mode, "thr-1", backend)
+                self.assertLess(resumed.index(f"windows.sandbox={backend}"), resumed.index("resume"))
 
-    def test_build_command_ignores_unknown_sandbox_values(self) -> None:
+    def test_build_command_ignores_unknown_backend_values(self) -> None:
         self.assertEqual(self._codex_argv("read-only", None, "none; rm"), self._codex_argv("read-only", None, None))
 
-    def test_other_adapters_never_receive_the_override(self) -> None:
-        for participant in ("agy", "claude"):
-            self.assertIsNone(get_adapter(participant).windows_sandbox_default)
-            self.assertIsNone(resolve_windows_sandbox(participant, {}, is_windows=True, home=Path("/nonexistent")))
+    def test_resolve_is_opt_in_windows_only_and_validated(self) -> None:
+        env_var = "ROUNDTABLE_CODEX_WINDOWS_SANDBOX"
+        with mock.patch("roundtable_rt.config._load_trusted_user_config_silent", return_value={}):
+            with mock.patch.dict("os.environ", {}, clear=False):
+                os.environ.pop(env_var, None)
+                # Unset: never auto-selected, even on Windows.
+                self.assertIsNone(resolve_windows_sandbox("codex", is_windows=True))
+            for value, expected in (("unelevated", "unelevated"), (" Elevated ", "elevated"), ("bogus", None)):
+                with mock.patch.dict("os.environ", {env_var: value}):
+                    self.assertEqual(resolve_windows_sandbox("codex", is_windows=True), expected)
+                    self.assertIsNone(resolve_windows_sandbox("codex", is_windows=False))
+            with mock.patch.dict("os.environ", {env_var: "unelevated"}):
+                for participant in ("agy", "claude"):
+                    self.assertIsNone(resolve_windows_sandbox(participant, is_windows=True))
+        with mock.patch(
+            "roundtable_rt.config._load_trusted_user_config_silent",
+            return_value={"cli.codex_windows_sandbox": "elevated"},
+        ), mock.patch.dict("os.environ", {}, clear=False):
+            os.environ.pop(env_var, None)
+            self.assertEqual(resolve_windows_sandbox("codex", is_windows=True), "elevated")
 
-    def test_config_detection(self) -> None:
-        detected = [
-            '[windows]\nsandbox = "elevated"\n',
-            '[ windows ] # comment\n  sandbox="unelevated"\n',
-            '["windows"]\n"sandbox" = "elevated"\n',
-            'model = "x"\nwindows.sandbox = "elevated"\n[features]\n',
-            'windows = { sandbox = "elevated" }\n',
-        ]
-        not_detected = [
-            "",
-            "# [windows]\n# sandbox = 'elevated'\n",
-            '[features]\nsandbox = "x"\n',
-            '[profiles.fast.windows]\nsandbox = "elevated"\n',
-            '[features]\nwindows.sandbox = "elevated"\n',
-            '[windows]\nsandbox_mode = "x"\n',
-            '[[windows]]\nsandbox = "elevated"\n',
-            'sandbox_mode = "read-only"\n',
-        ]
-        for text in detected:
-            self.assertTrue(codex_config_sets_windows_sandbox(text), text)
-        for text in not_detected:
-            self.assertFalse(codex_config_sets_windows_sandbox(text), text)
+    def test_blocked_commands_produce_a_warning_only_when_unset_on_windows(self) -> None:
+        blocked = 'ERROR codex_core::tools::router: exec_command failed: Rejected("...") rejected: blocked by policy'
+        warnings = windows_sandbox_warnings("codex", blocked, None, is_windows=True)
+        self.assertEqual(len(warnings), 1)
+        self.assertTrue(warnings[0].startswith("WINDOWS_SANDBOX_UNSET: codex"))
+        self.assertIn("roundtable config set cli.codex_windows_sandbox unelevated --user", warnings[0])
+        self.assertEqual(windows_sandbox_warnings("codex", blocked, "unelevated", is_windows=True), [])
+        self.assertEqual(windows_sandbox_warnings("codex", blocked, None, is_windows=False), [])
+        self.assertEqual(windows_sandbox_warnings("codex", "all commands ran", None, is_windows=True), [])
+        self.assertEqual(windows_sandbox_warnings("claude", blocked, None, is_windows=True), [])
 
-    def test_resolve_respects_platform_and_user_codex_config(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp) / "home"
-            codex_home = Path(tmp) / "codex-home"
-            (home / ".codex").mkdir(parents=True)
-            codex_home.mkdir()
-
-            self.assertIsNone(resolve_windows_sandbox("codex", {}, is_windows=False, home=home))
-            # No config file at all -> default backend.
-            self.assertEqual(resolve_windows_sandbox("codex", {}, is_windows=True, home=home), "unelevated")
-
-            (home / ".codex" / "config.toml").write_text('[windows]\nsandbox = "elevated"\n', encoding="utf-8")
-            self.assertIsNone(resolve_windows_sandbox("codex", {}, is_windows=True, home=home))
-
-            # CODEX_HOME (for example from cli.codex_env) takes precedence over ~/.codex.
-            env = {"CODEX_HOME": str(codex_home)}
-            self.assertEqual(resolve_windows_sandbox("codex", env, is_windows=True, home=home), "unelevated")
-            (codex_home / "config.toml").write_bytes('﻿[windows]\nsandbox = "unelevated"\n'.encode("utf-8"))
-            self.assertIsNone(resolve_windows_sandbox("codex", env, is_windows=True, home=home))
+    def test_config_option_is_user_only_with_choices(self) -> None:
+        opt = SCHEMA_BY_KEY["cli.codex_windows_sandbox"]
+        self.assertEqual(opt.repo_policy, "forbidden")
+        self.assertEqual(opt.choices, ("unelevated", "elevated"))
+        self.assertIsNone(opt.default)
+        self.assertEqual(opt.env_var, "ROUNDTABLE_CODEX_WINDOWS_SANDBOX")
 
 
 if __name__ == "__main__":

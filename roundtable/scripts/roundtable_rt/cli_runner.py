@@ -428,35 +428,41 @@ def build_cli_command(
     return adapter.build_command(ctx), repo_root
 
 
-_NATIVE_CONFIG_READ_LIMIT = 1024 * 1024
+def resolve_windows_sandbox(participant: str, *, is_windows: bool = IS_WINDOWS) -> str | None:
+    """Return the user-selected native Windows sandbox backend for ``participant``, or None.
 
-
-def resolve_windows_sandbox(
-    participant: str,
-    env: dict[str, str],
-    *,
-    is_windows: bool = IS_WINDOWS,
-    home: Path | None = None,
-) -> str | None:
-    """Return the Windows sandbox backend to request for ``participant``, or None.
-
-    Applies only on native Windows to adapters that declare a default. A sandbox the
-    user already chose in the CLI's own config always wins, so Roundtable never
-    replaces a stronger backend (for example ``elevated``) with its default.
+    Opt-in only (``cli.<cli>_windows_sandbox`` or its env var). Roundtable never selects a
+    backend itself, because the CLI may load a stronger one from config sources Roundtable
+    cannot see, and a ``-c`` override would replace it. Invalid values are ignored.
     """
     adapter = get_adapter(participant)
-    if not is_windows or not adapter.windows_sandbox_default:
+    if not is_windows or not adapter.windows_sandbox_config_key:
         return None
-    path = adapter.native_config_path(env, home if home is not None else Path.home())
-    if path is not None:
-        try:
-            with open(path, "rb") as fh:
-                raw = fh.read(_NATIVE_CONFIG_READ_LIMIT)
-        except OSError:
-            raw = b""
-        if adapter.config_sets_windows_sandbox(raw.decode("utf-8-sig", errors="replace")):
-            return None
-    return adapter.windows_sandbox_default
+    value = (get_configured_cli_setting(adapter.windows_sandbox_config_key) or "").strip().lower()
+    return value if value in adapter.windows_sandbox_choices else None
+
+
+def windows_sandbox_warnings(
+    participant: str,
+    output: str,
+    windows_sandbox: str | None,
+    *,
+    is_windows: bool = IS_WINDOWS,
+) -> list[str]:
+    """Warn when a native Windows call shows commands rejected for lack of a sandbox backend."""
+    adapter = get_adapter(participant)
+    if not is_windows or windows_sandbox or not adapter.windows_sandbox_config_key:
+        return []
+    lowered = output.lower()
+    if not any(marker in lowered for marker in adapter.windows_sandbox_blocked_markers):
+        return []
+    key = adapter.windows_sandbox_config_key
+    return [
+        f"WINDOWS_SANDBOX_UNSET: {participant} rejected shell commands ('blocked by policy'), so it "
+        f"could not read or run anything in the repository this turn. Choose a Windows sandbox "
+        f"backend for {adapter.display_name}: set [windows] sandbox in its config.toml, or run "
+        f"`roundtable config set {key} unelevated --user` (or elevated, once provisioned)."
+    ]
 
 
 _CODEX_USAGE_SCOPE_CACHE: dict[tuple[str, str | None], str] = {}
@@ -608,6 +614,7 @@ def run_sub_cli(
             os.close(fd)
             os.chmod(name, 0o600)
 
+        windows_sandbox = resolve_windows_sandbox(participant)
         cmd, cwd = build_cli_command(
             participant=participant,
             binary=binary,
@@ -619,7 +626,7 @@ def run_sub_cli(
             model=model,
             effort=effort,
             schema_text=schema_text,
-            windows_sandbox=resolve_windows_sandbox(participant, env),
+            windows_sandbox=windows_sandbox,
         )
 
         try:
@@ -778,6 +785,7 @@ def run_sub_cli(
             "native_session_id": extracted_sid,
             "speech_act": speech_act,
             "usage": usage,
+            "warnings": windows_sandbox_warnings(participant, stderr + "\n" + stdout, windows_sandbox),
         }
     finally:
         stack.close()
