@@ -2,9 +2,9 @@
 
 **Roundtable Agents is a skill for Codex, Claude Code, and Antigravity to discuss code changes in local roundtables, with one agent implementing each change and another reviewing it.**
 
-[Motivation](#motivation) · [Quick start](#quick-start) · [Example](#example-in-action) · [Commands](#commands) · [Hosts and roles](#hosts-and-roles) · [Skill guide](roundtable/SKILL.md) · [Command reference](docs/commands.md)
+[Motivation](#motivation) · [Quick start](#quick-start) · [Example](#example-in-action) · [Commands](#commands) · [Hosts and roles](#hosts-and-roles) · [How it works](#how-it-works) · [Skill guide](roundtable/SKILL.md) · [Command reference](docs/commands.md)
 
-<img src="docs/assets/roundtable-overview.svg" alt="Antigravity, Codex, and Claude seated around a roundtable with one marked as HOST, actively discussing, implementing, and reviewing through a four-stage gated workflow. Any seated agent can host, implement, or review.">
+<img src="docs/assets/roundtable-overview.svg" alt="An interactive host launches separate participants for blind and dynamic discussion, then coordinates approved single-writer changes, host testing, and independent snapshot review.">
 
 ## Motivation
 
@@ -46,9 +46,8 @@ With the skill installed globally, open Antigravity, Codex, or Claude Code in an
 <img src="docs/assets/screenshot-antigravity-cli.png" alt="Antigravity CLI running the prompt. Claude and Codex each take a turn, and all three participants converge in four discussion turns.">
 
 <details>
-<summary>The same prompt in Claude Code (CLI and desktop app)</summary>
+<summary>The same prompt in the Claude Code desktop app</summary>
 
-<img src="docs/assets/screenshot-claude-code-cli.png" alt="Claude Code CLI running the same prompt and reporting that Claude and Codex converged on a monorepo.">
 <img src="docs/assets/screenshot-claude-code-desktop.png" alt="Claude Code desktop app running the same prompt and listing why a monorepo works for five people.">
 
 </details>
@@ -83,7 +82,7 @@ Use `$roundtable` in Codex and `/roundtable` in Claude Code and Antigravity.
 
 For `plan` and `brainstorm`, `step` reports `closing_recommendation` to help you decide when to wrap up. [Recipe closing guidance](docs/commands.md#recipe-closing-guidance)
 
-The first-run setup previews blind rounds, cross-implementation, reviewer assignment, and profile, with options to apply preferences for one meeting, all repositories, or the current repository. Set `defaults.review_policy = "all"` to assign all eligible participants when reviewers are omitted. [First-meeting setup](roundtable/SKILL.md#0-capability-check--first-meeting-setup) · [Workflow recipes](roundtable/SKILL.md#workflow-recipes) · [Install and invoke](roundtable/SKILL.md#install-and-invoke)
+The first-run setup previews blind rounds, cross-implementation, reviewer assignment, and profile. Apply preferences to one meeting, the current repository, or all repositories. [First-meeting setup](roundtable/SKILL.md#0-capability-check--first-meeting-setup) · [Workflow recipes](roundtable/SKILL.md#workflow-recipes) · [Install and invoke](roundtable/SKILL.md#install-and-invoke)
 
 Use the Roundtable user config to pass environment variables to individual CLI participants, such as a separate `CODEX_HOME` for Codex. [Per-CLI environment settings](docs/commands.md#per-cli-environment-settings)
 
@@ -101,42 +100,98 @@ The host moderates the meeting, mediates tools/tests, and records decisions. Any
 
 ## How It Works
 
-Discussions open with one blind round by default. Each participant submits before peer submissions become visible. Set `defaults.blind_rounds` or pass `--blind-rounds 0` to start with open discussion. [Opening round options](docs/commands.md#roundtable-init)
+### Full workflow and meeting modes
 
 ```mermaid
-flowchart LR
-    Discuss["Discuss in read-only turns"] --> Decide["Moderator records decision"]
-    Decide -- "User approves" --> Implement["One writer implements"]
-    Implement --> Test["Host runs tests"]
-    Test -- "Pass" --> Review["Another participant reviews the same snapshot"]
-    Review -- "APPROVE" --> Complete["Complete"]
-    Review -- "REQUEST_CHANGES" --> Implement
-    Review -- "REDESIGN" --> Discuss
+flowchart TD
+    subgraph S1["Stage 1 · Discuss (read-only)"]
+        Blind["Blind opening rounds"] --> Dynamic["Dynamic discussion"]
+    end
+    subgraph S2["Stage 2 · Plan & Decide"]
+        Decide["Record DECISION and roles"] --> Approval["User approves implementation"]
+    end
+    subgraph S3["Stage 3 · Implement & Test"]
+        Write["Single-writer implementation"] --> Test["Host runs tests"]
+    end
+    subgraph S4["Stage 4 · Review (read-only)"]
+        Pin["Pin review snapshot"] --> Review["Independent review"]
+    end
+    Dynamic --> Decide
+    Approval --> Write
+    Test -->|Pass| Pin
+    Review -->|APPROVE| Complete["Complete"]
 ```
 
-Full mode runs directly in the invoked checkout; workspace isolation and merging are left to the host or user. The host records the test result and the reviewer binds their verdict to the tested snapshot. Use `roundtable status --watch` to follow turns in a separate terminal, `roundtable view` to inspect the saved discussion and verdict, or `roundtable self rollback` to revert a runtime upgrade. [Command reference](docs/commands.md)
+`full` (the default) runs every stage. The read-only modes run a subset:
 
-## Three-Agent Example
+| Mode | Stages run | Ends with |
+| --- | --- | --- |
+| `full` | 1 → 2 → 3 → 4 | `APPROVE` on the tested snapshot |
+| `discuss` / `brainstorm` | 1 | Moderator summary |
+| `plan` | 1 → 2 (up to `DECISION`) | Recorded decision, no implementation |
+| `review` | 4 (diff against `HEAD` by default, or `--base`) | `APPROVE`, or reported findings for `REQUEST_CHANGES` / `REDESIGN`. Host testing is optional. |
 
-Illustrative exchange from a three-way meeting:
+To act on a read-only result, start a new `full` meeting with the user-approved scope. [Workflow details](docs/workflows.md)
 
-```text
-Antigravity  PROPOSE          Reuse the existing report columns for CSV export.
-Codex        CHALLENGE        The display formatter drops leading zeros. Export raw values.
-Claude       AGREE            Cover raw values, commas, and quoted cells in the tests.
-Antigravity  DECISION         Codex implements. Claude reviews.
-You          APPROVAL         Proceed with the implementation.
-Codex        IMPLEMENTATION   Added CSV export and tests.
-Antigravity  TEST_RESULT      Tests passed on snapshot 7a46c2d8e61f92a0.
-Claude       REQUEST_CHANGES  Add a test for embedded newlines.
-Codex        IMPLEMENTATION   Added the newline case.
-Antigravity  TEST_RESULT      Tests passed on snapshot f4b3d79c01e2a655.
-Claude       APPROVE          Reviewed and approved snapshot f4b3d79c01e2a655.
+### Discussion and planning
+
+```mermaid
+sequenceDiagram
+    actor U as User
+    participant H as Interactive host / moderator (e.g. agy)
+    participant A as agy sub-CLI
+    participant C as codex sub-CLI
+    participant L as claude sub-CLI
+    U->>H: Start a meeting
+    Note over H,L: Each participant runs in a separate subprocess, including the host's CLI type
+    loop Each blind round (blind_rounds = N, default N = 1)
+        Note over H,L: Example turn order. One submission at a time. Same-round peers stay hidden.
+        H->>A: Spawn read-only turn
+        A-->>H: Submit
+        H->>C: Spawn read-only turn
+        C-->>H: Submit
+        H->>L: Spawn read-only turn
+        L-->>H: Submit
+        H->>H: Close barrier and reveal submissions to later turns
+    end
+    Note over H,L: A safety BLOCK or new user input can end blind rounds early
+    loop Dynamic discussion
+        H->>C: Call next participant from the priority queue (example)
+        C-->>H: Respond to visible discussion
+    end
+    H->>H: Synthesize findings
+    H-->>U: Summary (discuss / brainstorm) or decision (plan / full)
 ```
+
+### Implementation, testing, and review
+
+```mermaid
+flowchart TD
+    Decide["Moderator assigns writer and reviewer(s)"]
+    Decide --> Approval["User approves"]
+    Approval --> Write["Writer implements"]
+    Write --> Test["Host runs tests"]
+    Test -->|Fail| Write
+    Test -->|Pass| Target["Pin snapshot"]
+    subgraph Review["Blind independent review"]
+        R1["Default reviewer"]
+        RN["Additional reviewers (opt-in)"]
+    end
+    Target --> R1
+    Target -.-> RN
+    R1 --> Aggregate["Aggregate verdicts"]
+    RN -.-> Aggregate
+    Aggregate -->|"All APPROVE"| Complete["Complete"]
+    Aggregate -->|"REQUEST_CHANGES"| Write
+    Aggregate -->|"REDESIGN"| Discuss["Discuss again"]
+```
+
+One reviewer runs by default. To opt in to multiple reviewers, set `review_policy=all`, repeat `--reviewer`, or pass `--reviewers`. The writer stays within the decision's `allowed_paths`. See [multi-reviewer cycles](docs/workflows.md#multi-reviewer-cycles).
 
 ## Reference
 
 - [Skill guide and installation](roundtable/SKILL.md)
+- [Workflow details and policy options](docs/workflows.md)
 - [Commands, sample output, and profiles](docs/commands.md)
 - [Commented configuration template](roundtable/templates/config.toml)
 - [Contributor guidelines and test command](AGENT.md)

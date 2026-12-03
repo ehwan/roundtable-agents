@@ -18,6 +18,8 @@ Warnings emit once at 80% of each numeric budget. Optional per-sub-CLI token cap
 
 Built-in Tier 1 recipes bundle common read-only workflows for `roundtable init --recipe <name>` and `roundtable config show --recipe <name>`. Precedence is `CLI flags > --recipe > environment variables > repo .roundtable.toml > user config.toml > profile/defaults`, while preserving all repository trust and budget clamping rules.
 
+See [Workflow Details](workflows.md) for meeting handoffs, opening rounds, role selection, and completion gates.
+
 | Recipe | Overrides | Summary |
 | --- | --- | --- |
 | `review` | `defaults.mode = "review"` | Standalone independent review against `HEAD` by default (includes uncommitted and untracked files in Git; pass `--base <ref>` for a branch diff). |
@@ -775,6 +777,8 @@ Sample output (`summary`):
 ### `roundtable unblock` & `roundtable decide`
 
 Resolve an active `BLOCK` and record the moderator's `DECISION` with `implementer`, `reviewer` (`reviewer != implementer`), and `allowed_paths`.
+
+See [Role selection](workflows.md#role-selection) and [Multi-reviewer cycles](workflows.md#multi-reviewer-cycles) for assignment policies and verdict handling.
 
 Pass `--lead-proposer <PARTICIPANT>` when adopting one participant's proposal. The participant must belong to the session roster and may have been degraded since proposing the option. Omit the flag for a synthesized decision. The JSON field `lead_proposer` will be `null` and `decision.md` will display `none`.
 

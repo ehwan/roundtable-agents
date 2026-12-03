@@ -15,7 +15,7 @@ Whenever you add, rename, or change any user-customizable setting or policy opti
 1. **Schema definition**: Register the option in `CONFIG_SCHEMA` inside `roundtable/scripts/roundtable_rt/config.py` with its key, value type, default value, allowed choices/bounds, clear description, environment variable mapping (if any), and `repo_policy` (`safe`, `lower_only`, `safe_worktree_only`, `trusted_only`, or `forbidden`).
 2. **Commented template**: Regenerate `roundtable/templates/config.toml` from `render_config_template("user")` so the checked-in template stays byte-identical to the schema and documents every option with comments.
 3. **CLI & precedence wiring**: Use `default=None` in `argparse` for config-backed flags so layered precedence works (CLI flags, environment, repository config, user config, then profile and defaults). Reject secrets and repository overrides of `storage.state_dir` and `cli.*`. Within a repository, allow live state only in the guarded `.roundtable-tmp/` directory (default in Git repositories; external overrides remain configurable via `storage.state_dir` or `ROUNDTABLE_STATE_DIR`).
-4. **Tests & docs**: Add or update config schema/template drift and behavior tests in `tests/test_config.py`, and document the new option in `roundtable/SKILL.md`, `roundtable/rules/`, and `README.md`.
+4. **Tests & docs**: Add or update config schema/template drift and behavior tests in `tests/test_config.py`, and document the new option in `roundtable/SKILL.md`, `roundtable/rules/`, and `docs/`. Update `README.md` only when the option changes the default flow (see Progressive disclosure below).
 
 ## Backward Compatibility
 
@@ -33,7 +33,7 @@ Verify affected behavior on both platforms when feasible, cover shared contracts
 
 ## Documentation & README Maintenance Rule
 
-All public repository files (`README.md`, `AGENT.md`, `docs/`, `roundtable/SKILL.md`, `roundtable/rules/`, `roundtable/prompts/`, `roundtable/templates/`, and helper scripts) MUST be written in concise, clear English. Runtime meeting artifacts and outputs continue to follow the user's configured language.
+All public repository files (`README.md`, `AGENT.md`, `docs/`, `roundtable/SKILL.md`, `roundtable/rules/`, `roundtable/prompts/`, `roundtable/templates/`, and helper scripts) MUST be written in concise, clear English. Runtime meeting artifacts and outputs follow the primary language of the agenda and user messages.
 
 Whenever you add, modify, or remove features, commands, flags, workflows, configuration keys, or security policies, you MUST update the documentation in the same change.
 
@@ -43,8 +43,8 @@ Treat `README.md` as a **concise abstract and landing page** modeled after top h
 
 1. **5-second above-the-fold clarity**: Open with the project name, a single-sentence value proposition, quick navigation links, and a visual diagram (`docs/assets/roundtable-overview.svg`) that shows what the tool does at a glance.
 2. **Short sentences & scannable structure**: Keep paragraphs to 1–2 short lines. Use bold-lead bullet points for key features and compact tables instead of long prose walls.
-3. **Show, don't just tell**: Keep one crisp workflow diagram (Mermaid) and one minimal real usage example with concrete sample output so readers see what happens and what result they get.
-4. **Progressive disclosure**: Keep `README.md` tight (target ~100–140 lines). Put exhaustive subcommand lists, full flag breakdowns, sample outputs, and profile tables in `docs/commands.md`, detailed policy specs in `roundtable/rules/`, and option comments in `roundtable/templates/config.toml`.
+3. **Show, don't just tell**: Use concise Mermaid diagrams for the meeting lifecycle and main stages, plus one short usage example with sample output.
+4. **Progressive disclosure**: Keep the README focused on the default flow. Put workflow variants and gate details in [Workflow Details](docs/workflows.md), command usage in [Command Reference](docs/commands.md), policy specs in `roundtable/rules/`, and option comments in `roundtable/templates/config.toml`.
 5. **Accurate policy framing**: Keep provider policy links accurate and linked to [Google Antigravity Additional Terms, Section 6](https://antigravity.google/terms).
 
 ### Required Doc Sync Checklist
