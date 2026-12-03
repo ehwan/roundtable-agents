@@ -2,7 +2,7 @@
 
 Roundtable runs from the user-space CLI (`roundtable`, installed at `~/.local/bin/roundtable` -> `~/.local/bin/.roundtable/roundtable-<ver>-<sha>.pyz`). Installed skill directories contain only Markdown documentation (zero executable scripts). The checkout provides bootstrap and development wrappers under `roundtable/scripts/` and `scripts/dev_sync.sh`.
 
-Runtime transcript summaries and formatted status lines follow the session's active language behavior. The examples below show realistic CLI inputs and outputs matching the actual command parsers.
+Participants follow the primary language of the meeting agenda and user messages. The examples below show CLI inputs and outputs matching the command parsers.
 
 ## Profiles & Budgets
 
@@ -249,7 +249,7 @@ Sample output:
 {
   "runtime_version": "0.3.0",
   "cli_api": 1,
-  "state_schema": { "min": 2, "max": 2 },
+  "state_schema": { "min": 3, "max": 3 },
   "speech_act_schema": 1,
   "features": ["thin-skill", "immutable-zipapp", "capabilities-v1", "runtime-driven-step", "state-schema-gate", "self-verify", "self-rollback", "recipes-tier1", "agy-subcli-parity", "per-cli-environment"],
   "is_zipapp": true
@@ -330,7 +330,7 @@ Create the Codex directory before using it and sign in through the official CLI 
 Create a commented TOML template at `~/.config/roundtable/config.toml` (or `<repo>/.roundtable.toml` with `--repo`). Untouched files contribute zero overrides.
 
 ```bash
-roundtable config init
+roundtable config init --user
 roundtable config init --repo /path/to/repo --force
 ```
 
@@ -364,7 +364,13 @@ repo: /path/to/repo/.roundtable.toml (missing)
 
 Show explicit overrides or the full resolved effective configuration with source labels (`default`, `profile`, `user`, `repo`, `env`, `recipe`, `flag`).
 
-Use `--setup` for a read-only preview of profile, mode, and language. It defaults to the current project's root and prints sources for the displayed settings. Pass `--recipe review|plan|brainstorm` to preview the exact settings resolved for that recipe. When a recipe is active, text output flags the recipe overrides as this-meeting-only alongside the inherited defaults for future plain meetings, and every `--setup` text preview prints a warning that saving to `.roundtable.toml` applies to all future plain meetings in the repository. With `--json`, the response includes `recipe`, `recipe_overrides` (setup keys overridden by the recipe), `durable_setup_keys` (`["defaults.profile", "defaults.language"]`), `persistence_note`, `settings` (effective values for this meeting with choices), `base_settings` (recipe-free inherited defaults for future plain meetings), `state_dir` (`path`, `source`, `project_local`, `writable`, `error`), and a `first_run` boolean based on the absence of saved meeting metadata for the project under the active state root. The preview uses the same repo config trust rules as `roundtable init`. Pass `--no-repo-config` to skip the repo layer; `--trust-repo-config` opts into allowed trusted overrides.
+Use `--setup` for a read-only preview of `defaults.blind_rounds`, `defaults.cross_implement`, `defaults.review_policy`, `defaults.profile`, and `defaults.mode`. It defaults to the current project's root and uses the same repository trust rules as `roundtable init`. Pass `--no-repo-config` to skip the repo layer or `--trust-repo-config` to opt into allowed trusted overrides.
+
+With `--json`, each entry in `settings` has `value`, `source`, `recommended`, `description`, and either `choices` or `min` and `max`. The first four keys are `durable_setup_keys`. Pass `--recipe review|plan|brainstorm` to preview a recipe. `recipe_overrides` lists setup keys changed for that meeting, and `base_settings` shows the recipe-free values and sources for future plain meetings. Check `state_dir.writable` and `repo_skipped` when preparing the meeting.
+
+1. When `first_global_run` is true, there is no user config file. Show the four recommended durable settings and their descriptions. Use `init` flags for this meeting, `config init --user` and `config set <key> <value> --user` for future plain meetings across repositories, or `config init --repo <path>` and `config set <key> <value> --repo <path>` for future plain meetings in this repository. Initialize only missing templates and save only selected settings. `persistence_note` explains the save scopes.
+2. When a user config exists and `first_run` is true, confirm inherited settings in one line. `first_run` indicates the project has no saved meetings under the configured state root.
+3. Otherwise, skip onboarding for a returning project.
 
 ```bash
 roundtable config show --effective --sources --repo /path/to/repo
@@ -382,7 +388,7 @@ Repo config : /path/to/repo/.roundtable.toml (loaded)
 State dir   : /home/user/.local/state/roundtable
 
 defaults.profile                   = "balanced"                   [user]
-defaults.language                  = "en"                         [repo]
+defaults.review_policy             = "all"                        [repo]
 models.codex                       = "gpt-5.4"                    [user]
 effort.codex                       = "medium"                     [user]
 effort.claude                      = "high"                       [user]
@@ -409,12 +415,12 @@ Sample output:
 
 ### `config set`
 
-Validate and update one key in place while preserving all comments and formatting. Writing to `<repo>/.roundtable.toml` via `--repo` sets defaults for **all future plain meetings** in that repository (not just the current session). Recipes (`review`, `plan`, `brainstorm`) are invocation-only and are never stored as config keys; during first-meeting setup, only persist `defaults.mode` when explicitly requested for future plain meetings.
+Validate and update one key in place while preserving all comments and formatting. `--user` selects the user config, which is also the default for `config init`, `set`, and `unset`. `--repo [<path>]` selects `<repo>/.roundtable.toml` for future plain meetings in that repository. These flags are mutually exclusive. Recipes (`review`, `plan`, `brainstorm`) are invocation-only. During first-meeting setup, persist `defaults.mode` only on an explicit request for future plain meetings.
 
 ```bash
 roundtable config set models.codex gpt-5.4
 roundtable config set effort.claude high
-roundtable config set defaults.language en --repo /path/to/repo
+roundtable config set defaults.review_policy all --repo /path/to/repo
 ```
 
 Sample output:
@@ -434,8 +440,8 @@ Sample output:
 Comment out an active key in place without deleting surrounding documentation comments.
 
 ```bash
-roundtable config unset models.codex
-roundtable config unset defaults.language --repo /path/to/repo
+roundtable config unset models.codex --user
+roundtable config unset defaults.review_policy --repo /path/to/repo
 ```
 
 Sample output:
@@ -484,7 +490,13 @@ roundtable init \
   --model codex:gpt-5.4 --effort codex:medium --effort claude:high
 ```
 
-Select a workflow with `--recipe review|plan|brainstorm` or `--mode full|discuss|plan|review`. Set `--profile fast|balanced|deep` and `--language auto|ko|en` to override the inherited settings. The interactive host always acts as the session orchestrator and moderator (`moderator`), while all configured `--participants` run as isolated sub-CLIs (the host does not need to be in `--participants`). For review-only sessions, set `--reviewer <PARTICIPANT>` and optionally choose `--base HEAD|<REF>|dirty`.
+Select a workflow with `--recipe review|plan|brainstorm` or `--mode full|discuss|plan|review`. Set `--profile fast|balanced|deep` to override the inherited profile. The interactive host acts as the session orchestrator and moderator (`moderator`). All configured `--participants` run as isolated sub-CLIs, and the host can be outside that roster. In review mode, optionally choose `--base HEAD|<REF>|dirty`.
+
+Set `--blind-rounds N` to override `defaults.blind_rounds` for this meeting. The default is one round and the range is 0 to 4. With a positive count, the number of rounds multiplied by the configured roster size must be strictly below `max_discussion_calls`. Review mode disables blind discussion rounds.
+
+Use `--cross-implement off|prefer` to override `defaults.cross_implement` for this session. The default is `prefer`. Set it in user or repository configuration for future sessions.
+
+Use `--review-policy single|all` to override `defaults.review_policy` for this session. With `single` (the default), designate an independent reviewer using `--reviewer`. With `all`, a standalone review assigns all configured participants if reviewer flags are omitted. Explicit `--reviewer` and `--reviewers` choices take precedence. The JSON result includes `review_policy` and `reviewers_source` (`cli`, `policy`, or `none`).
 
 Use `--host-conversation <ID>` at init or resume to bind the host conversation. Other init options include `--model <CLI>:<MODEL>`, `--effort <CLI>:<LEVEL>`, `--excerpt`, `--excerpt-file`, `--id`, `--max-*`, `--token-budget <cli:max[:strict]>`, `--trust-repo-config`, and `--no-repo-config`. See the configuration commands above for persistent defaults.
 
@@ -501,7 +513,10 @@ Sample output:
   "mode": "full",
   "profile": "balanced",
   "recipe": null,
-  "language": "auto",
+  "cross_implement": "prefer",
+  "review_policy": "single",
+  "reviewers": [],
+  "reviewers_source": "none",
   "participant_models": {"codex": "gpt-5.4"},
   "participant_efforts": {"codex": "medium", "claude": "high"},
   "baseline_snapshot_id": "28fbe63465132128",
@@ -590,6 +605,10 @@ Sample output:
 ---
 
 ## 4. Discussion, Moderation & Sub-CLI Invocation
+
+During a blind opening round, `step` selects active participants who have yet to submit. Participants receive transcript and knowledge only through the round's starting cutoffs. The first round also includes host knowledge saved before the first call is reserved. A safety block or user intervention ends blind discussion immediately, and summary writes are available after blind discussion ends.
+
+The default `.roundtable-tmp/` location is inside the workspace. The prompt prohibits reading it, and the delivery barrier governs runtime prompts. For filesystem isolation, use a `storage.state_dir` or `ROUNDTABLE_STATE_DIR` outside the repository that the participant sandbox cannot read.
 
 ### `roundtable knowledge`
 
@@ -757,6 +776,13 @@ Sample output (`summary`):
 
 Resolve an active `BLOCK` and record the moderator's `DECISION` with `implementer`, `reviewer` (`reviewer != implementer`), and `allowed_paths`.
 
+Pass `--lead-proposer <PARTICIPANT>` when adopting one participant's proposal. The participant must belong to the session roster and may have been degraded since proposing the option. Omit the flag for a synthesized decision. The JSON field `lead_proposer` will be `null` and `decision.md` will display `none`.
+
+- With three or more active participants and `cross_implement=prefer`, prefer an implementer other than the lead proposer. If they are the same participant, `decide` records the decision and returns a string beginning with `CROSS_IMPLEMENT_ADVISORY:` in `warnings`.
+- With two active participants, prioritize independent review for `phase complete`. Assign the lead proposer to implement if active, and the other participant to review. If the lead proposer is degraded, keep the attribution and assign implementation and review to the two active participants.
+
+`warnings` is an empty list whenever the advisory does not apply, including when the policy is `off` or only two participants are active.
+
 ```bash
 roundtable unblock RT-20261130-101012-a8c4 \
   --block-seq 3 --by moderator --reason "Added memory cap to design (#4)"
@@ -766,10 +792,44 @@ roundtable decide RT-20261130-101012-a8c4 \
   --chosen "Token-bucket middleware with bounded LRU map" \
   --rationale "Prevents unbounded memory growth while meeting latency target" \
   --scope "src/middleware/, tests/" \
-  --implementer codex --reviewer claude \
+  --lead-proposer agy --implementer codex --reviewer claude \
   --allowed-path "src/middleware/" --allowed-path "tests/" \
   --risk "Burst traffic may need tuning" --criteria "Unit tests pass"
 ```
+
+Repeat `--reviewer`, or pass `--reviewers all` (every active participant except the implementer) or `--reviewers a,b`. Duplicates, the implementer, and degraded participants are rejected. `init --mode review` accepts the same options.
+
+With `review_policy=all` and an implementer set, omit reviewer flags to assign all eligible reviewers automatically. The policy leaves the list empty when no one is eligible. Explicit flags take precedence, and explicit `--reviewers all` requires an implementer and at least one eligible reviewer for `decide`. The returned `decision.reviewers_source` indicates an explicit choice (`cli`), policy assignment (`policy`), or absence of an assignment (`none`).
+
+```bash
+roundtable decide RT-20261130-101012-a8c4 --decision-id D-1 \
+  --chosen "..." --rationale "..." --scope "src/" \
+  --implementer codex --reviewer claude --reviewer agy --allowed-path "src/"
+```
+
+Multi-reviewer review cycles (state schema v3):
+
+- A cycle opens on `implement -> review` (or the first review entry for a decision). It is keyed by
+  `(decision.recorded_seq, snapshot_id, review_cycle)`; history is the single source of truth.
+- Reviewers are scheduled one at a time (sequential blind review). Peer verdicts from the same
+  open cycle are hidden from later reviewers' prompts and knowledge deltas.
+- Aggregate priority is `REDESIGN > REQUEST_CHANGES > PENDING > APPROVE`. REDESIGN closes the
+  cycle early. REQUEST_CHANGES is charged to `revisions_used` once per cycle, after every reviewer
+  has submitted, and the implementer handoff carries every finding of that cycle.
+- `phase complete` requires APPROVE from every designated reviewer on the same snapshot, with the
+  worktree still at that snapshot. Full mode also requires a passing host-observed `run-test` on
+  that snapshot. Standalone `--mode review` sessions with designated reviewers need unanimous
+  approval and an unchanged snapshot, but no `run-test`, because they never edit code. If every
+  designated reviewer of a standalone review was degraded before submitting, `phase complete`
+  fails with `REVIEWERS_DEGRADED` unless `--user-approved` is passed.
+- Only `role=reviewer` invocations may submit a review verdict (`REVIEW_ROLE_REQUIRED`). Blind
+  filtering applies to every reviewer still pending in the open cycle, whatever role they are
+  invoked with. Recovery prompts in that state skip the summary and its watermark.
+- `snapshot --kind review_target`, `phase review` re-entry on a different snapshot, and `decide`
+  fail with `REVIEW_CYCLE_OPEN` while the current cycle holds verdicts (`decide` is allowed after
+  REDESIGN, or with `--user-approved`).
+- Degrading a reviewer keeps any verdict they already submitted and removes them only if they
+  had not submitted. If no reviewer remains, the next turn falls back to the user.
 
 Sample output (`unblock`, excerpt):
 
@@ -789,11 +849,13 @@ Sample output (`decide`, excerpt):
 {
   "decision": {
     "decision_id": "D-1",
+    "lead_proposer": "agy",
     "implementer": "codex",
-    "reviewer": "claude",
+    "reviewers": ["claude"],
     "allowed_paths": ["src/middleware/", "tests/"],
     "recorded_seq": 6
   },
+  "warnings": [],
   "awaiting_user_approval": true,
   "suggested_command": "roundtable phase RT-20261130-101012-a8c4 implement --user-approved --approval-ref <USER_INPUT_SEQ>"
 }
@@ -922,7 +984,7 @@ Sample output (`record-review`, excerpt):
     }
   },
   "review": {
-    "reviewer": "claude",
+    "reviewers": ["claude"],
     "verdict": "APPROVE",
     "approved_snapshot_id": "460e87d350d49a4e"
   }

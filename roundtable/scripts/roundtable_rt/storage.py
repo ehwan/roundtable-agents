@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import errno
 import hashlib
 import json
@@ -12,7 +13,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .config import validate_configured_state_root
 from .platform_compat import (
@@ -31,7 +32,7 @@ from .platform_compat import (
     unlock_fd,
     validate_session_id,
 )
-from .constants import MAX_STATE_SCHEMA_VERSION, MIN_STATE_SCHEMA_VERSION, get_state_root, redact_secrets
+from .constants import MAX_STATE_SCHEMA_VERSION, MIN_STATE_SCHEMA_VERSION, active_participants, get_state_root, redact_secrets
 
 
 def validate_state_schema(
@@ -512,3 +513,242 @@ def append_transcript_entry(session_id: str, entry: dict[str, Any]) -> dict[str,
     finally:
         os.close(fd)
     return committed
+
+
+CURRENT_STATE_SCHEMA_VERSION = 3
+
+
+# ---------------------------------------------------------------------------
+# Multi-reviewer review-cycle helpers (pure; shared by engine, scheduler, prompts).
+# They live in storage.py so engine_step/usage/prompts can use them without importing
+# engine_state (module DAG enforced by tests/test_unit_engine_modules.py).
+# ---------------------------------------------------------------------------
+
+
+def normalize_reviewer_list(value: Any) -> list[str]:
+    """Return an ordered, de-duplicated reviewer list from a str/list/None value."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        items = [value]
+    else:
+        items = list(value)
+    out: list[str] = []
+    for item in items:
+        if isinstance(item, str) and item and item not in out:
+            out.append(item)
+    return out
+
+
+def state_reviewers(state: dict[str, Any]) -> list[str]:
+    """Return the designated reviewers."""
+    reviewers = state.get("reviewers")
+    return normalize_reviewer_list(reviewers) if isinstance(reviewers, list) else []
+
+
+def set_state_reviewers(state: dict[str, Any], reviewers: list[str]) -> None:
+    """Set the designated reviewers."""
+    state["reviewers"] = normalize_reviewer_list(reviewers)
+
+
+def decision_reviewers(decision: dict[str, Any] | None) -> list[str]:
+    return state_reviewers(decision) if isinstance(decision, dict) else []
+
+
+def current_decision_seq(state: dict[str, Any]) -> int:
+    dec = state.get("decision")
+    if isinstance(dec, dict):
+        try:
+            return int(dec.get("recorded_seq") or 0)
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
+def review_cycle_is_current(state: dict[str, Any]) -> bool:
+    """True when review.review_cycle is open for the current decision."""
+    rev = state.get("review") or {}
+    return int(rev.get("review_cycle") or 0) > 0 and int(rev.get("decision_recorded_seq") or 0) == current_decision_seq(state)
+
+
+def cycle_key(dec_seq: int, snapshot_id: str | None, cycle: int) -> str:
+    return f"{int(dec_seq)}:{snapshot_id or ''}:{int(cycle)}"
+
+
+def current_cycle_records(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """History records that belong to the current (decision_recorded_seq, review_cycle)."""
+    if not review_cycle_is_current(state):
+        return []
+    rev = state.get("review") or {}
+    dec_seq = int(rev.get("decision_recorded_seq") or 0)
+    cycle = int(rev.get("review_cycle") or 0)
+    return [
+        h
+        for h in rev.get("history") or []
+        if int(h.get("decision_recorded_seq") or 0) == dec_seq and int(h.get("review_cycle") or 0) == cycle
+    ]
+
+
+def cycle_expected_reviewers(state: dict[str, Any]) -> list[str]:
+    rev = state.get("review") or {}
+    if review_cycle_is_current(state) and isinstance(rev.get("reviewers"), list):
+        return normalize_reviewer_list(rev["reviewers"])
+    return state_reviewers(state)
+
+
+def aggregate_review_cycle(state: dict[str, Any]) -> dict[str, Any]:
+    """Derive the current cycle outcome purely from review.history.
+
+    Priority: REDESIGN > REQUEST_CHANGES > PENDING > APPROVE. A cycle closes when any reviewer
+    submits REDESIGN or when every expected reviewer has submitted. Submitted verdicts stay
+    sticky even if the reviewer is degraded later.
+    """
+    rev = state.get("review") or {}
+    current = review_cycle_is_current(state)
+    records = current_cycle_records(state)
+    by_reviewer: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        by_reviewer.setdefault(str(rec.get("reviewer")), rec)
+    expected = cycle_expected_reviewers(state)
+    pending = [r for r in expected if r not in by_reviewer]
+    verdicts = {
+        name: {
+            "verdict": rec.get("verdict"),
+            "seq": rec.get("seq"),
+            "snapshot_id": rec.get("snapshot_id"),
+            "severity": rec.get("severity"),
+            "degraded_after_submit": bool(rec.get("degraded_after_submit", False)),
+        }
+        for name, rec in by_reviewer.items()
+    }
+    values = [v["verdict"] for v in verdicts.values()]
+    if "REDESIGN" in values:
+        verdict, closed = "REDESIGN", True
+    elif not values:
+        verdict, closed = None, False
+    elif pending:
+        verdict = "REQUEST_CHANGES" if "REQUEST_CHANGES" in values else "PENDING"
+        closed = False
+    elif "REQUEST_CHANGES" in values:
+        verdict, closed = "REQUEST_CHANGES", True
+    else:
+        verdict, closed = "APPROVE", True
+    return {
+        "current": current,
+        "decision_recorded_seq": int(rev.get("decision_recorded_seq") or 0),
+        "review_cycle": int(rev.get("review_cycle") or 0),
+        "snapshot_id": rev.get("cycle_snapshot_id") or rev.get("target_snapshot_id"),
+        "expected": expected,
+        "pending": pending,
+        "verdicts": verdicts,
+        "records": records,
+        "verdict": verdict,
+        "closed": closed,
+    }
+
+
+def blind_discussion_state(state: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the live opening round, or None when no round is active."""
+    rounds = state.get("blind_rounds")
+    if isinstance(rounds, dict) and rounds.get("active") and rounds.get("total_rounds", 0) > 0:
+        if state.get("phase") in ("discuss", "paused") and state.get("mode") != "review":
+            return rounds
+    return None
+
+
+def blind_round_pending_participants(state: dict[str, Any], rounds: dict[str, Any]) -> list[str]:
+    return [participant for participant in active_participants(state) if participant not in rounds["submitted"]]
+
+
+def hidden_peer_review_seqs(state: dict[str, Any], participant: str) -> set[int]:
+    """Seqs of same-cycle peer verdicts hidden from ``participant`` while the cycle is still open.
+
+    Applies to every pending reviewer regardless of the invocation role, so a pending reviewer invoked
+    as a plain participant cannot read earlier verdicts through the same native session.
+    """
+    # Phase-independent: an open cycle survives review -> discuss/paused -> review, so the pending
+    # reviewer must stay blinded in every phase until the cycle closes.
+    agg = aggregate_review_cycle(state)
+    if not agg["current"] or agg["closed"] or participant not in agg["pending"]:
+        return set()
+    return {
+        int(rec.get("seq") or 0)
+        for rec in agg["records"]
+        if rec.get("reviewer") != participant and int(rec.get("seq") or 0) > 0
+    }
+
+
+def latest_cycle_records_for_decision(state: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
+    """Return (cycle, records) of the most recent review cycle recorded for the current decision."""
+    dec_seq = current_decision_seq(state)
+    history = (state.get("review") or {}).get("history") or []
+    scoped = [h for h in history if int(h.get("decision_recorded_seq") or 0) == dec_seq]
+    if not scoped:
+        return 0, []
+    cycle = max(int(h.get("review_cycle") or 0) for h in scoped)
+    return cycle, [h for h in scoped if int(h.get("review_cycle") or 0) == cycle]
+
+
+def has_review_for_current_decision(state: dict[str, Any]) -> bool:
+    dec_seq = current_decision_seq(state)
+    history = (state.get("review") or {}).get("history") or []
+    return any(int(h.get("decision_recorded_seq") or 0) == dec_seq for h in history)
+
+
+def refresh_cycle_cache(state: dict[str, Any], agg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Store derived (non-authoritative) cycle fields for status/view consumers."""
+    agg = agg or aggregate_review_cycle(state)
+    rev = state.setdefault("review", {})
+    rev["cycle_verdicts"] = agg["verdicts"]
+    rev["pending_reviewers"] = agg["pending"]
+    rev["cycle_closed"] = agg["closed"]
+    return agg
+
+
+# ---------------------------------------------------------------------------
+# Schema migrations
+# ---------------------------------------------------------------------------
+
+
+# Pure state migration registry keyed by source schema_version -> function returning (v+1) state dict.
+STATE_MIGRATIONS: dict[int, Callable[[dict[str, Any]], dict[str, Any]]] = {}
+
+
+def migrate_state_dict(
+    state: dict[str, Any],
+    *,
+    target_version: int | None = None,
+    migrations: dict[int, Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
+    session_id: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Apply pure vN -> vN+1 migrations up to ``target_version`` without mutating the input."""
+    registry = STATE_MIGRATIONS if migrations is None else migrations
+    eff_target = MAX_STATE_SCHEMA_VERSION if target_version is None else target_version
+    version = validate_state_schema(
+        state, session_id=session_id, max_version=eff_target, known_migrations=set(registry)
+    )
+    if version == eff_target:
+        return state, False
+    current = copy.deepcopy(state)
+    while version < eff_target:
+        step = registry.get(version)
+        if step is None:
+            raise ValueError(
+                f"UNSUPPORTED_STATE_SCHEMA: no migration step from schema_version={version} "
+                f"to {version + 1}"
+            )
+        current = step(current)
+        next_version = current.get("schema_version")
+        if next_version != version + 1:
+            raise ValueError(
+                f"INVALID_MIGRATION: step for v{version} produced schema_version={next_version!r}"
+            )
+        version = next_version
+    return current, True
+
+
+def load_and_migrate_state_dict(state: Any, *, session_id: str | None = None) -> dict[str, Any]:
+    """Validate a raw state dict and migrate it in memory only (never writes to disk)."""
+    validate_state_schema(state, session_id=session_id, known_migrations=set(STATE_MIGRATIONS))
+    migrated, _ = migrate_state_dict(state, session_id=session_id)
+    return migrated

@@ -158,7 +158,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
     # A02: Host-only invocation, recursive call blocked, REQUEST_TOOL mediated via transcript
     def test_A02_host_only_and_no_recursive_calls(self) -> None:
         repo = _init_git_repo(self.tmp / "repo_a02")
-        s = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "A02", "--agenda", "Check hierarchy"])
+        s = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "A02", "--agenda", "Check hierarchy", "--blind-rounds", "0"])
         sid = s["session_id"]
 
         # Invoking a sub-CLI with --role moderator must fail (moderator is always the interactive host)
@@ -202,7 +202,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         repo = _init_git_repo(self.tmp / "repo_a03")
         s_a = self._json(
             self.meeting_sh,
-            ["init", "--repo", str(repo), "--title", "Meeting A", "--agenda", "Delta test", "--id", "RT-A03-A"],
+            ["init", "--repo", str(repo), "--title", "Meeting A", "--agenda", "Delta test", "--id", "RT-A03-A", "--blind-rounds", "0"],
         )
         s_b = self._json(
             self.meeting_sh,
@@ -271,6 +271,8 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 "Split Test",
                 "--agenda",
                 "Check split",
+                "--blind-rounds",
+                "0",
                 "--max-input-bytes",
                 "2800",
                 "--id",
@@ -305,7 +307,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
     # A04: Dynamic turn priority (QUESTION, INTERRUPT, BLOCK/UNBLOCK, DECISION with dissents)
     def test_A04_dynamic_turns_blocks_and_decision(self) -> None:
         repo = _init_git_repo(self.tmp / "repo_a04")
-        s = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "A04", "--agenda", "Dynamic turns"])
+        s = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "A04", "--agenda", "Dynamic turns", "--blind-rounds", "0"])
         sid = s["session_id"]
 
         # AGY asks Codex a QUESTION -> Codex should be next
@@ -653,7 +655,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         repo = _init_git_repo(self.tmp / "repo_a07")
         s = self._json(
             self.meeting_sh,
-            ["init", "--repo", str(repo), "--title", "A07", "--agenda", "Failure test", "--max-call-seconds", "1"],
+            ["init", "--repo", str(repo), "--title", "A07", "--agenda", "Failure test", "--max-call-seconds", "1", "--blind-rounds", "0"],
         )
         sid = s["session_id"]
 
@@ -749,7 +751,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
     # A08: Session loss recovery with summary+delta; auth expired & quota exceeded stop without bypass
     def test_A08_session_loss_and_auth_quota_errors(self) -> None:
         repo = _init_git_repo(self.tmp / "repo_a08")
-        s = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "A08", "--agenda", "Recovery"])
+        s = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "A08", "--agenda", "Recovery", "--blind-rounds", "0"])
         sid = s["session_id"]
 
         self._set_script(
@@ -802,7 +804,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         repo = _init_git_repo(self.tmp / "repo_a09")
         s = self._json(
             self.meeting_sh,
-            ["init", "--repo", str(repo), "--title", "A09", "--agenda", "Gates", "--max-discussion-calls", "1"],
+            ["init", "--repo", str(repo), "--title", "A09", "--agenda", "Gates", "--max-discussion-calls", "1", "--blind-rounds", "0"],
         )
         sid = s["session_id"]
 
@@ -961,7 +963,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
     # A11 & A12: Zero cross-meeting leakage on same repo, clean resume of A, explicit excerpt for C
     def test_A11_and_A12_meeting_boundary_resume_and_excerpt(self) -> None:
         repo = _init_git_repo(self.tmp / "repo_a11")
-        sa = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "Meeting A", "--agenda", "Agenda A"])
+        sa = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "Meeting A", "--agenda", "Agenda A", "--blind-rounds", "0"])
         sid_a = sa["session_id"]
 
         self._json(
@@ -1251,7 +1253,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         repo = _init_git_repo(self.tmp / "view-repo")
         other = _init_git_repo(self.tmp / "other-repo")
         for root, sid in ((repo, "RT-view-active"), (repo, "RT-view-paused"), (other, "RT-view-other")):
-            self._json(self.meeting_sh, ["init", "--repo", str(root), "--id", sid, "--title", sid, "--agenda", "View"])
+            self._json(self.meeting_sh, ["init", "--repo", str(root), "--id", sid, "--title", sid, "--agenda", "View", "--blind-rounds", "0"])
         sid = "RT-view-active"
         self._json(self.meeting_sh, ["pause", "RT-view-paused"])
         fake_secret = "sk-" + "Q" * 24
@@ -2248,20 +2250,23 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         # Make an uncommitted edit to review in standalone review mode
         (repo / "src" / "app.py").write_text("def add(a, b):\n    return a + b + 1  # dirty edit\n", encoding="utf-8")
 
-        # 1. Profile preset + persisted model + language + standalone review with --reviewer & --base HEAD
+        # 1. Profile preset + persisted model + standalone review with an explicit reviewer override
         s_rev = self._json(
             self.meeting_sh,
             [
                 "init", "--repo", str(repo), "--title", "Standalone Review",
                 "--agenda", "Review dirty diff", "--mode", "review",
-                "--profile", "fast", "--language", "ko",
+                "--profile", "fast", "--review-policy", "all",
                 "--model", "claude:claude-sonnet-4-5",
                 "--reviewer", "claude", "--base", "HEAD",
             ],
         )
         sid_r = s_rev["session_id"]
         self.assertEqual(s_rev["profile"], "fast")
-        self.assertEqual(s_rev["reviewer"], "claude")
+        self.assertEqual(s_rev["review_policy"], "all")
+        self.assertEqual(s_rev["reviewers"], ["claude"])
+        self.assertEqual(s_rev["reviewers_source"], "cli")
+        self.assertNotIn("reviewer", s_rev)
         self.assertIsNotNone(s_rev["review_base_commit"])
 
         st_r = self._json(self.status_sh, [sid_r, "--json"])
@@ -2413,6 +2418,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                     meeting = self._json(self.meeting_sh, [
                         "init", "--repo", str(repo), "--title", "Host lifecycle", "--agenda", "Test host roles",
                         "--host", host, "--participants", selection, "--host-conversation", "interactive-session",
+                        "--blind-rounds", "0",
                     ])
                     sid = meeting["session_id"]
                     state_path = self.state_dir / "sessions" / sid / "state.json"
@@ -2494,7 +2500,8 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                     self.assertTrue(step["invocation"]["ok"])
                     self.assertEqual(step["executed_turn"], {"speaker": reviewer, "role": "reviewer", "mode": "read-only"})
                     state = json.loads(state_path.read_text())
-                    self.assertEqual(state["review"]["reviewer"], reviewer)
+                    self.assertEqual(state["review"]["reviewers"], [reviewer])
+                    self.assertEqual(state["review"]["history"][-1]["reviewer"], reviewer)
                     self.assertEqual(state["review"]["approved_snapshot_id"], snap)
                     self.assertEqual(self._json(self.meeting_sh, ["phase", sid, "complete"])["status"], "completed")
                     self.assertEqual((repo / "src/app.py").read_text(), changed)
@@ -2679,7 +2686,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
     def test_sub_cli_response_uses_roster_and_tool_request_uses_host(self) -> None:
         repo = _init_git_repo(self.tmp / "response-roster")
         meeting = self._json(self.meeting_sh, [
-            "init", "--repo", str(repo), "--title", "Responses", "--agenda", "Verify roster",
+            "init", "--repo", str(repo), "--title", "Responses", "--agenda", "Verify roster", "--blind-rounds", "0",
             "--host", "codex", "--participants", "codex,claude",
         ])
         sid = meeting["session_id"]

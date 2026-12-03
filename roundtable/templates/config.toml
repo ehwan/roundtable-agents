@@ -38,13 +38,21 @@
 # (type: str; allowed: full | discuss | plan | review; default: "full")
 # mode = "full"
 
+# Number of sequential blind opening rounds. Set to 0 to disable. Ignored in review mode.
+# (type: int; min: 0; max: 4; default: 1)
+# blind_rounds = 1
+
 # Default operational budget and exploration profile (fast, balanced, or deep).
 # (type: str; allowed: fast | balanced | deep; default: "balanced")
 # profile = "balanced"
 
-# Default discussion output language (auto, ko, or en).
-# (type: str; allowed: auto | ko | en; default: "auto")
-# language = "auto"
+# Default preference for assigning implementation to someone other than the lead proposer (off or prefer).
+# (type: str; allowed: off | prefer; default: "prefer")
+# cross_implement = "prefer"
+
+# Default reviewer assignment. Use all to assign every eligible participant when reviewers are omitted.
+# (type: str; allowed: single | all; default: "single")
+# review_policy = "single"
 
 # Default base ref for standalone review mode (for example: HEAD, main, or dirty).
 # (type: str; default: unset)

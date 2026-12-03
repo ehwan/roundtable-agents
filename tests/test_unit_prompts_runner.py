@@ -60,7 +60,6 @@ class PromptsUnitTests(HermeticUnitTestCase):
             "mode": "full",
             "phase": "discuss",
             "profile": "balanced",
-            "language": "auto",
             "isolation": "worktree",
             "exploration_guidance": "Inspect selectively",
             "host": "agy",
@@ -117,6 +116,10 @@ class PromptsUnitTests(HermeticUnitTestCase):
         self.assertIn("Decision D-1", rec["prompt"])
         self.assertIn("Allowed write paths ONLY: src/", rec["prompt"])
         self.assertEqual(rec["included_seqs"], [2, 3])
+        for result in (first, res, rec):
+            prompt = result["prompt"]
+            self.assertEqual(prompt.count("LANGUAGE:"), 1)
+            self.assertIn("LANGUAGE: Match the primary language of the meeting agenda/user messages.", prompt)
 
     def test_recipe_header_and_guidance_injected_when_set(self) -> None:
         st = self._base_state(sid="RT-PROMPT-RECIPE")
@@ -151,7 +154,6 @@ class PromptsUnitTests(HermeticUnitTestCase):
 
         # Oversized single entry truncates inside budget; multi-entry splits with DELTA_SPLIT
         st_small = self._base_state(sid="RT-PROMPT-CAP", max_bytes=1800)
-        st_small["language"] = "ko"
         st_small["last_seq"] = 2
         long_transcript = [
             {"seq": 1, "speaker": "agy", "role": "participant", "type": "PROPOSE", "summary": "S1", "content": "가" * 1200},

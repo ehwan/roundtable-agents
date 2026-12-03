@@ -83,7 +83,7 @@ Use `$roundtable` in Codex and `/roundtable` in Claude Code and Antigravity.
 
 For `plan` and `brainstorm`, `step` reports `closing_recommendation` to help you decide when to wrap up. [Recipe closing guidance](docs/commands.md#recipe-closing-guidance)
 
-At a project's first meeting, the skill checks `roundtable capabilities --json` and previews the profile, mode, and language defaults. [First-meeting setup](roundtable/SKILL.md#0-capability-check--first-meeting-setup) · [Workflow recipes](roundtable/SKILL.md#workflow-recipes) · [Install and invoke](roundtable/SKILL.md#install-and-invoke)
+The first-run setup previews blind rounds, cross-implementation, reviewer assignment, and profile, with options to apply preferences for one meeting, all repositories, or the current repository. Set `defaults.review_policy = "all"` to assign all eligible participants when reviewers are omitted. [First-meeting setup](roundtable/SKILL.md#0-capability-check--first-meeting-setup) · [Workflow recipes](roundtable/SKILL.md#workflow-recipes) · [Install and invoke](roundtable/SKILL.md#install-and-invoke)
 
 Use the Roundtable user config to pass environment variables to individual CLI participants, such as a separate `CODEX_HOME` for Codex. [Per-CLI environment settings](docs/commands.md#per-cli-environment-settings)
 
@@ -100,6 +100,8 @@ Choose which CLI to open as the interactive host. The host acts as the **orchest
 The host moderates the meeting, mediates tools/tests, and records decisions. Any configured sub-CLI participant can discuss, implement, or independently review, and each change gets one writer and a different reviewer.
 
 ## How It Works
+
+Discussions open with one blind round by default. Each participant submits before peer submissions become visible. Set `defaults.blind_rounds` or pass `--blind-rounds 0` to start with open discussion. [Opening round options](docs/commands.md#roundtable-init)
 
 ```mermaid
 flowchart LR

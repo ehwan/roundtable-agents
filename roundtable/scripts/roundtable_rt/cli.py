@@ -31,11 +31,13 @@ from .config import (
 )
 from .constants import (
     CLI_API_VERSION,
+    CROSS_IMPLEMENT_POLICIES,
     DEFAULT_HOST,
     MAX_STATE_SCHEMA_VERSION,
     MIN_STATE_SCHEMA_VERSION,
     PARTICIPANTS,
     RECIPES,
+    REVIEW_POLICIES,
     RUNTIME_VERSION,
     SPEECH_ACT_SCHEMA_VERSION,
     redact_secrets,
@@ -87,16 +89,33 @@ from .git_ops import resolve_repo_root
 from .storage import read_json, read_transcript, state_path
 
 
-SETUP_CONFIG_KEYS = (
-    "defaults.profile",
-    "defaults.mode",
-    "defaults.language",
-)
-
 DURABLE_SETUP_KEYS = (
+    "defaults.blind_rounds",
+    "defaults.cross_implement",
+    "defaults.review_policy",
     "defaults.profile",
-    "defaults.language",
 )
+SETUP_CONFIG_KEYS = (*DURABLE_SETUP_KEYS, "defaults.mode")
+
+
+def _cli_reviewers(args: argparse.Namespace) -> list[str] | str | None:
+    """Merge repeatable --reviewer and --reviewers (list or 'all') into one engine argument."""
+    single = list(getattr(args, "reviewer", None) or [])
+    multi = getattr(args, "reviewers", None)
+    if single and multi:
+        raise ValueError("REVIEWER_OPTION_CONFLICT: use either repeated --reviewer or --reviewers, not both")
+    if multi is not None:
+        text = str(multi).strip()
+        if text.lower() == "all":
+            return "all"
+        return [part.strip() for part in text.split(",") if part.strip()]
+    return single or None
+
+
+def _add_config_scope_flags(parser: argparse.ArgumentParser) -> None:
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--user", action="store_true", help="Write user config (default)")
+    scope.add_argument("--repo", nargs="?", const=".", help="Write <repo>/.roundtable.toml instead of user config")
 
 
 def _parse_participant_models(specs: list[str] | None) -> dict[str, str]:
@@ -223,14 +242,23 @@ def main(argv: list[str] | None = None) -> int:
     _add_text_arg(p_init, "--scope", default="")
     _add_text_arg(p_init, "--acceptance", append=True)
     p_init.add_argument("--mode", default=None, choices=["full", "discuss", "plan", "review"])
+    p_init.add_argument("--blind-rounds", type=int, default=None, help="Number of blind opening rounds (0–4)")
     p_init.add_argument("--profile", default=None, choices=["fast", "balanced", "deep"])
     p_init.add_argument("--recipe", default=None, choices=RECIPES)
-    p_init.add_argument("--language", default=None, choices=["auto", "ko", "en"])
+    p_init.add_argument("--cross-implement", choices=CROSS_IMPLEMENT_POLICIES, help="Override the cross-implementation preference")
+    p_init.add_argument("--review-policy", choices=REVIEW_POLICIES, help="Override the default reviewer assignment policy")
     p_init.add_argument("--model", dest="participant_models", action="append", default=[])
     p_init.add_argument("--effort", dest="participant_efforts", action="append", default=[])
     p_init.add_argument("--host", default=None, choices=PARTICIPANTS)
     p_init.add_argument("--participants", default=None, help="Comma-separated sub-CLI meeting participants")
-    p_init.add_argument("--reviewer", default=None, choices=PARTICIPANTS)
+    p_init.add_argument(
+        "--reviewer", action="append", default=[], choices=PARTICIPANTS,
+        help="Designated reviewer (repeat for multiple independent reviewers; default is one)",
+    )
+    p_init.add_argument(
+        "--reviewers", default=None,
+        help="Comma-separated reviewer list or 'all' (every configured participant)",
+    )
     p_init.add_argument("--base", dest="review_base", default=None)
     p_init.add_argument("--host-conversation")
     p_init.add_argument("--excerpt", default=None)
@@ -332,7 +360,19 @@ def main(argv: list[str] | None = None) -> int:
     _add_text_arg(p_dec, "--rationale", required=True)
     _add_text_arg(p_dec, "--scope", required=True)
     p_dec.add_argument("--implementer", default=None)
-    p_dec.add_argument("--reviewer", default=None)
+    p_dec.add_argument(
+        "--reviewer", action="append", default=[],
+        help="Designated reviewer (repeat for multiple independent reviewers; default is one)",
+    )
+    p_dec.add_argument(
+        "--reviewers", default=None,
+        help="Comma-separated reviewer list or 'all' (every active participant except the implementer)",
+    )
+    p_dec.add_argument(
+        "--user-approved", action="store_true",
+        help="Allow replacing a decision while its review cycle still has submitted verdicts",
+    )
+    p_dec.add_argument("--lead-proposer", choices=PARTICIPANTS, help="Participant whose proposal was adopted")
     p_dec.add_argument("--allowed-path", action="append", default=[])
     p_dec.add_argument("--risk", action="append", default=[])
     _add_text_arg(p_dec, "--dissent", append=True)
@@ -452,7 +492,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg_sub = p_cfg.add_subparsers(dest="config_cmd", required=True)
 
     p_cfg_init = cfg_sub.add_parser("init", help="Create a commented config template")
-    p_cfg_init.add_argument("--repo", nargs="?", const=".", default=None, help="Write <repo>/.roundtable.toml instead of user config")
+    _add_config_scope_flags(p_cfg_init)
     p_cfg_init.add_argument("--force", action="store_true", help="Overwrite an existing config file")
 
     p_cfg_path = cfg_sub.add_parser("path", help="Print resolved user and repository config paths")
@@ -480,11 +520,11 @@ def main(argv: list[str] | None = None) -> int:
     p_cfg_set = cfg_sub.add_parser("set", help="Set one configuration key while preserving comments")
     p_cfg_set.add_argument("key")
     p_cfg_set.add_argument("value")
-    p_cfg_set.add_argument("--repo", nargs="?", const=".", default=None, help="Edit <repo>/.roundtable.toml instead of user config")
+    _add_config_scope_flags(p_cfg_set)
 
     p_cfg_unset = cfg_sub.add_parser("unset", help="Comment out one configuration key while preserving comments")
     p_cfg_unset.add_argument("key")
-    p_cfg_unset.add_argument("--repo", nargs="?", const=".", default=None, help="Edit <repo>/.roundtable.toml instead of user config")
+    _add_config_scope_flags(p_cfg_unset)
 
     p_cfg_val = cfg_sub.add_parser("validate", help="Validate Roundtable configuration file(s)")
     p_cfg_val.add_argument("--repo", default=None)
@@ -562,6 +602,7 @@ def main(argv: list[str] | None = None) -> int:
                 scope=args.scope,
                 acceptance_criteria=args.acceptance,
                 mode=args.mode,
+                blind_rounds=args.blind_rounds,
                 host=args.host,
                 participants=args.participants,
                 host_conversation_id=args.host_conversation,
@@ -571,10 +612,11 @@ def main(argv: list[str] | None = None) -> int:
                 token_budgets=_parse_token_budgets(args.token_budget),
                 profile=args.profile,
                 recipe=args.recipe,
-                language=args.language,
+                cross_implement=args.cross_implement,
+                review_policy=args.review_policy,
                 participant_models=_parse_participant_models(args.participant_models),
                 participant_efforts=_parse_participant_efforts(args.participant_efforts),
-                reviewer=args.reviewer,
+                reviewers=_cli_reviewers(args),
                 review_base=args.review_base,
                 trust_repo_config=args.trust_repo_config,
                 use_repo_config=not args.no_repo_config,
@@ -715,12 +757,14 @@ def main(argv: list[str] | None = None) -> int:
                     rationale=args.rationale,
                     scope=args.scope,
                     implementer=args.implementer,
-                    reviewer=args.reviewer,
+                    reviewers=_cli_reviewers(args),
+                    user_approved=args.user_approved,
                     allowed_paths=args.allowed_path,
                     residual_risks=args.risk,
                     dissents=args.dissent,
                     acceptance_criteria=args.criteria,
                     summary=args.summary,
+                    lead_proposer=args.lead_proposer,
                 )
             )
             return 0
@@ -891,39 +935,49 @@ def main(argv: list[str] | None = None) -> int:
                         with scoped_repo_root(repo_root):
                             validate_configured_state_root(repo_root)
                             first_run = not list_sessions(repo_root)
+                        first_global_run = not resolved["files"]["user"]["exists"]
                         setup_recipe_overrides = [
                             key for key in SETUP_CONFIG_KEYS if key in resolved["recipe_overrides"]
                         ]
+                        persistence_note = (
+                            "Use init flags to apply changes to this meeting only. "
+                            "Saving with --user changes defaults for all future plain meetings across repositories. "
+                            "Saving with --repo changes defaults for all future plain meetings in this repository."
+                        )
                         if resolved["recipe"]:
                             override_label = ", ".join(setup_recipe_overrides) or "none"
                             persistence_note = (
                                 f"Recipe '{resolved['recipe']}' overrides ({override_label}) apply to this meeting only. "
-                                "Saving settings to .roundtable.toml changes defaults for all future plain meetings in "
-                                "this repository; do not save recipe-sourced values unless the user explicitly asks to "
+                                f"{persistence_note} Save recipe-sourced values only when the user explicitly asks to "
                                 "change future defaults."
                             )
-                        else:
-                            persistence_note = (
-                                "Saving settings to .roundtable.toml changes defaults for all future plain meetings in "
-                                "this repository (not just this meeting)."
-                            )
                         if args.as_json:
+                            settings = {}
+                            for key in SETUP_CONFIG_KEYS:
+                                option = SCHEMA_BY_KEY[key]
+                                item: dict[str, Any] = {
+                                    "value": resolved["values"][key],
+                                    "source": resolved["sources"][key],
+                                    "recommended": option.default,
+                                    "description": option.description,
+                                }
+                                if option.choices is not None:
+                                    item["choices"] = list(option.choices)
+                                if option.min_value is not None:
+                                    item["min"] = option.min_value
+                                if option.max_value is not None:
+                                    item["max"] = option.max_value
+                                settings[key] = item
                             preview = {
                                 "first_run": first_run,
+                                "first_global_run": first_global_run,
                                 "recipe": resolved["recipe"],
                                 "recipe_overrides": setup_recipe_overrides,
                                 "durable_setup_keys": list(DURABLE_SETUP_KEYS),
                                 "persistence_note": persistence_note,
                                 "state_dir": resolved["state_dir"],
                                 "files": resolved["files"],
-                                "settings": {
-                                    key: {
-                                        "value": resolved["values"][key],
-                                        "source": resolved["sources"][key],
-                                        "choices": list(SCHEMA_BY_KEY[key].choices),
-                                    }
-                                    for key in SETUP_CONFIG_KEYS
-                                },
+                                "settings": settings,
                                 "base_settings": {
                                     key: {
                                         "value": resolved["base_values"][key],
@@ -935,6 +989,8 @@ def main(argv: list[str] | None = None) -> int:
                             }
                             _print_json(redact_secrets_deep(preview))
                         else:
+                            if first_global_run:
+                                print("No user config is saved.")
                             print("First meeting for this project." if first_run else "This project has saved meetings.")
                             print(format_effective_config_table(resolved, show_sources=True, keys=SETUP_CONFIG_KEYS))
                             if resolved["recipe"] and setup_recipe_overrides:
@@ -953,6 +1009,7 @@ def main(argv: list[str] | None = None) -> int:
                                 "Warning: Saving settings to .roundtable.toml applies to all future plain meetings "
                                 "in this repository."
                             )
+                            print("Saving settings with --user changes defaults across repositories.")
                             if not resolved["state_dir"]["writable"]:
                                 print(
                                     f"Warning: State directory {resolved['state_dir']['path']} is not writable "
@@ -1071,6 +1128,7 @@ def main(argv: list[str] | None = None) -> int:
                 },
                 "speech_act_schema": SPEECH_ACT_SCHEMA_VERSION,
                 "features": [
+                    "sequential-blind-rounds",
                     "thin-skill",
                     "immutable-zipapp",
                     "capabilities-v1",
@@ -1082,6 +1140,7 @@ def main(argv: list[str] | None = None) -> int:
                     "agy-subcli-parity",
                     "per-cli-environment",
                     "host-moderator-separation",
+                    "multi-reviewer-atomic",
                 ],
                 "runtime_path": str(get_runtime_path()),
                 "is_zipapp": is_zipapp_runtime(),

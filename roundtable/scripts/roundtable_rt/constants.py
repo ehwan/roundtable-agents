@@ -22,8 +22,8 @@ from .adapters import (
 RUNTIME_VERSION = "0.3.0"
 SKILL_VERSION = RUNTIME_VERSION
 CLI_API_VERSION = 1
-MIN_STATE_SCHEMA_VERSION = 2
-MAX_STATE_SCHEMA_VERSION = 2
+MIN_STATE_SCHEMA_VERSION = 3
+MAX_STATE_SCHEMA_VERSION = 3
 SPEECH_ACT_SCHEMA_VERSION = 1
 
 PARTICIPANTS = registered_participant_ids()
@@ -84,7 +84,10 @@ ROLES = ("host", "moderator", "participant", "implementer", "reviewer", "user", 
 MODES = ("full", "discuss", "plan", "review")
 PROFILES = ("fast", "balanced", "deep")
 RECIPES = ("review", "plan", "brainstorm")
-LANGUAGES = ("auto", "ko", "en")
+CROSS_IMPLEMENT_POLICIES = ("off", "prefer")
+DEFAULT_CROSS_IMPLEMENT_POLICY = "prefer"
+REVIEW_POLICIES = ("single", "all")
+DEFAULT_REVIEW_POLICY = "single"
 PHASES = ("discuss", "decide", "implement", "review", "complete", "paused", "aborted")
 STATUSES = ("active", "paused", "completed", "aborted", "blocked")
 
@@ -128,6 +131,10 @@ REVIEW_VERDICTS = ("APPROVE", "REQUEST_CHANGES", "REDESIGN")
 SEVERITIES = ("none", "low", "medium", "high", "critical")
 
 # Recommended operational defaults from roundtable-spec.md Section 7.1
+DEFAULT_BLIND_ROUNDS = 1
+MIN_BLIND_ROUNDS = 0
+MAX_BLIND_ROUNDS = 4
+
 DEFAULT_LIMITS: dict[str, int] = {
     "max_total_calls": 36,
     "max_discussion_calls": 18,

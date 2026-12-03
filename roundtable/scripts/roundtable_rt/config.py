@@ -37,10 +37,15 @@ from .security import assert_safe_runtime_location
 
 from .adapters import all_host_env_names, all_host_env_prefixes, list_adapters
 from .constants import (
+    CROSS_IMPLEMENT_POLICIES,
+    DEFAULT_BLIND_ROUNDS,
+    DEFAULT_CROSS_IMPLEMENT_POLICY,
     DEFAULT_HOST,
     DEFAULT_LIMITS,
+    DEFAULT_REVIEW_POLICY,
     EFFORT_LEVELS_BY_CLI,
-    LANGUAGES,
+    MAX_BLIND_ROUNDS,
+    MIN_BLIND_ROUNDS,
     MODEL_NAME_RE,
     MODES,
     PARTICIPANTS,
@@ -48,6 +53,7 @@ from .constants import (
     PROFILES,
     RECIPE_DEFINITIONS,
     RECIPES,
+    REVIEW_POLICIES,
     SECRET_PATTERNS,
     SUB_CLIS,
     redact_secrets,
@@ -88,6 +94,7 @@ class ConfigOption:
     example: Any = None
     env_var: str | None = None
     nullable: bool = True
+    max_value: int | float | None = None
 
 
 CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
@@ -176,6 +183,19 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         nullable=False,
     ),
     ConfigOption(
+        key="defaults.blind_rounds",
+        section="defaults",
+        name="blind_rounds",
+        value_type="int",
+        default=DEFAULT_BLIND_ROUNDS,
+        description="Number of sequential blind opening rounds. Set to 0 to disable. Ignored in review mode.",
+        repo_policy="safe",
+        min_value=MIN_BLIND_ROUNDS,
+        max_value=MAX_BLIND_ROUNDS,
+        example=DEFAULT_BLIND_ROUNDS,
+        nullable=False,
+    ),
+    ConfigOption(
         key="defaults.profile",
         section="defaults",
         name="profile",
@@ -188,15 +208,25 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         nullable=False,
     ),
     ConfigOption(
-        key="defaults.language",
+        key="defaults.cross_implement",
         section="defaults",
-        name="language",
+        name="cross_implement",
         value_type="str",
-        default="auto",
-        description="Default discussion output language (auto, ko, or en).",
+        default=DEFAULT_CROSS_IMPLEMENT_POLICY,
+        description="Default preference for assigning implementation to someone other than the lead proposer (off or prefer).",
         repo_policy="safe",
-        choices=LANGUAGES,
-        example="auto",
+        choices=CROSS_IMPLEMENT_POLICIES,
+        nullable=False,
+    ),
+    ConfigOption(
+        key="defaults.review_policy",
+        section="defaults",
+        name="review_policy",
+        value_type="str",
+        default=DEFAULT_REVIEW_POLICY,
+        description="Default reviewer assignment. Use all to assign every eligible participant when reviewers are omitted.",
+        repo_policy="safe",
+        choices=REVIEW_POLICIES,
         nullable=False,
     ),
     ConfigOption(
@@ -1265,6 +1295,8 @@ def validate_config_entry(key: str, value: Any) -> Any:
             raise ValueError(f"{key}: expected integer, got {type(value).__name__}")
         if opt.min_value is not None and value < opt.min_value:
             raise ValueError(f"{key}: must be >= {opt.min_value}, got {value}")
+        if opt.max_value is not None and value > opt.max_value:
+            raise ValueError(f"{key}: must be <= {opt.max_value}, got {value}")
         return value
 
     if opt.value_type == "float":
@@ -1273,6 +1305,8 @@ def validate_config_entry(key: str, value: Any) -> Any:
         num = float(value)
         if not math.isfinite(num) or (opt.min_value is not None and num < opt.min_value):
             raise ValueError(f"{key}: must be a finite number >= {opt.min_value}, got {value}")
+        if opt.max_value is not None and num > opt.max_value:
+            raise ValueError(f"{key}: must be <= {opt.max_value}, got {value}")
         return num
 
     if opt.value_type == "str":
@@ -1688,6 +1722,8 @@ def render_config_template(scope: str = "user") -> str:
                 meta_parts.append("allowed: " + " | ".join(opt.choices))
             if opt.min_value is not None:
                 meta_parts.append(f"min: {opt.min_value}")
+            if opt.max_value is not None:
+                meta_parts.append(f"max: {opt.max_value}")
             default_repr = "unset" if opt.default is None else format_toml_value(opt.default)
             meta_parts.append(f"default: {default_repr}")
             if opt.env_var:

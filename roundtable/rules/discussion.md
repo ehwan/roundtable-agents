@@ -13,6 +13,14 @@
 | `CONSENSUS` · `PASS` | Signal readiness for consensus or no additional points. |
 | `BLOCK` · `DECISION` | Critical hold (requires `block_reason` & `unblock_condition`), or moderator ruling. |
 
+## Blind Opening Rounds
+
+- `defaults.blind_rounds` and `init --blind-rounds N` accept 0–4 and default to 1. Review mode disables them. The count multiplied by the configured roster size must leave at least one discussion call.
+- Each active participant submits once per round. Prompts freeze transcript and knowledge through the round's cutoffs. In rounds 2 through N, the prompt can share a tight byte budget across the previous round's submissions. Recovery replays visible entries without the summary or its watermark.
+- A safety `BLOCK` immediately ends blind discussion and hands control to the moderator. New `USER_INPUT` ends the current partial round and resumes dynamic ordering. Approved degrade drops the unavailable participant from the pending roster and preserves their existing submission.
+- Questions, challenges, interrupts, and tool requests from the current round wait until its submissions are visible. Participant-directed requests can be handled in the next round when visible. The host and moderator handle their deferred requests after blind discussion.
+- The prompt prohibits reading `.roundtable-tmp/`. To isolate meeting files from a workspace-scoped participant, configure an external `storage.state_dir` inaccessible to the participant sandbox.
+
 ## Dynamic Priority Queue
 After each completed turn, `roundtable next-turn <ID>` selects the next speaker in priority order:
 1. Pending `USER_INPUT` directives targeting a participant.

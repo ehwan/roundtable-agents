@@ -4,8 +4,11 @@
 - Unanimity is **not** required.
 - A valid `DECISION` recorded by the interactive host/moderator via `roundtable decide` must include:
   - `decision_id`, `chosen_option`, `rationale`, `residual_risks`, `dissents`, `scope`, `allowed_paths`, `acceptance_criteria`, `implementer`, and `reviewer`.
+- Set the optional `lead_proposer` with `--lead-proposer` when adopting one configured participant's proposal. A participant who has since been degraded remains eligible for attribution. Omit the flag for a synthesized decision, which records `null`.
 - Unresolved `BLOCK` items prevent entering `phase implement` unless resolved via `roundtable unblock` or explicitly overridden with `--user-approved`.
 - `reviewer` MUST differ from `implementer` (`reviewer != implementer`). Both MUST be active sub-CLI participants; the interactive host/moderator orchestrates the gates and runs tests, while one sub-CLI implements and another independently reviews.
+- With three or more active participants and `cross_implement=prefer` (the default), prefer a different active participant as implementer when a lead proposer is recorded. If the lead proposer is also the implementer, `decide` records the decision and returns the non-blocking `CROSS_IMPLEMENT_ADVISORY` warning. The `off` setting disables the advisory.
+- With two active participants, prioritize independent review for `phase complete`. Assign the active lead proposer to implement and the other participant to review. If the lead proposer is degraded, retain the attribution and assign implementation and review to the two active participants. The advisory is suppressed when only two participants are active.
 
 ## Single-Writer & Git Baseline Protection
 1. **Read-Only Until Approved Implementation**: During `discuss`, `decide`, and `review`, project code is read-only. Initial transition to `phase implement` requires explicit `--user-approved` (optional `--approval-ref #seq`).
@@ -18,9 +21,9 @@
 
 ## Independent Review & Completion Gate
 - Leaving `implement` for `review` verifies no writer subprocess is running, releases the worktree write lock, captures `review_target` `snapshot_id`, and writes `implementation-report.md`.
-- The designated reviewer (`reviewer == state.reviewer != implementer`) inspects the meeting diff, files in `work_root`, and observed test results, then issues `APPROVE`, `REQUEST_CHANGES`, or `REDESIGN` bound strictly to `snapshot_id`.
+- Each designated reviewer in `state.reviewers` must be independent of the implementer. They inspect the meeting diff, files in `work_root`, and observed test results, then issue `APPROVE`, `REQUEST_CHANGES`, or `REDESIGN` bound strictly to `snapshot_id`.
 - `REQUEST_CHANGES` increments `revisions_used` (default max `3`) and authorizes one rework pass (`rework_pending=true`). Re-entering `implement` after review requires an unconsumed `REQUEST_CHANGES` within `max_revisions`.
 - `phase complete` (in `full` mode) succeeds ONLY when:
-  1. Designated independent reviewer (`review.reviewer == state.reviewer != implementer`) issued `APPROVE` on `approved_snapshot_id` for the current `decision_id`.
+  1. Every designated independent reviewer for the current review cycle issued `APPROVE` on `approved_snapshot_id` for the current `decision_id`.
   2. Current `work_root` `snapshot_id == approved_snapshot_id` (no post-review drift) and all changed files stay within `allowed_paths`.
   3. Host-executed `roundtable run-test` recorded `observed=true`, `exit_code=0`, `status="pass"`, and `mutated_tree=false` on the same current `snapshot_id`. Manual `record-test` attestations alone cannot satisfy full-mode completion.

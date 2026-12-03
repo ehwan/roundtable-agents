@@ -1,0 +1,2 @@
+{"seq":1,"ts":"2026-11-30T00:00:00Z","speaker":"user","role":"user","type":"USER_INPUT","summary":"Meeting started: Schema v3 Golden Session","content":"Verify schema v3 session continuity across runtime updates.","evidence":[],"effects":false}
+{"seq":2,"ts":"2026-11-30T00:01:00Z","speaker":"agy","role":"participant","type":"PROPOSE","summary":"Golden v3 proposal","content":"Read and resume the same session across runtime updates.","target":null,"reply_to":null,"evidence":[],"effects":true,"invocation_id":"host-v3golden0001","session_generation":1}

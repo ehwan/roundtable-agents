@@ -1,4 +1,4 @@
-"""Security boundary, isolated zipapp packaging, thin-skill, and backward-compatibility tests."""
+"""Security boundary, isolated zipapp packaging, thin-skill, and state schema tests."""
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ from roundtable_rt.constants import (
     validate_speech_act,
 )
 from roundtable_rt.engine import get_status, init_session, record_entry, step_session
-from roundtable_rt.engine_state import _load_state, migrate_state, migrate_state_if_needed, validate_state_schema
+from roundtable_rt.engine_state import _load_state, migrate_state, migrate_state_if_needed
 from roundtable_rt.engine_step import _read_consistent_view
 from roundtable_rt.engine_views import list_sessions, view_session
 from roundtable_rt.git_ops import (
@@ -69,7 +69,14 @@ from roundtable_rt.packaging import (
 )
 from roundtable_rt.security import assert_safe_runtime_location, resolve_safe_executable
 from roundtable_rt.packaging import launcher_path_for
-from roundtable_rt.storage import atomic_write_json, read_json, session_dir, state_path
+from roundtable_rt.storage import (
+    STATE_MIGRATIONS,
+    atomic_write_json,
+    read_json,
+    session_dir,
+    session_lock,
+    state_path,
+)
 
 FIXTURES_DIR = WORKSPACE_ROOT / "tests" / "fixtures"
 
@@ -248,7 +255,7 @@ class Phase0And1SecurityTests(HermeticUnitTestCase):
         self.assertFalse(diff_marker.exists(), "diff.external must not execute during diff")
 
 
-class BackwardCompatibilityTests(HermeticUnitTestCase):
+class RuntimeCompatibilityTests(HermeticUnitTestCase):
     def _run_launcher(
         self, launcher: str, repo: Path, *args: str, env: dict[str, str] | None = None
     ) -> subprocess.CompletedProcess[str]:
@@ -263,10 +270,10 @@ class BackwardCompatibilityTests(HermeticUnitTestCase):
         self.assertIsInstance(payload, dict)
         return payload
 
-    def _stage_golden_v2_session(self) -> tuple[str, Path]:
-        repo = init_hermetic_git_repo(self.tmp / "v2-repo")
-        sid = "RT-20261130-000000-v200"
-        src = FIXTURES_DIR / "state_v2" / "sessions" / sid
+    def _stage_golden_v3_session(self) -> tuple[str, Path]:
+        repo = init_hermetic_git_repo(self.tmp / "v3-repo")
+        sid = "RT-20261130-000000-v300"
+        src = FIXTURES_DIR / "state_v3" / "sessions" / sid
         dst = self.state_dir / "sessions" / sid
         shutil.copytree(src, dst)
         st_file = dst / "state.json"
@@ -292,8 +299,8 @@ class BackwardCompatibilityTests(HermeticUnitTestCase):
         bounds = caps["state_schema"]
         self.assertIs(type(bounds["min"]), int)
         self.assertIs(type(bounds["max"]), int)
-        self.assertLessEqual(bounds["min"], 2)
-        self.assertGreaterEqual(bounds["max"], 2)
+        self.assertEqual(bounds["min"], 3)
+        self.assertEqual(bounds["max"], 3)
         self.assertIsInstance(caps["features"], list)
         self.assertLessEqual(
             {"capabilities-v1", "runtime-driven-step", "state-schema-gate", "self-rollback", "recipes-tier1"},
@@ -358,9 +365,9 @@ class BackwardCompatibilityTests(HermeticUnitTestCase):
         self.assertEqual(step["status"], "paused")
         self.assertEqual(step["suggested_command"], f"roundtable status {sid}")
 
-    def test_golden_v2_session_survives_installed_runtime_upgrade_and_rollback(self) -> None:
-        """Use two builds of the current source to test switching, with historical v2 data."""
-        sid, repo = self._stage_golden_v2_session()
+    def test_golden_v3_session_survives_installed_runtime_upgrade_and_rollback(self) -> None:
+        """Use two builds of the current source to test switching, with a saved v3 session."""
+        sid, repo = self._stage_golden_v3_session()
         bin_dir = self.tmp / "bin"
         original = install_runtime(skill_source=SKILL_SRC, bin_dir=bin_dir)
         launcher = original["launcher"]
@@ -371,12 +378,12 @@ class BackwardCompatibilityTests(HermeticUnitTestCase):
         def record(summary: str) -> int:
             return self._launcher_json(
                 launcher, repo, "record", sid, "--speaker", "agy", "--role", "participant",
-                "--type", "PROPOSE", "--summary", summary, "--content", "Check v2 continuity",
+                "--type", "PROPOSE", "--summary", summary, "--content", "Check v3 continuity",
             )["entry"]["seq"]
 
-        legacy_entries = transcript()
-        self.assertEqual([entry["seq"] for entry in legacy_entries], [1, 2])
-        self.assertEqual(legacy_entries[1]["summary"], "Golden v2 proposal")
+        original_entries = transcript()
+        self.assertEqual([entry["seq"] for entry in original_entries], [1, 2])
+        self.assertEqual(original_entries[1]["summary"], "Golden v3 proposal")
 
         # Pause through an availability failure so resume must reactivate the saved meeting.
         env = dict(os.environ, ROUNDTABLE_CLAUDE_BIN=str(self.tmp / "no-claude"))
@@ -406,7 +413,7 @@ class BackwardCompatibilityTests(HermeticUnitTestCase):
         self.assertIs(verified["ok"], True)
         self.assertEqual(state_path(sid).read_bytes(), original_state)
 
-        resumed = self._launcher_json(launcher, repo, "resume", sid, "--host-conversation", "legacy-host")
+        resumed = self._launcher_json(launcher, repo, "resume", sid, "--host-conversation", "golden-host")
         self.assertEqual((resumed["session_id"], resumed["phase"], resumed["status"]), (sid, "discuss", "active"))
         self.assertEqual(resumed["last_seq"], 2)
         self.assertEqual(record("Written after upgrade"), 3)
@@ -419,34 +426,39 @@ class BackwardCompatibilityTests(HermeticUnitTestCase):
         self.assertEqual((caps["runtime_version"], caps["runtime_path"]), (RUNTIME_VERSION, original["archive"]))
         self.assertEqual(state_path(sid).read_bytes(), upgraded_state)
 
-        resumed = self._launcher_json(launcher, repo, "resume", sid, "--host-conversation", "legacy-host")
+        resumed = self._launcher_json(launcher, repo, "resume", sid, "--host-conversation", "golden-host")
         self.assertEqual((resumed["status"], resumed["last_seq"]), ("active", 3))
         self.assertEqual(record("Written after rollback"), 4)
         entries = transcript()
-        self.assertEqual(entries[:2], legacy_entries)
+        self.assertEqual(entries[:2], original_entries)
         self.assertEqual(
             [(entry["seq"], entry["summary"]) for entry in entries[2:]],
             [(3, "Written after upgrade"), (4, "Written after rollback")],
         )
         state = read_json(state_path(sid))
-        self.assertEqual((state["schema_version"], state["last_seq"], state["recipe"]), (2, 4, "brainstorm"))
-        self.assertEqual(state["host_conversation_id"], "legacy-host")
-        self.assertNotIn("created_by_runtime", state)
+        self.assertEqual((state["schema_version"], state["last_seq"], state["recipe"]), (3, 4, "brainstorm"))
+        self.assertEqual(list(session_dir(sid).glob("state.v*.bak.json")), [])
+        self.assertEqual(state["host_conversation_id"], "golden-host")
+        self.assertEqual(state["created_by_runtime"], json.loads(original_state)["created_by_runtime"])
 
-    def test_golden_v2_fixture_loads_lists_views_and_steps_cleanly(self) -> None:
-        sid, repo = self._stage_golden_v2_session()
+    def test_golden_v3_fixture_loads_lists_views_and_steps_cleanly(self) -> None:
+        sid, repo = self._stage_golden_v3_session()
         sessions = list_sessions(str(repo))
         self.assertEqual(len(sessions), 1)
         self.assertEqual(sessions[0]["id"], sid)
         self.assertNotIn("incompatible", sessions[0])
 
+        on_disk_before = state_path(sid).read_bytes()
         st = _load_state(sid)
-        self.assertEqual(st["schema_version"], 2)
-        self.assertNotIn("created_by_runtime", st)
+        self.assertEqual(st["schema_version"], 3)
+        self.assertEqual(st["reviewers"], [])
+        self.assertEqual(st["cross_implement"], "prefer")
+        self.assertFalse(st["blind_rounds"]["active"])
+        self.assertEqual(state_path(sid).read_bytes(), on_disk_before)
 
         view = view_session(sid, "all")
         self.assertEqual(view["session_id"], sid)
-        self.assertIn("Golden v2 proposal", view["formatted"])
+        self.assertIn("Golden v3 proposal", view["formatted"])
 
         step_res = step_session(sid, execute=False)
         self.assertEqual(step_res["session_id"], sid)
@@ -456,39 +468,47 @@ class BackwardCompatibilityTests(HermeticUnitTestCase):
         status = get_status(sid)
         self.assertEqual(status["status"], "active")
 
-    def test_future_schema_version_fails_closed_across_all_read_paths(self) -> None:
-        sid, repo = self._stage_golden_v2_session()
-        st = read_json(state_path(sid))
-        st["schema_version"] = MAX_STATE_SCHEMA_VERSION + 10
-        atomic_write_json(state_path(sid), st)
+    def test_unsupported_schema_versions_fail_closed_across_read_and_cli_paths(self) -> None:
+        sid, repo = self._stage_golden_v3_session()
+        session_state = state_path(sid)
+        state = read_json(session_state)
+        transcript = session_state.with_name("transcript.jsonl")
+        transcript_before = transcript.read_bytes()
+        installed = install_runtime(skill_source=SKILL_SRC, bin_dir=self.tmp / "schema-cli-bin")
 
-        with self.assertRaisesRegex(ValueError, "UNSUPPORTED_STATE_SCHEMA"):
-            _load_state(sid)
-        with self.assertRaisesRegex(ValueError, "UNSUPPORTED_STATE_SCHEMA"):
-            _read_consistent_view(sid)
-        with self.assertRaisesRegex(ValueError, "UNSUPPORTED_STATE_SCHEMA"):
-            view_session(sid, "transcript")
+        for version, error in (
+            (2, "UNSUPPORTED_STATE_SCHEMA"),
+            (MAX_STATE_SCHEMA_VERSION + 10, "UNSUPPORTED_STATE_SCHEMA"),
+            ("not-an-int", "INVALID_STATE_SCHEMA"),
+        ):
+            with self.subTest(schema_version=version):
+                state["schema_version"] = version
+                atomic_write_json(session_state, state)
+                before = session_state.read_bytes()
 
-        # list_sessions must not crash and must flag the session as incompatible
-        rows = list_sessions(str(repo))
-        self.assertEqual(len(rows), 1)
-        self.assertTrue(rows[0].get("incompatible"))
-        self.assertEqual(rows[0].get("schema_version"), MAX_STATE_SCHEMA_VERSION + 10)
+                with self.assertRaisesRegex(ValueError, error):
+                    _load_state(sid)
+                with self.assertRaisesRegex(ValueError, error):
+                    _read_consistent_view(sid)
+                with self.assertRaisesRegex(ValueError, error):
+                    view_session(sid, "transcript")
+                with self.assertRaisesRegex(ValueError, error):
+                    record_entry(sid, "agy", "participant", "PROPOSE", "Rejected", "Unsupported state")
 
-        # Public CLI commands (next-turn, status, step) must also fail closed on future and invalid schemas
-        bin_dir = self.tmp / "schema-cli-bin"
-        inst = install_runtime(skill_source=SKILL_SRC, bin_dir=bin_dir)
-        for cli_args in (["next-turn", sid], ["status", sid], ["step", sid]):
-            p_fut = subprocess.run([inst["launcher"], *cli_args], capture_output=True, text=True)
-            self.assertNotEqual(p_fut.returncode, 0, f"{cli_args} should reject future schema")
-            self.assertIn("UNSUPPORTED_STATE_SCHEMA", p_fut.stderr)
+                rows = list_sessions(str(repo))
+                self.assertEqual(len(rows), 1)
+                self.assertIs(rows[0]["incompatible"], True)
+                self.assertEqual(rows[0]["schema_version"], version)
+                self.assertIn(error, rows[0]["error"])
 
-        st["schema_version"] = "not-an-int"
-        atomic_write_json(state_path(sid), st)
-        for cli_args in (["next-turn", sid], ["status", sid], ["step", sid]):
-            p_bad = subprocess.run([inst["launcher"], *cli_args], capture_output=True, text=True)
-            self.assertNotEqual(p_bad.returncode, 0, f"{cli_args} should reject malformed schema")
-            self.assertIn("INVALID_STATE_SCHEMA", p_bad.stderr)
+                for command in ("next-turn", "status", "step"):
+                    result = self._run_launcher(installed["launcher"], repo, command, sid)
+                    self.assertNotEqual(result.returncode, 0, command)
+                    self.assertIn(error, result.stderr)
+
+                self.assertEqual(session_state.read_bytes(), before)
+                self.assertEqual(transcript.read_bytes(), transcript_before)
+                self.assertEqual(list(session_state.parent.glob("state.v*.bak.json")), [])
 
     def test_host_review_suggestion_uses_validated_snapshot(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "review-repo")
@@ -507,31 +527,39 @@ class BackwardCompatibilityTests(HermeticUnitTestCase):
         )
 
     def test_migration_chain_and_backup_before_write(self) -> None:
-        sid, _ = self._stage_golden_v2_session()
-        st = _load_state(sid)
+        sid, _ = self._stage_golden_v3_session()
+        state_file = state_path(sid)
+        state = read_json(state_file)
+        original = read_json(state_file)
+        backup = session_dir(sid) / "state.v3.bak.json"
+        self.assertEqual((MIN_STATE_SCHEMA_VERSION, MAX_STATE_SCHEMA_VERSION), (3, 3))
+        self.assertEqual(STATE_MIGRATIONS, {})
+        self.assertEqual(migrate_state(state), (state, False))
 
-        def _v2_to_v3(data: dict) -> dict:
-            out = dict(data)
-            out["schema_version"] = 3
-            out["migrated_flag"] = True
-            return out
+        def upgrade_to_v4(data: dict) -> dict:
+            data["schema_version"] = 4
+            data["review"]["migrated_flag"] = True
+            return data
 
-        migrated, changed = migrate_state(st, target_version=3, migrations={2: _v2_to_v3})
+        migrations = {3: upgrade_to_v4}
+        migrated, changed = migrate_state(state, target_version=4, migrations=migrations)
         self.assertTrue(changed)
-        self.assertEqual(migrated["schema_version"], 3)
-        self.assertTrue(migrated["migrated_flag"])
-        self.assertEqual(st["schema_version"], 2)  # pure: original untouched
+        self.assertEqual(migrated["schema_version"], 4)
+        self.assertIs(migrated["review"]["migrated_flag"], True)
+        self.assertEqual(state, original)
 
-        # Test backup-before-write under mocked MAX_STATE_SCHEMA_VERSION=3
         with (
-            mock.patch("roundtable_rt.engine_state.MAX_STATE_SCHEMA_VERSION", 3),
-            mock.patch("roundtable_rt.storage.MAX_STATE_SCHEMA_VERSION", 3),
+            mock.patch("roundtable_rt.engine_state.MAX_STATE_SCHEMA_VERSION", 4),
+            mock.patch("roundtable_rt.engine_state.atomic_write_json", wraps=atomic_write_json) as write,
+            session_lock(sid),
         ):
-            upgraded = migrate_state_if_needed(sid, st, target_version=3, migrations={2: _v2_to_v3})
-        self.assertEqual(upgraded["schema_version"], 3)
-        backup = session_dir(sid) / "state.v2.bak.json"
-        self.assertTrue(backup.is_file())
-        self.assertEqual(read_json(backup)["schema_version"], 2)
+            upgraded = migrate_state_if_needed(sid, state, target_version=4, migrations=migrations)
+
+        self.assertEqual([call.args[0] for call in write.call_args_list], [backup, state_file])
+        self.assertEqual(read_json(backup), original)
+        self.assertEqual(read_json(state_file), upgraded)
+        self.assertEqual(upgraded["schema_version"], 4)
+        self.assertIs(upgraded["review"]["migrated_flag"], True)
 
     def test_speech_act_v1_and_toml_strictness_with_config_aliases(self) -> None:
         # speech_act v1 rejects unknown fields
@@ -561,11 +589,11 @@ class BackwardCompatibilityTests(HermeticUnitTestCase):
         self.assertTrue(any("forbidden in repository config" in e for e in repo_errs))
 
         # Deprecated config key aliases resolve cleanly with deprecation warning
-        with mock.patch.dict(CONFIG_KEY_ALIASES, {"defaults.old_lang": ("defaults.language", "0.5.0")}):
-            self.assertEqual(resolve_config_key("defaults.old_lang", warn=False), "defaults.language")
-            norm, errs = validate_config_dict({"defaults.old_lang": "ko"}, is_repo_config=False)
+        with mock.patch.dict(CONFIG_KEY_ALIASES, {"defaults.old_profile": ("defaults.profile", "0.5.0")}):
+            self.assertEqual(resolve_config_key("defaults.old_profile", warn=False), "defaults.profile")
+            norm, errs = validate_config_dict({"defaults.old_profile": "fast"}, is_repo_config=False)
             self.assertEqual(errs, [])
-            self.assertEqual(norm["defaults.language"], "ko")
+            self.assertEqual(norm["defaults.profile"], "fast")
 
 
 class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):

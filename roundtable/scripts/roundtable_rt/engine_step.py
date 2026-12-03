@@ -18,7 +18,19 @@ from .constants import (
 )
 from .security import assert_safe_runtime_location
 from .platform_compat import is_pid_alive
-from .storage import read_json, read_transcript, state_path, validate_state_schema
+from .storage import (
+    aggregate_review_cycle,
+    blind_discussion_state,
+    blind_round_pending_participants,
+    has_review_for_current_decision,
+    load_and_migrate_state_dict,
+    read_json,
+    read_transcript,
+    review_cycle_is_current,
+    state_path,
+    state_reviewers,
+    validate_state_schema,
+)
 from .usage import current_active_seconds
 
 
@@ -69,13 +81,15 @@ def _awaiting_implementation_approval(state: dict[str, Any]) -> bool:
     active_p = active_participants(state)
     if impl not in active_p:
         return False
-    rev = state.get("reviewer")
-    if rev and (rev == impl or rev not in active_p):
+    reviewers = state_reviewers(state)
+    if impl in reviewers:
+        return False
+    if reviewers and not [r for r in reviewers if r in active_p]:
         return False
     impl_state = state.get("implementation") or {}
     # Mirror transition_phase(..., "implement") rework gate so we never suggest an unauthorized transition.
     rev_state = state.get("review") or {}
-    has_prior_review = bool(rev_state.get("history"))
+    has_prior_review = has_review_for_current_decision(state)
     pass_active = bool(impl_state.get("pass_active", False))
     if has_prior_review and not pass_active:
         max_rev = int(limits.get("max_revisions", 0))
@@ -101,6 +115,58 @@ def _decision_suggested_command(session_id: str, state: dict[str, Any]) -> str |
     ):
         return f"roundtable phase {session_id} complete --reason '<REASON>'"
     return None
+
+
+def _next_review_turn(state: dict[str, Any]) -> dict[str, Any]:
+    """Sequential blind review scheduler: one pending reviewer at a time, moderator once the cycle closes."""
+    active_p = active_participants(state)
+    impl = state.get("implementer")
+    if not review_cycle_is_current(state):
+        candidates = [r for r in state_reviewers(state) if r in active_p and r != impl]
+        if candidates:
+            return {"next_speaker": candidates[0], "role": "reviewer", "reason": "Independent reviewer to review snapshot"}
+        return {"next_speaker": "user", "role": "user", "reason": "No independent reviewer assigned — user confirmation required"}
+    agg = aggregate_review_cycle(state)
+    cycle_meta = {
+        "review_cycle": agg["review_cycle"],
+        "review_verdict": agg["verdict"],
+        "pending_reviewers": list(agg["pending"]),
+    }
+    if agg["verdict"] == "REDESIGN":
+        return {
+            "next_speaker": MODERATOR_SPEAKER,
+            "role": "moderator",
+            "reason": f"Review cycle {agg['review_cycle']} closed early with REDESIGN — moderator to reopen discussion",
+            **cycle_meta,
+        }
+    if agg["closed"]:
+        return {
+            "next_speaker": MODERATOR_SPEAKER,
+            "role": "moderator",
+            "reason": f"Review cycle {agg['review_cycle']} closed with {agg['verdict']} from all designated reviewers",
+            **cycle_meta,
+        }
+    runnable = [r for r in agg["pending"] if r in active_p and r != impl]
+    if runnable:
+        total = len(agg["expected"])
+        done = total - len(agg["pending"])
+        reason = "Independent reviewer to review snapshot"
+        if total > 1:
+            reason = f"Sequential blind review ({done + 1}/{total}) — independent reviewer to review snapshot"
+        return {"next_speaker": runnable[0], "role": "reviewer", "reason": reason, **cycle_meta}
+    if not agg["expected"] and not agg["verdicts"]:
+        reason = (
+            "No active designated reviewer remains — user confirmation required"
+            if state_reviewers(state) or (state.get("review") or {}).get("history")
+            else "No independent reviewer assigned — user confirmation required"
+        )
+        return {"next_speaker": "user", "role": "user", "reason": reason, **cycle_meta}
+    return {
+        "next_speaker": "user",
+        "role": "user",
+        "reason": "Remaining designated reviewers are unavailable — user confirmation required",
+        **cycle_meta,
+    }
 
 
 def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -> dict[str, Any]:
@@ -137,10 +203,7 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
         return {"next_speaker": MODERATOR_SPEAKER, "role": "moderator", "reason": "Implementer must be assigned"}
 
     if phase == "review":
-        rev = state.get("reviewer")
-        if rev:
-            return {"next_speaker": rev, "role": "reviewer", "reason": "Independent reviewer to review snapshot"}
-        return {"next_speaker": "user", "role": "user", "reason": "No independent reviewer assigned — user confirmation required"}
+        return _next_review_turn(state)
 
     if phase in ("discuss", "decide") and _awaiting_implementation_approval(state):
         dec_id = (state.get("decision") or {}).get("decision_id", "")
@@ -164,6 +227,7 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
         return {"next_speaker": MODERATOR_SPEAKER, "role": "moderator", "reason": "Moderator to write decision and assign roles"}
 
     # phase == "discuss"
+    rounds = blind_discussion_state(state)
     if usage["no_progress_streak"] >= limits["max_no_progress"]:
         return {
             "next_speaker": MODERATOR_SPEAKER,
@@ -179,6 +243,25 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
 
     # Check priority queue: 1=USER_DIRECTIVE, 2=BLOCK, 3=INTERRUPT, 4=QUESTION/CHALLENGE, 5=REQUEST_TOOL
     active_p = active_participants(state)
+    if rounds is not None:
+        if active_blocks:
+            return {
+                "next_speaker": MODERATOR_SPEAKER,
+                "role": "moderator",
+                "reason": f"Review unresolved BLOCK #{active_blocks[0]['seq']}",
+            }
+        pending = blind_round_pending_participants(state, rounds)
+        if pending:
+            last_spoke, _ = _discussion_convergence(active_p, transcript)
+            pending.sort(key=lambda p: (last_spoke.get(p, 0), p))
+            return {
+                "next_speaker": pending[0],
+                "role": "participant",
+                "reason": f"Blind opening round {rounds['current_round']}/{rounds['total_rounds']}",
+                "blind_round": rounds["current_round"],
+                "blind_rounds_total": rounds["total_rounds"],
+                "blind_pending": pending,
+            }
     queue = state.get("queue") or []
     for item in queue:
         cand = item.get("speaker")
@@ -318,6 +401,16 @@ def _suggest_command(session_id: str, status: dict[str, Any]) -> str | None:
                 f"roundtable record {session_id} --speaker moderator --role moderator "
                 f"--type PROPOSE --reply-to {ref_seq} --summary '...' --content '...'"
             )
+        if phase == "review" and turn.get("review_verdict"):
+            verdict = turn["review_verdict"]
+            if verdict == "APPROVE":
+                if mode == "full":
+                    return f"roundtable run-test {session_id} --command '<TEST_COMMAND>'"
+                return f"roundtable phase {session_id} complete --reason '<REASON>'"
+            if verdict == "REQUEST_CHANGES" and mode == "full":
+                return f"roundtable phase {session_id} implement --reason 'Address review cycle findings'"
+            if verdict == "REDESIGN":
+                return f"roundtable phase {session_id} discuss --reason 'Reviewer requested REDESIGN'"
         if mode == "discuss":
             return f"roundtable summary {session_id} --content '<SUMMARY>'"
         if mode == "plan":
@@ -414,8 +507,7 @@ def _read_consistent_view(
         before = sp.read_bytes()
         transcript = read_transcript(session_id, ignore_corrupt_tail=True)
         after = sp.read_bytes()
-        state = json.loads(after.decode("utf-8"))
-        validate_state_schema(state, session_id=session_id)
+        state = load_and_migrate_state_dict(json.loads(after.decode("utf-8")), session_id=session_id)
         assert_safe_runtime_location(state.get("repo_root"))
         last_tr_seq = int(transcript[-1].get("seq", 0)) if transcript else 0
         if before == after and last_tr_seq <= int(state.get("last_seq", 0)):
@@ -468,7 +560,8 @@ def _build_closing_recommendation(
             wrap_reasons.append(f"{name}_budget_80pct")
     active_p = active_participants(state)
     _, passed = _discussion_convergence(active_p, transcript)
-    if active_p and len(passed) >= len(active_p):
+    blind_active = blind_discussion_state(state) is not None
+    if not blind_active and active_p and len(passed) >= len(active_p):
         ready_reasons.append("all_participants_converged")
 
     if not ready_reasons and not wrap_reasons:

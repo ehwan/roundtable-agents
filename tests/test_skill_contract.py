@@ -135,11 +135,16 @@ class RoundtableSkillContractTests(unittest.TestCase):
         setup_section = skill_md.split("### 0. Capability Check & First-Meeting Setup", 1)[1].split("### 1.", 1)[0]
         for token in (
             "first_run",
+            "first_global_run",
             "recipe_overrides",
             "base_settings",
             "durable_setup_keys",
             "persistence_note",
             "state_dir.writable",
+            "recommended",
+            "description",
+            "--user",
+            "--repo",
             *SETUP_CONFIG_KEYS,
             *DURABLE_SETUP_KEYS,
         ):

@@ -105,7 +105,7 @@ class ConstantsUnitTests(HermeticUnitTestCase):
             require_participant("claude", ("agy", "codex"), "reviewer")
 
         st = {
-            "schema_version": 2,
+            "schema_version": 3,
             "configured_participants": ["agy", "codex", "claude"],
             "participants": {"agy": {"degraded": False}, "codex": {"degraded": True}, "claude": {"degraded": False}},
         }
@@ -333,7 +333,7 @@ class UsageUnitTests(HermeticUnitTestCase):
             "id": "RT-USAGE-1",
             "title": "Usage Test",
             "host": "agy",
-            "schema_version": 2,
+            "schema_version": 3,
             "configured_participants": ["agy", "codex", "claude"],
             "participants": {
                 p: {"degraded": False} for p in ("agy", "codex", "claude")

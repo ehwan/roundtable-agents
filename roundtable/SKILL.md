@@ -77,7 +77,7 @@ Invoke a built-in Tier 1 recipe directly after the skill name (`/roundtable <rec
 
 | Recipe | Applied settings | Intended workflow |
 | --- | --- | --- |
-| `review` | `mode=review` | Standalone independent review. Git repositories compare against `HEAD` by default (which already includes uncommitted edits and untracked files); pass `--base <ref>` for a committed branch diff. Assign a participant who did not author the changes with `--reviewer <PARTICIPANT>`. For red-team audits (security, concurrency, failure modes, rollback risk), include that checklist in the review task. |
+| `review` | `mode=review` | Standalone independent review. Git repositories compare against `HEAD` by default (which already includes uncommitted edits and untracked files). Pass `--base <ref>` for a committed branch diff. With `review_policy=single`, choose an independent reviewer with `--reviewer <PARTICIPANT>`. With `review_policy=all`, omit reviewer flags to assign every configured participant unless the user selects specific independent reviewers. For red-team audits (security, concurrency, failure modes, rollback risk), include that checklist in the review task. |
 | `plan` | `mode=plan` | Read-only design and architecture alignment ending in a `DECISION` with rationale, proposed `allowed_paths`, and acceptance criteria. When material ambiguities would change the decision, the host relays clarifying questions to the user before recording `DECISION`. |
 | `brainstorm` | `mode=discuss`, `profile=fast` | Fast read-only discussion reusing the `fast` 8-call discussion budget to compare options, trade-offs, and validation questions concisely. |
 
@@ -112,9 +112,16 @@ roundtable config show --setup --repo "<REPO_ROOT>" [--recipe review|plan|brains
 
 If `roundtable` is not on `PATH`, use `~/.local/bin/roundtable` (Windows PowerShell: `& "$env:USERPROFILE\.local\bin\roundtable.cmd"`) for every command below.
 
-If `first_run` is true, show the user the profile, mode, and language settings for this meeting (`settings`) with their sources and available choices. When a recipe (`review`, `plan`, or `brainstorm`) is active, state clearly that its `recipe_overrides` apply **to this meeting only**, and also show `base_settings` as what **future plain meetings** inherit. Mention any skipped repository settings and whether an existing user config is loaded. First use is based on saved meeting metadata for the repository under the configured state root. Check `state_dir.writable` in the preview JSON; if the configured state root is not writable, report the exact path and error to the user instead of escalating out of a sandbox for setup preview. If a previous meeting exists, continue directly unless the user asks to review settings.
+Check `state_dir.writable` on every preview. If the configured state root is unwritable, report the exact path and error to the user. Handle onboarding in this order.
 
-Offer to continue with inherited settings, change settings for this meeting through `init` flags, or save selected repository defaults. Respect choices the user already made. User config is inherited automatically. Before creating `.roundtable.toml` or running `roundtable config set ... --repo`, **always warn the user** that saved repository settings apply to **all future plain meetings in this repository** (not just the current session), matching `persistence_note`. If the user elects to save defaults, create a missing project template with `roundtable config init --repo "<REPO_ROOT>"` and persist **only** the exact key/value pairs the user explicitly selected for future meetings with `roundtable config set <key> <value> --repo "<REPO_ROOT>"`. Offer `defaults.profile` and `defaults.language` (`durable_setup_keys`) as routine durable setup choices; only persist `defaults.mode` when the user explicitly asks to change the default for future plain meetings (under existing repository trust rules). Never copy `recipe`-sourced or `env`-sourced preview values into `.roundtable.toml` unless the user explicitly asks to make them the repository baseline. Recipes (`review`, `plan`, `brainstorm`) are invocation-only and are never stored as config keys.
+1. When `first_global_run` is true, there is no user config file. Present the four `durable_setup_keys` (`defaults.blind_rounds`, `defaults.cross_implement`, `defaults.review_policy`, and `defaults.profile`) with their effective values and sources, `recommended` values, `description`, and `choices` or `min` and `max` from `settings`. Offer three ways to apply the user's selections.
+   - **This meeting only.** Continue with inherited settings or apply selected values with `init --blind-rounds`, `--cross-implement`, `--review-policy`, and `--profile`.
+   - **Across repositories.** Explain the effect on all future plain meetings before creating a missing template with `roundtable config init --user`. Save selected values with `roundtable config set <key> <value> --user`.
+   - **This repository.** Explain the effect on all future plain meetings in this repository before creating a missing template with `roundtable config init --repo "<REPO_ROOT>"`. Save selected values with `roundtable config set <key> <value> --repo "<REPO_ROOT>"`.
+2. When a user config exists and `first_run` is true, confirm the inherited settings in one line. `first_run` reflects whether the repository has saved meeting metadata under the configured state root.
+3. Otherwise, continue directly for a returning repository unless the user asks to review settings.
+
+Respect choices the user already made. Use `persistence_note` to explain each save scope and persist only the exact values the user selects. Save `defaults.mode` only on an explicit request to change the default for future plain meetings, subject to repository trust rules. When presenting setup with a recipe, identify `recipe_overrides` as applying **to this meeting only** and show `base_settings` for future plain meetings. Report `repo_skipped` when presenting setup. Save `recipe`- or `env`-sourced values only if the user explicitly selects them as defaults. Recipes themselves are invocation-only.
 
 Use `roundtable config show --effective --sources --repo "<REPO_ROOT>"` to inspect all options. If the preview reports invalid config, show the error and resolve the configuration choice before starting. Pass `--no-repo-config` to both the preview and `init` when the user elects to bypass repository config.
 
@@ -142,6 +149,8 @@ Use `roundtable config show --effective --sources --repo "<REPO_ROOT>"` to inspe
 
 ### 2. Run Dynamic Discussion
 
+Meetings that start in discussion open with one blind round by default. Use `defaults.blind_rounds` or `init --blind-rounds N` (0–4) to set the number of rounds. During those rounds, follow `step` to call participants who have yet to submit. Keep same-round submissions out of host-supplied tasks and wait for blind discussion to end before updating the summary.
+
 1. Inspect the relevant repository files for the current agenda and store verified facts in session-local knowledge (delivered automatically as `knowledge_delta` on `resume` turns):
    ```bash
    roundtable knowledge <ID> --add "Entry point: src/app.py:L10-L45" --source "<HOST>"
@@ -158,7 +167,7 @@ Use `roundtable config show --effective --sources --repo "<REPO_ROOT>"` to inspe
      roundtable degrade <ID> --drop <agy|codex|claude> --reason "<ERR>" --user-approved
      ```
    - A two-participant meeting pauses on auth, quota, or CLI availability failures. Report the error and resume with `roundtable resume <ID>` after access is restored. Keep both participants.
-5. Periodically run moderator stall checks (`--made-progress true|false` with concrete evidence) and update `summary.md` as needed:
+5. Periodically run moderator stall checks (`--made-progress true|false` with concrete evidence). After blind discussion ends, update `summary.md` as needed:
    ```bash
    roundtable moderator-check <ID> --made-progress true --evidence "Resolved schema trade-off (#6)"
    roundtable summary <ID> --content "<SUMMARY_WITH_SEQ_REFS>"
@@ -171,9 +180,10 @@ Use `roundtable config show --effective --sources --repo "<REPO_ROOT>"` to inspe
    roundtable decide <ID> \
      --decision-id D-1 \
      --chosen "<OPTION>" --rationale "<WHY>" --scope "<SCOPE>" \
-     --implementer "<IMPL>" --reviewer "<REV>" \
+     --implementer "<IMPL>" \
      --allowed-path "src/" --dissent "<ANY_DISSENT>"
    ```
+   With `review_policy=single`, add `--reviewer <REV>` to assign an independent reviewer. With `review_policy=all`, omit reviewer flags to assign all active participants except the implementer. Pass `--reviewer` or `--reviewers` when the user selects specific reviewers.
 2. **Obtain explicit user confirmation**, then enter single-writer implementation (acquires checkout write lock, requires a clean Git checkout unless `--allow-dirty` is passed, and saves `pre_impl` baseline):
    - In the approval request to the user, state the session ID, the exact next command (`roundtable phase <ID> implement --user-approved --approval-ref <USER_INPUT_SEQ>`), and the remaining gates (`implement` -> `run-test` -> `phase review` -> independent review -> `phase complete`). On the Codex host only, add one short line noting that replying with `$roundtable` keeps the skill active across turns.
    - Once the user approves, record their reply as `USER_INPUT` (`roundtable record <ID> --speaker user --role user --type USER_INPUT ...`), verify that the reply actually approves implementation (the runtime checks entry type and post-decision sequence, while the host verifies approval intent), and pass its `#seq` via `--approval-ref`:

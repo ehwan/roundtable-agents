@@ -139,7 +139,7 @@ class GitOpsUnitTests(HermeticUnitTestCase):
 
         def _tampering_sub_cli(**kwargs):
             st_now = read_json(st_file)
-            st_now["reviewer"] = "codex"
+            st_now["reviewers"] = ["codex"]
             atomic_write_json(st_file, st_now)
             tr_file.write_text(orig_tr_text + '{"seq":999,"type":"SYSTEM"}\n', encoding="utf-8")
             return {
@@ -172,12 +172,64 @@ class GitOpsUnitTests(HermeticUnitTestCase):
         self.assertIn("transcript.jsonl", res["halt_reason"])
         # Trusted state restored: reviewer remains claude, not tampered codex
         restored = read_json(st_file)
-        self.assertEqual(restored["reviewer"], "claude")
+        self.assertEqual(restored["reviewers"], ["claude"])
         self.assertEqual(restored["status"], "paused")
         self.assertIsNone(restored["active_call"])
 
 
 class EngineUnitTests(HermeticUnitTestCase):
+    def test_record_decision_cross_implement_advisory(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "cross-implement-repo")
+        init_args = {"repo": str(repo), "title": "Cross-implement", "agenda": "Assign roles"}
+        sid = init_session(**init_args)["session_id"]
+        off_sid = init_session(**init_args, cross_implement="off")["session_id"]
+        two_sid = init_session(**init_args, participants="agy,codex")["session_id"]
+
+        decision = record_decision(
+            sid, "D-1", "Option A", "Why", "src", "agy", "codex",
+            ["src/"], [], [], [], "Original positional summary", lead_proposer="agy",
+        )
+        self.assertEqual(decision["entry"]["summary"], "Original positional summary")
+        self.assertEqual(decision["entry"]["decision"]["lead_proposer"], "agy")
+        self.assertEqual(read_json(state_path(sid))["decision"]["lead_proposer"], "agy")
+        self.assertTrue(decision["awaiting_user_approval"])
+        self.assertEqual(len(decision["warnings"]), 1)
+        self.assertTrue(decision["warnings"][0].startswith("CROSS_IMPLEMENT_ADVISORY:"))
+
+        for case, session, proposer in (
+            ("off", off_sid, "agy"),
+            ("two configured participants", two_sid, "agy"),
+            ("cross-implementation", sid, "codex"),
+            ("synthesized", sid, None),
+        ):
+            with self.subTest(case=case):
+                decision = record_decision(
+                    session, "D-2", "Option B", "Why", "src",
+                    implementer="agy", reviewer="codex", lead_proposer=proposer,
+                )
+                self.assertEqual(decision["warnings"], [])
+                self.assertEqual(decision["decision"]["lead_proposer"], proposer)
+        decision_md = state_path(sid).with_name("decision.md")
+        self.assertIn("- **Lead Proposer**: none", decision_md.read_text(encoding="utf-8"))
+
+        degrade_participant(sid, "claude", "quota", user_approved=True)
+        for proposer in ("agy", "claude"):
+            with self.subTest(degraded_roster_proposer=proposer):
+                decision = record_decision(
+                    sid, "D-3", "Option C", "Why", "src",
+                    implementer="agy", reviewer="codex", lead_proposer=proposer,
+                )
+                self.assertEqual(decision["warnings"], [])
+                self.assertEqual(decision["decision"]["lead_proposer"], proposer)
+        self.assertIn("- **Lead Proposer**: claude", decision_md.read_text(encoding="utf-8"))
+
+        last_seq = read_json(state_path(two_sid))["last_seq"]
+        with self.assertRaisesRegex(ValueError, "PARTICIPANT_NOT_IN_SESSION: lead_proposer"):
+            record_decision(two_sid, "D-4", "Option D", "Why", "src", lead_proposer="claude")
+        with self.assertRaisesRegex(ValueError, "INVALID_LEAD_PROPOSER"):
+            record_decision(two_sid, "D-4", "Option D", "Why", "src", lead_proposer=["agy"])
+        self.assertEqual(read_transcript(two_sid)[-1]["seq"], last_seq)
+
     def test_compute_next_turn_priority_queue_dedup_and_consecutive_skip(self) -> None:
         base_state = {
             "host": "agy",
@@ -229,7 +281,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         self.assertIsNone(compute_next_turn(dict(base_state, status="completed"), [])["next_speaker"])
         self.assertEqual(compute_next_turn(dict(base_state, status="paused", halt_reason="wait"), [])["next_speaker"], "user")
         self.assertEqual(compute_next_turn(dict(base_state, phase="implement", implementer="codex"), [])["next_speaker"], "codex")
-        self.assertEqual(compute_next_turn(dict(base_state, phase="review", reviewer="claude"), [])["next_speaker"], "claude")
+        self.assertEqual(compute_next_turn(dict(base_state, phase="review", reviewers=["claude"]), [])["next_speaker"], "claude")
 
     def test_display_text_approval_ref_and_step_helper(self) -> None:
         cleaned = display_text("hi\x1b[31m sk-synth0123456789abcdef\nline2")
@@ -347,8 +399,8 @@ class EngineUnitTests(HermeticUnitTestCase):
         self.assertFalse(impl_step["awaiting_user_approval"])
         self.assertEqual(impl_step["next_turn"]["next_speaker"], "codex")
 
-        # After REDESIGN -> discuss, prior review history lacks rework_pending, so neither D-1 nor D-2
-        # suggests an unauthorized phase implement transition.
+        # After REDESIGN -> discuss, D-1 has no rework_pending so it never suggests an unauthorized
+        # implement transition; a fresh D-2 scopes the rework gate to its own (empty) review history.
         snap = snapshot_action(sid, kind="post_impl")["snapshot"]["snapshot_id"]
         transition_phase(sid, "review")
         record_review(sid, "claude", "REDESIGN", snap, "high", "Redesign", "Change approach")
@@ -360,15 +412,10 @@ class EngineUnitTests(HermeticUnitTestCase):
             sid, "D-2", "Opt B", "Updated", "src/",
             implementer="codex", reviewer="claude", allowed_paths=["src/"],
         )
-        self.assertFalse(dec2["awaiting_user_approval"])
-        self.assertIsNone(dec2["suggested_command"])
-        d2_step = self._step_readonly(sid)
-        self.assertFalse(d2_step["awaiting_user_approval"])
-        self.assertNotIn("phase " + sid + " implement", d2_step["suggested_command"] or "")
+        self.assertTrue(dec2["awaiting_user_approval"])
         d2_approval = record_entry(sid, "user", "user", "USER_INPUT", "Approve D-2", "Go ahead")["entry"]["seq"]
-        with self.assertRaises(RuntimeError) as ctx_rework:
-            transition_phase(sid, "implement", user_approved=True, approval_ref=d2_approval)
-        self.assertIn("REWORK_NOT_AUTHORIZED", str(ctx_rework.exception))
+        d2_entered = transition_phase(sid, "implement", user_approved=True, approval_ref=d2_approval)
+        self.assertEqual(d2_entered["new_phase"], "implement")
 
         # Full-mode recipe override suppresses closing_recommendation after decide (even with intact convergence
         # or exhausted total_calls budget) and requires post-decide approval.
@@ -875,7 +922,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         # 1) Host does not need to be in participants
         decoupled = init_session(
             repo=str(repo), title="Decoupled", agenda="Run codex+claude from agy host",
-            host="agy", participants="codex,claude",
+            host="agy", participants="codex,claude", blind_rounds=0,
         )
         dsid = decoupled["session_id"]
         self.assertEqual(decoupled["host"], "agy")
@@ -896,7 +943,7 @@ class EngineUnitTests(HermeticUnitTestCase):
 
         # 2) Token budget works for participant matching host, and sub-CLI matching host can be invoked/degraded
         full = init_session(
-            repo=str(repo), title="Full", agenda="All three as sub-CLIs",
+            repo=str(repo), title="Full", agenda="All three as sub-CLIs", blind_rounds=0,
             host="agy", participants="agy,codex,claude",
             participant_models={"agy": "gemini-fast-sub", "codex": "gpt-5.4"},
             token_budgets={"agy": {"max_tokens": 5000, "strict": True}},

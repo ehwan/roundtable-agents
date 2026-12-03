@@ -26,10 +26,11 @@ from .config import (
 )
 from .constants import (
     ALL_TRANSCRIPT_TYPES,
+    DEFAULT_CROSS_IMPLEMENT_POLICY,
     DEFAULT_HOST,
     DEFAULT_LIMITS,
+    DEFAULT_REVIEW_POLICY,
     HOST_SPEAKER,
-    LANGUAGES,
     MODERATOR_SPEAKER,
     MODES,
     PHASES,
@@ -52,6 +53,21 @@ from .constants import (
     session_participants,
 )
 from .engine_state import _load_state, _save_state, work_root  # noqa: F401  (re-export)
+from .engine_state import (
+    CURRENT_STATE_SCHEMA_VERSION,
+    aggregate_review_cycle,
+    current_cycle_records,
+    current_decision_seq,
+    cycle_key,
+    decision_reviewers,
+    has_review_for_current_decision,
+    latest_cycle_records_for_decision,
+    normalize_reviewer_list,
+    refresh_cycle_cache,
+    review_cycle_is_current,
+    set_state_reviewers,
+    state_reviewers,
+)
 from .engine_step import (  # noqa: F401  (re-export)
     _active_call_is_stale,
     _awaiting_implementation_approval,
@@ -111,6 +127,8 @@ from .storage import (
     atomic_write_json,
     atomic_write_text,
     baseline_path,
+    blind_discussion_state,
+    blind_round_pending_participants,
     ensure_private_dir,
     get_state_root,
     inspect_worktree_lock,
@@ -177,6 +195,8 @@ def _add_knowledge_entries(
     session_id: str,
     items: list[str],
     source: str,
+    *,
+    after_seq: int | None = None,
 ) -> list[dict[str, Any]]:
     """Idempotently add structured knowledge entries to state and render knowledge.md."""
     clean = [redact_secrets(x.strip()) for x in items if isinstance(x, str) and x.strip()]
@@ -190,6 +210,8 @@ def _add_knowledge_entries(
         if (source, text) in existing_keys:
             continue
         rec = {"k_seq": next_k, "source": source, "text": text, "ts": utc_now()}
+        if after_seq is not None:
+            rec["after_seq"] = after_seq
         entries.append(rec)
         existing_keys.add((source, text))
         added.append(rec)
@@ -206,8 +228,9 @@ def _write_decision_md(session_id: str, dec: dict[str, Any], seq: int) -> None:
         "",
         f"- **Chosen Option**: {dec['chosen_option']}",
         f"- **Scope**: {dec['scope']}",
+        f"- **Lead Proposer**: {dec.get('lead_proposer') or 'none'}",
         f"- **Implementer**: {dec.get('implementer') or 'unassigned'}",
-        f"- **Reviewer**: {dec.get('reviewer') or 'unassigned'}",
+        f"- **Reviewer(s)**: {', '.join(decision_reviewers(dec)) or 'unassigned'}",
         f"- **Allowed Paths**: {', '.join(dec.get('allowed_paths') or []) or '(not restricted)'}",
         "",
         "## Rationale",
@@ -256,6 +279,154 @@ def _render_review_md(session_id: str, state: dict[str, Any]) -> None:
             )
         )
     atomic_write_text(rpath, "\n".join(blocks) + "\n")
+
+
+def _eligible_reviewers(pool: list[str], implementer: str | None, degraded: set[str]) -> list[str]:
+    return [participant for participant in pool if participant != implementer and participant not in degraded]
+
+
+def resolve_reviewers(
+    reviewer: str | None,
+    reviewers: list[str] | str | None,
+    *,
+    pool: list[str],
+    implementer: str | None = None,
+    degraded: set[str] | None = None,
+) -> list[str]:
+    """Resolve and validate a designated reviewer list (default: zero or one reviewer).
+
+    ``reviewers`` may be a list, a comma-separated string, or ``"all"`` (every pool member except
+    the implementer). Duplicates, the implementer, degraded, and unknown participants are rejected.
+    """
+    degraded = degraded or set()
+    if reviewer is not None and reviewers is not None:
+        raise ValueError("REVIEWER_OPTION_CONFLICT: pass either reviewer or reviewers, not both")
+    if isinstance(reviewers, str):
+        if reviewers.strip().lower() == "all":
+            resolved = _eligible_reviewers(pool, implementer, degraded)
+            if not resolved:
+                raise ValueError("NO_ELIGIBLE_REVIEWER: 'all' resolved to zero reviewers")
+            return resolved
+        raw = [part.strip() for part in reviewers.split(",") if part.strip()]
+    elif reviewers is not None:
+        raw = [str(r).strip() for r in reviewers if str(r).strip()]
+    elif reviewer is not None:
+        raw = [reviewer]
+    else:
+        raw = []
+    seen: set[str] = set()
+    for name in raw:
+        if name in seen:
+            raise ValueError(f"DUPLICATE_REVIEWER: reviewer {name!r} listed more than once")
+        seen.add(name)
+        require_participant(name, pool, "reviewer")
+        if implementer and name == implementer:
+            raise ValueError(
+                "INDEPENDENT_REVIEW_VIOLATION: reviewers cannot include the implementer"
+            )
+        if name in degraded:
+            raise ValueError(f"DEGRADED_PARTICIPANT_ASSIGNED: cannot assign degraded participant {name!r} as reviewer")
+    return raw
+
+
+def _resolve_reviewer_assignment(
+    reviewer: str | None,
+    reviewers: list[str] | str | None,
+    *,
+    pool: list[str],
+    auto_assign: bool,
+    implementer: str | None = None,
+    degraded: set[str] | None = None,
+) -> tuple[list[str], str]:
+    if reviewer is None and reviewers is None:
+        if auto_assign:
+            return _eligible_reviewers(pool, implementer, degraded or set()), "policy"
+        return [], "none"
+    return resolve_reviewers(reviewer, reviewers, pool=pool, implementer=implementer, degraded=degraded), "cli"
+
+
+def _open_review_cycle(state: dict[str, Any], snapshot_id: str | None) -> None:
+    """Open a fresh review cycle for the current decision (reviewer list pruned of degraded members)."""
+    participants = state.get("participants") or {}
+    impl = state.get("implementer")
+    reviewers = [
+        r for r in state_reviewers(state)
+        if not (participants.get(r) or {}).get("degraded") and r != impl
+    ]
+    set_state_reviewers(state, reviewers)
+    rev = state.setdefault("review", {})
+    rev.setdefault("history", [])
+    rev.setdefault("revision_counted_keys", [])
+    rev["review_cycle"] = int(rev.get("review_cycle") or 0) + 1
+    rev["decision_recorded_seq"] = current_decision_seq(state)
+    rev["decision_id"] = (state.get("decision") or {}).get("decision_id")
+    rev["reviewers"] = list(reviewers)
+    rev["cycle_snapshot_id"] = snapshot_id
+    rev["target_snapshot_id"] = snapshot_id
+    rev["cycle_start_seq"] = int(state.get("last_seq") or 0)
+    rev["cycle_start_k_seq"] = max((int(k.get("k_seq", 0)) for k in state.get("knowledge_entries") or []), default=0)
+    rev["verdict"] = None
+    rev["approved_snapshot_id"] = None
+    refresh_cycle_cache(state)
+
+
+def _apply_review_cycle_outcome(state: dict[str, Any]) -> dict[str, Any]:
+    """Recompute the current cycle from history and charge revisions at most once per cycle key."""
+    rev = state.setdefault("review", {})
+    agg = refresh_cycle_cache(state)
+    if not agg["current"]:
+        return agg
+    rev["verdict"] = agg["verdict"]
+    if agg["closed"] and agg["verdict"] == "APPROVE":
+        rev["approved_snapshot_id"] = agg["snapshot_id"]
+        rev["rework_pending"] = False
+        return agg
+    rev["approved_snapshot_id"] = None
+    if agg["closed"] and agg["verdict"] == "REQUEST_CHANGES":
+        key = cycle_key(agg["decision_recorded_seq"], agg["snapshot_id"], agg["review_cycle"])
+        counted = rev.setdefault("revision_counted_keys", [])
+        if key not in counted:
+            counted.append(key)
+            state["usage"]["revisions_used"] += 1
+            if state["usage"]["revisions_used"] > state["limits"]["max_revisions"]:
+                rev["rework_pending"] = False
+                state["status"] = "paused"
+                state["halt_reason"] = (
+                    f"MAX_REVISIONS_EXCEEDED ({state['usage']['revisions_used']}/{state['limits']['max_revisions']})"
+                )
+                pause_clock(state)
+            else:
+                rev["rework_pending"] = True
+    elif agg["closed"] and agg["verdict"] == "REDESIGN":
+        rev["rework_pending"] = False
+    return agg
+
+
+def _check_review_submission_allowed(state: dict[str, Any], speaker: str) -> None:
+    """Reject reviewer mismatch, duplicate same-cycle submissions, and submissions into a closed cycle."""
+    if review_cycle_is_current(state):
+        expected = list((state.get("review") or {}).get("reviewers") or [])
+    else:
+        expected = state_reviewers(state)
+    if expected and speaker not in expected:
+        raise RuntimeError(
+            f"ASSIGNED_REVIEWER_MISMATCH: designated reviewer(s) are {', '.join(expected)!r}, not {speaker!r}"
+        )
+    if not review_cycle_is_current(state):
+        return
+    agg = aggregate_review_cycle(state)
+    if speaker in agg["verdicts"]:
+        raise RuntimeError(
+            f"DUPLICATE_REVIEW_IN_CYCLE: {speaker!r} already submitted a verdict in review cycle {agg['review_cycle']}"
+        )
+    if agg["closed"]:
+        raise RuntimeError(
+            f"REVIEW_CYCLE_CLOSED: review cycle {agg['review_cycle']} already closed with {agg['verdict']}"
+        )
+
+
+def _cycle_has_submissions(state: dict[str, Any]) -> bool:
+    return bool(current_cycle_records(state))
 
 
 def _approval_attribution(state: dict[str, Any], approval_ref: int | None) -> tuple[str, str, dict[str, Any]]:
@@ -325,10 +496,12 @@ def _enqueue_item(state: dict[str, Any], item: dict[str, Any]) -> None:
     queue.sort(key=lambda x: (int(x.get("priority", 99)), int(x.get("ref_seq", 0))))
 
 
-def _pop_queue_for_speaker(state: dict[str, Any], speaker: str) -> None:
+def _pop_queue_for_speaker(state: dict[str, Any], speaker: str, max_ref_seq: int | None = None) -> None:
     queue = state.get("queue") or []
     for idx, item in enumerate(queue):
-        if item.get("speaker") == speaker:
+        if item.get("speaker") == speaker and (
+            max_ref_seq is None or int(item.get("ref_seq") or 0) <= max_ref_seq
+        ):
             queue.pop(idx)
             break
 
@@ -341,16 +514,19 @@ def init_session(
     acceptance_criteria: list[str] | None = None,
     mode: str | None = None,
     *,
+    blind_rounds: int | None = None,
     excerpt: str | None = None,
     custom_id: str | None = None,
     limits_override: dict[str, int] | None = None,
     token_budgets: dict[str, dict[str, Any]] | None = None,
     profile: str | None = None,
     recipe: str | None = None,
-    language: str | None = None,
+    cross_implement: str | None = None,
+    review_policy: str | None = None,
     participant_models: dict[str, str] | None = None,
     participant_efforts: dict[str, str] | None = None,
     reviewer: str | None = None,
+    reviewers: list[str] | str | None = None,
     review_base: str | None = None,
     host: str | None = None,
     participants: str | None = None,
@@ -370,10 +546,14 @@ def init_session(
         cli_overrides["defaults.participants"] = [part.strip() for part in participants.split(",")]
     if mode is not None:
         cli_overrides["defaults.mode"] = mode
+    if blind_rounds is not None:
+        cli_overrides["defaults.blind_rounds"] = blind_rounds
     if profile is not None:
         cli_overrides["defaults.profile"] = profile
-    if language is not None:
-        cli_overrides["defaults.language"] = language
+    if cross_implement is not None:
+        cli_overrides["defaults.cross_implement"] = cross_implement
+    if review_policy is not None:
+        cli_overrides["defaults.review_policy"] = review_policy
     if review_base is not None:
         cli_overrides["defaults.review_base"] = review_base
     for cli_name, model_val in (participant_models or {}).items():
@@ -406,8 +586,6 @@ def init_session(
     configured = resolve_participants(eff_host, eff_parts_str)
 
     eff_moderator = MODERATOR_SPEAKER
-    if reviewer is not None:
-        require_participant(reviewer, configured, "reviewer")
 
     # Merge token budgets: config defaults for all configured sub-CLI participants + explicit CLI overrides
     merged_token_budgets: dict[str, dict[str, Any]] = {}
@@ -419,16 +597,29 @@ def init_session(
         merged_token_budgets[participant_name] = dict(tb)
 
     eff_mode = str(cfg_vals["defaults.mode"])
+    eff_review_policy = str(cfg_vals["defaults.review_policy"])
+    init_reviewers, reviewers_source = _resolve_reviewer_assignment(
+        reviewer,
+        reviewers,
+        pool=list(configured),
+        auto_assign=eff_mode == "review" and eff_review_policy == "all",
+    )
+    effective_blind_rounds = 0 if eff_mode == "review" else int(cfg_vals["defaults.blind_rounds"])
+    limits = dict(resolved_cfg["effective_limits"])
+    required_blind_calls = effective_blind_rounds * len(configured)
+    if effective_blind_rounds and required_blind_calls >= limits["max_discussion_calls"]:
+        raise ValueError(
+            f"BLIND_ROUNDS_EXCEED_BUDGET: {required_blind_calls} blind calls must be fewer than "
+            f"max_discussion_calls ({limits['max_discussion_calls']})"
+        )
     eff_profile = str(cfg_vals["defaults.profile"])
-    eff_language = str(cfg_vals["defaults.language"])
+    eff_cross_implement = cfg_vals["defaults.cross_implement"]
     eff_review_base_cfg = cfg_vals["defaults.review_base"]
 
     if eff_mode not in MODES:
         raise ValueError(f"Invalid mode: {eff_mode}. Must be one of {MODES}")
     if eff_profile not in PROFILES:
         raise ValueError(f"Invalid profile: {eff_profile}. Must be one of {PROFILES}")
-    if eff_language not in LANGUAGES:
-        raise ValueError(f"Invalid language: {eff_language}. Must be one of {LANGUAGES}")
 
     git_available = is_git_repo(repo_root)
 
@@ -458,7 +649,6 @@ def init_session(
         atomic_write_json(baseline_path(sid), baseline)
 
         preset = PROFILE_PRESETS[eff_profile]
-        limits = dict(resolved_cfg["effective_limits"])
         eff_models = dict(resolved_cfg["participant_models"])
         eff_efforts = dict(resolved_cfg["participant_efforts"])
 
@@ -479,7 +669,7 @@ def init_session(
         }
 
         state: dict[str, Any] = {
-            "schema_version": 2,
+            "schema_version": CURRENT_STATE_SCHEMA_VERSION,
             "created_by_runtime": RUNTIME_VERSION,
             "id": sid,
             "title": title,
@@ -491,7 +681,8 @@ def init_session(
             "recipe": validated_recipe,
             "recipe_guidance": RECIPE_DEFINITIONS[validated_recipe]["guidance"] if validated_recipe else None,
             "exploration_guidance": preset["exploration_guidance"],
-            "language": eff_language,
+            "cross_implement": eff_cross_implement,
+            "review_policy": eff_review_policy,
             "participant_models": eff_models,
             "participant_efforts": eff_efforts,
             "config_snapshot": config_snapshot,
@@ -506,7 +697,8 @@ def init_session(
             "halt_reason": None,
             "moderator": eff_moderator,
             "implementer": None,
-            "reviewer": reviewer,
+            "reviewers": list(init_reviewers),
+            "reviewers_source": reviewers_source,
             "writer": None,
             "last_seq": 0,
             "effects_applied_seq": 0,
@@ -543,10 +735,19 @@ def init_session(
                 "target_snapshot_id": baseline["snapshot_id"] if eff_mode == "review" else None,
                 "approved_snapshot_id": None,
                 "verdict": None,
-                "reviewer": reviewer,
+                "reviewers": list(init_reviewers),
                 "decision_id": None,
                 "rework_pending": False,
                 "history": [],
+                "review_cycle": 0,
+                "decision_recorded_seq": 0,
+                "cycle_snapshot_id": None,
+                "cycle_start_seq": 0,
+                "cycle_start_k_seq": 0,
+                "revision_counted_keys": [],
+                "cycle_verdicts": {},
+                "pending_reviewers": [],
+                "cycle_closed": False,
             },
             "active_call": None,
             "limits": limits,
@@ -581,6 +782,21 @@ def init_session(
             )
             state["last_seq"] = committed["seq"]
             state["effects_applied_seq"] = committed["seq"]
+            state["blind_rounds"] = {
+                "total_rounds": effective_blind_rounds,
+                "current_round": 1 if effective_blind_rounds else 0,
+                "active": bool(effective_blind_rounds),
+                "round_barrier_seq": committed["seq"],
+                "round_barrier_k_seq": 0,
+                "barrier_locked": False,
+                "prev_round_seqs": [],
+                "submitted": [],
+                "submitted_seqs": {},
+                "completed_rounds": 0,
+                "ended_reason": None,
+            }
+            if eff_mode == "review":
+                _open_review_cycle(state, baseline["snapshot_id"])
             _save_state(sid, state)
 
     return {
@@ -591,12 +807,15 @@ def init_session(
         "configured_participants": list(configured),
         "moderator": eff_moderator,
         "mode": eff_mode,
+        "blind_rounds": effective_blind_rounds,
         "profile": eff_profile,
         "recipe": validated_recipe,
-        "language": eff_language,
+        "cross_implement": eff_cross_implement,
+        "review_policy": eff_review_policy,
         "participant_models": eff_models,
         "participant_efforts": eff_efforts,
-        "reviewer": reviewer,
+        "reviewers": list(init_reviewers),
+        "reviewers_source": reviewers_source,
         "review_base": eff_review_base,
         "review_base_commit": review_base_commit,
         "baseline_snapshot_id": baseline["snapshot_id"],
@@ -623,18 +842,33 @@ def _validate_decision_and_review(
             )
         if isinstance(decision, dict):
             impl = decision.get("implementer")
-            rev = decision.get("reviewer")
-            if impl and rev and impl == rev:
-                raise ValueError(
-                    "INDEPENDENT_REVIEW_VIOLATION: decision.reviewer cannot be the same as decision.implementer"
-                )
             if impl and state.get("participants", {}).get(impl, {}).get("degraded"):
                 raise ValueError(f"DEGRADED_PARTICIPANT_ASSIGNED: cannot assign degraded participant {impl!r} as implementer")
-            if rev and state.get("participants", {}).get(rev, {}).get("degraded"):
-                raise ValueError(f"DEGRADED_PARTICIPANT_ASSIGNED: cannot assign degraded participant {rev!r} as reviewer")
-            for field, participant in (("implementer", impl), ("reviewer", rev)):
-                if participant is not None:
-                    require_participant(participant, active_participants(state), field)
+            if impl is not None:
+                require_participant(impl, active_participants(state), "implementer")
+            degraded = {p for p, ps in (state.get("participants") or {}).items() if (ps or {}).get("degraded")}
+            raw_revs = decision.get("reviewers")
+            if not isinstance(raw_revs, list):
+                raw_revs = []
+            for name in raw_revs:
+                if name in degraded:
+                    raise ValueError(
+                        f"DEGRADED_PARTICIPANT_ASSIGNED: cannot assign degraded participant {name!r} as reviewer"
+                    )
+            resolve_reviewers(
+                None,
+                list(raw_revs),
+                pool=list(session_participants(state)),
+                implementer=impl,
+                degraded=degraded,
+            )
+            for name in raw_revs:
+                require_participant(name, active_participants(state), "reviewer")
+            lead_proposer = decision.get("lead_proposer")
+            if lead_proposer is not None:
+                if not isinstance(lead_proposer, str):
+                    raise ValueError("INVALID_LEAD_PROPOSER: lead_proposer must be a participant ID or null")
+                require_participant(lead_proposer, session_participants(state), "lead_proposer")
             validate_allowed_paths(decision.get("allowed_paths") or [])
 
     if isinstance(review, dict):
@@ -645,11 +879,7 @@ def _validate_decision_and_review(
             )
         if state.get("implementer") and speaker == state.get("implementer"):
             raise ValueError("INDEPENDENT_REVIEW_VIOLATION: implementer cannot approve or review their own changes")
-        assigned_rev = state.get("reviewer")
-        if assigned_rev and speaker != assigned_rev:
-            raise RuntimeError(
-                f"ASSIGNED_REVIEWER_MISMATCH: designated reviewer is {assigned_rev!r}, not {speaker!r}"
-            )
+        _check_review_submission_allowed(state, speaker)
         snap = current_snap or capture_git_snapshot(work_root(state))
         target_snap = (state.get("review") or {}).get("target_snapshot_id")
         rev_snap_id = review.get("snapshot_id")
@@ -661,6 +891,41 @@ def _validate_decision_and_review(
             raise RuntimeError(
                 f"SNAPSHOT_MISMATCH: review targeted {rev_snap_id} but review target snapshot is {target_snap}"
             )
+
+
+def _end_blind_rounds(rounds: dict[str, Any], reason: str) -> None:
+    rounds.update(active=False, current_round=0, ended_reason=reason)
+
+
+def _advance_blind_round(
+    state: dict[str, Any], rounds: dict[str, Any], closing_seq: int
+) -> None:
+    if blind_round_pending_participants(state, rounds):
+        return
+    rounds["completed_rounds"] += 1
+    rounds["prev_round_seqs"] = sorted(rounds["submitted_seqs"].values())
+    if rounds["current_round"] >= rounds["total_rounds"]:
+        _end_blind_rounds(rounds, "completed")
+        return
+
+    knowledge_barrier = 0
+    for item in state.get("knowledge_entries") or []:
+        if int(item.get("after_seq", -1)) >= closing_seq:
+            break
+        source = str(item.get("source", ""))
+        seq_text, separator, _ = source.removeprefix("#").partition("/")
+        if source.startswith("#") and separator and seq_text.isascii() and seq_text.isdecimal():
+            if int(seq_text) > closing_seq:
+                break
+        knowledge_barrier = int(item["k_seq"])
+    rounds.update(
+        current_round=rounds["current_round"] + 1,
+        round_barrier_seq=closing_seq,
+        round_barrier_k_seq=knowledge_barrier,
+        barrier_locked=True,
+        submitted=[],
+        submitted_seqs={},
+    )
 
 
 def _apply_speech_act_effects(
@@ -677,27 +942,40 @@ def _apply_speech_act_effects(
     if seq <= int(state.get("effects_applied_seq", 0)):
         return
 
+    rounds = blind_discussion_state(state)
+    meta = entry.get("meta") or {}
+    if etype == "DEGRADE" and meta.get("degraded_participant") in state["participants"]:
+        _apply_degrade(session_id, state, meta["degraded_participant"])
+        if rounds is not None:
+            _advance_blind_round(state, rounds, seq)
+        state["effects_applied_seq"] = seq
+        return
+
     # Validate DECISION/REVIEW invariants BEFORE mutating any state fields!
     dec = entry.get("decision")
     if etype == "DECISION" and isinstance(dec, dict):
         impl = dec.get("implementer")
-        rev = dec.get("reviewer")
-        if impl and rev and impl == rev:
-            raise ValueError("INDEPENDENT_REVIEW_VIOLATION: decision.reviewer cannot be the same as decision.implementer")
+        dec_revs = decision_reviewers(dec)
+        if impl and impl in dec_revs:
+            raise ValueError("INDEPENDENT_REVIEW_VIOLATION: reviewers cannot include the implementer")
         if impl and state.get("participants", {}).get(impl, {}).get("degraded"):
             raise ValueError(f"DEGRADED_PARTICIPANT_ASSIGNED: {impl}")
-        if rev and state.get("participants", {}).get(rev, {}).get("degraded"):
-            raise ValueError(f"DEGRADED_PARTICIPANT_ASSIGNED: {rev}")
+        for rev_name in dec_revs:
+            if state.get("participants", {}).get(rev_name, {}).get("degraded"):
+                raise ValueError(f"DEGRADED_PARTICIPANT_ASSIGNED: {rev_name}")
 
     rev_obj = entry.get("review")
     configured = session_participants(state)
+    review_is_new = False
     if isinstance(rev_obj, dict) and speaker in configured:
         if state.get("implementer") and speaker == state.get("implementer"):
             raise ValueError("INDEPENDENT_REVIEW_VIOLATION: implementer cannot approve or review their own changes")
-        if state.get("reviewer") and speaker != state.get("reviewer"):
-            raise RuntimeError(
-                f"ASSIGNED_REVIEWER_MISMATCH: designated reviewer is {state.get('reviewer')!r}, not {speaker!r}"
-            )
+        hist_now = (state.get("review") or {}).get("history") or []
+        review_is_new = not any(int(h.get("seq", 0)) == seq for h in hist_now)
+        if review_is_new:
+            if not review_cycle_is_current(state):
+                _open_review_cycle(state, (state.get("review") or {}).get("target_snapshot_id") or rev_obj.get("snapshot_id"))
+            _check_review_submission_allowed(state, speaker)
 
     # Update consecutive turn counters
     if speaker in configured:
@@ -708,10 +986,12 @@ def _apply_speech_act_effects(
                 )
             else:
                 state["participants"][p]["consecutive_turns"] = 0
-        _pop_queue_for_speaker(state, speaker)
+        max_ref_seq = int(rounds["round_barrier_seq"]) if rounds is not None else None
+        _pop_queue_for_speaker(state, speaker, max_ref_seq)
     elif speaker in (MODERATOR_SPEAKER, HOST_SPEAKER):
-        _pop_queue_for_speaker(state, MODERATOR_SPEAKER)
-        _pop_queue_for_speaker(state, HOST_SPEAKER)
+        if rounds is None:
+            _pop_queue_for_speaker(state, MODERATOR_SPEAKER)
+            _pop_queue_for_speaker(state, HOST_SPEAKER)
 
     # Structured idempotent knowledge updates + derived knowledge.md rendering
     k_updates = entry.get("knowledge_updates") or []
@@ -826,56 +1106,64 @@ def _apply_speech_act_effects(
     # Embedded decision record
     if etype == "DECISION" and isinstance(dec, dict):
         impl = dec.get("implementer")
-        rev = dec.get("reviewer")
-        state["decision"] = dict(dec, recorded_seq=seq, recorded_by=speaker, recorded_at=utc_now())
+        dec_revs = decision_reviewers(dec)
+        dec_record = dict(dec, recorded_seq=seq, recorded_by=speaker, recorded_at=utc_now())
+        dec_record["reviewers"] = list(dec_revs)
+        dec_record.pop("reviewer", None)
+        state["decision"] = dec_record
         if impl:
             state["implementer"] = impl
-        if rev:
-            state["reviewer"] = rev
+        reviewers_source = dec.get("reviewers_source")
+        if dec_revs or reviewers_source in ("cli", "policy"):
+            set_state_reviewers(state, dec_revs)
+            if reviewers_source is not None:
+                state["reviewers_source"] = reviewers_source
         if dec.get("allowed_paths"):
             state["implementation"]["allowed_paths"] = list(dec["allowed_paths"])
-        _write_decision_md(session_id, dec, seq)
+        _write_decision_md(session_id, dec_record, seq)
 
-    # Embedded review record (idempotent against replay!)
-    if isinstance(rev_obj, dict) and speaker in configured:
+    # Embedded review record (idempotent against replay!); history is the single source of truth.
+    if isinstance(rev_obj, dict) and speaker in configured and review_is_new:
         hist = state["review"].setdefault("history", [])
-        if not any(int(h.get("seq", 0)) == seq for h in hist):
-            rec = {
-                "seq": seq,
-                "ts": entry.get("ts") or utc_now(),
-                "reviewer": speaker,
-                "decision_id": (state.get("decision") or {}).get("decision_id"),
-                "verdict": rev_obj["verdict"],
-                "snapshot_id": rev_obj["snapshot_id"],
-                "severity": rev_obj["severity"],
-                "summary": entry.get("summary", ""),
-                "unverified_scope": rev_obj.get("unverified_scope") or [],
-                "findings": rev_obj.get("findings") or [],
-            }
-            state["review"]["verdict"] = rec["verdict"]
-            state["review"]["reviewer"] = speaker
-            state["review"]["decision_id"] = rec["decision_id"]
+        rec = {
+            "seq": seq,
+            "ts": entry.get("ts") or utc_now(),
+            "reviewer": speaker,
+            "decision_id": (state.get("decision") or {}).get("decision_id"),
+            "decision_recorded_seq": int(state["review"].get("decision_recorded_seq") or 0),
+            "review_cycle": int(state["review"].get("review_cycle") or 0),
+            "verdict": rev_obj["verdict"],
+            "snapshot_id": rev_obj["snapshot_id"],
+            "severity": rev_obj["severity"],
+            "summary": entry.get("summary", ""),
+            "unverified_scope": rev_obj.get("unverified_scope") or [],
+            "findings": rev_obj.get("findings") or [],
+        }
+        if not state["review"].get("cycle_snapshot_id"):
+            state["review"]["cycle_snapshot_id"] = rec["snapshot_id"]
+        if not state["review"].get("target_snapshot_id"):
             state["review"]["target_snapshot_id"] = rec["snapshot_id"]
-            if rec["verdict"] == "APPROVE":
-                state["review"]["approved_snapshot_id"] = rec["snapshot_id"]
-                state["review"]["rework_pending"] = False
-            else:
-                state["review"]["approved_snapshot_id"] = None
-                if rec["verdict"] == "REQUEST_CHANGES":
-                    state["usage"]["revisions_used"] += 1
-                    if state["usage"]["revisions_used"] > state["limits"]["max_revisions"]:
-                        state["review"]["rework_pending"] = False
-                        state["status"] = "paused"
-                        state["halt_reason"] = (
-                            f"MAX_REVISIONS_EXCEEDED ({state['usage']['revisions_used']}/{state['limits']['max_revisions']})"
-                        )
-                        pause_clock(state)
-                    else:
-                        state["review"]["rework_pending"] = True
-                else:
-                    state["review"]["rework_pending"] = False
-            hist.append(rec)
-            _render_review_md(session_id, state)
+        hist.append(rec)
+        state["review"]["decision_id"] = rec["decision_id"]
+        _apply_review_cycle_outcome(state)
+        _render_review_md(session_id, state)
+
+    if rounds is not None:
+        if etype in ("BLOCK", "DECISION"):
+            _end_blind_rounds(rounds, etype.lower())
+        elif etype == "USER_INPUT" and seq > rounds["round_barrier_seq"]:
+            _end_blind_rounds(rounds, "user_input")
+        elif (
+            state["phase"] == "discuss"
+            and etype in SPEECH_ACT_TYPES
+            and entry.get("role") == "participant"
+            and speaker in active_p
+            and speaker not in rounds["submitted"]
+            and meta.get("blind_round", rounds["current_round"]) == rounds["current_round"]
+        ):
+            rounds["submitted"].append(speaker)
+            rounds["submitted_seqs"][speaker] = seq
+            _advance_blind_round(state, rounds, seq)
 
     state["effects_applied_seq"] = max(int(state.get("effects_applied_seq", 0)), seq)
 
@@ -1052,9 +1340,39 @@ def record_decision(
     dissents: list[str] | None = None,
     acceptance_criteria: list[str] | None = None,
     summary: str = "",
+    lead_proposer: str | None = None,
+    reviewers: list[str] | str | None = None,
+    user_approved: bool = False,
 ) -> dict[str, Any]:
     with session_lock(session_id):
         state = _load_state(session_id)
+        # A new DECISION abandons the current review cycle; only allow it once that cycle ended in
+        # REDESIGN (or had no submissions), unless the user explicitly approves the override.
+        if review_cycle_is_current(state) and _cycle_has_submissions(state) and not user_approved:
+            agg = aggregate_review_cycle(state)
+            if agg["verdict"] != "REDESIGN":
+                raise RuntimeError(
+                    f"REVIEW_CYCLE_OPEN: review cycle {agg['review_cycle']} has submitted verdicts "
+                    f"(aggregate {agg['verdict']}); a new decision is only allowed after REDESIGN "
+                    "or with --user-approved"
+                )
+        degraded = {p for p, ps in (state.get("participants") or {}).items() if (ps or {}).get("degraded")}
+        if isinstance(reviewers, str) and reviewers.strip().lower() == "all" and implementer is None:
+            raise ValueError("IMPLEMENTER_REQUIRED: --reviewers all needs --implementer to exclude")
+        if reviewer is not None and reviewers is None and isinstance(reviewer, str) and reviewer in degraded:
+            raise ValueError(f"DEGRADED_PARTICIPANT_ASSIGNED: cannot assign degraded participant {reviewer!r} as reviewer")
+        if reviewer is not None and reviewers is None and reviewer == implementer and implementer is not None:
+            raise ValueError(
+                "INDEPENDENT_REVIEW_VIOLATION: reviewers cannot include the implementer"
+            )
+        dec_reviewers, reviewers_source = _resolve_reviewer_assignment(
+            reviewer,
+            reviewers,
+            pool=list(session_participants(state)),
+            auto_assign=implementer is not None and state.get("review_policy", DEFAULT_REVIEW_POLICY) == "all",
+            implementer=implementer,
+            degraded=degraded,
+        )
         dec = redact_secrets_deep(
             {
                 "decision_id": decision_id,
@@ -1066,12 +1384,27 @@ def record_decision(
                 "allowed_paths": list(allowed_paths or []),
                 "acceptance_criteria": list(acceptance_criteria or state.get("acceptance_criteria") or []),
                 "implementer": implementer,
-                "reviewer": reviewer,
+                "reviewers": list(dec_reviewers),
+                "reviewers_source": reviewers_source,
+                "lead_proposer": lead_proposer,
                 "made_progress": True,
                 "progress_evidence": f"Decision {decision_id} recorded",
             }
         )
         _validate_decision_and_review(state, MODERATOR_SPEAKER, "DECISION", dec, None)
+        warnings: list[str] = []
+        active = active_participants(state)
+        if (
+            state.get("cross_implement", DEFAULT_CROSS_IMPLEMENT_POLICY) == "prefer"
+            and len(active) >= 3
+            and lead_proposer is not None
+            and lead_proposer == implementer
+        ):
+            candidates = ", ".join(participant for participant in active if participant != lead_proposer)
+            warnings.append(
+                f"CROSS_IMPLEMENT_ADVISORY: lead_proposer {lead_proposer!r} is also implementer. "
+                f"Prefer assigning a different active participant ({candidates})."
+            )
         committed = append_transcript_entry(
             session_id,
             {
@@ -1091,6 +1424,7 @@ def record_decision(
         return {
             "entry": committed,
             "decision": state["decision"],
+            "warnings": warnings,
             "awaiting_user_approval": _awaiting_implementation_approval(state),
             "suggested_command": _decision_suggested_command(session_id, state),
         }
@@ -1418,8 +1752,16 @@ def transition_phase(
                 raise RuntimeError("IMPLEMENTER_REQUIRED: assign an implementer in decision first")
             if state.get("participants", {}).get(impl, {}).get("degraded"):
                 raise RuntimeError(f"DEGRADED_PARTICIPANT_ASSIGNED: implementer {impl!r} is degraded; reassign first")
-            if state.get("reviewer") and state.get("participants", {}).get(state["reviewer"], {}).get("degraded"):
-                raise RuntimeError(f"DEGRADED_PARTICIPANT_ASSIGNED: reviewer {state['reviewer']!r} is degraded; reassign first")
+            assigned_revs = state_reviewers(state)
+            if assigned_revs:
+                usable_revs = [
+                    r for r in assigned_revs
+                    if r != impl and not state.get("participants", {}).get(r, {}).get("degraded")
+                ]
+                if not usable_revs:
+                    raise RuntimeError(
+                        f"DEGRADED_PARTICIPANT_ASSIGNED: reviewer(s) {', '.join(assigned_revs)!r} are degraded; reassign first"
+                    )
 
             # Author Policy A3: initial transition from discuss/decide to implement requires explicit --user-approved!
             dec_id = dec.get("decision_id")
@@ -1432,7 +1774,8 @@ def transition_phase(
                 _validate_approval_ref(session_id, approval_ref, min_seq=int(dec.get("recorded_seq", 0)))
 
             rev_state = state.get("review") or {}
-            has_prior_review = bool(rev_state.get("history"))
+            # Scope the rework gate to the current decision so REDESIGN -> new DECISION is not blocked.
+            has_prior_review = has_review_for_current_decision(state)
             pass_active = bool((state.get("implementation") or {}).get("pass_active", False))
             if has_prior_review and not pass_active:
                 if state["usage"]["revisions_used"] > state["limits"]["max_revisions"]:
@@ -1509,6 +1852,18 @@ def transition_phase(
 
         elif new_phase == "review":
             snap = capture_git_snapshot(active_root)
+            # Review cycle boundary: a completed implement pass (or the first entry for this decision)
+            # opens a new cycle. Re-entering with submitted verdicts must not reset them.
+            pass_was_active = bool((state.get("implementation") or {}).get("pass_active", False))
+            cycle_current = review_cycle_is_current(state)
+            open_new_cycle = pass_was_active or not cycle_current
+            if not open_new_cycle and _cycle_has_submissions(state):
+                cur_target = (state.get("review") or {}).get("cycle_snapshot_id") or (state.get("review") or {}).get("target_snapshot_id")
+                if cur_target != snap["snapshot_id"]:
+                    raise RuntimeError(
+                        f"REVIEW_CYCLE_OPEN: review cycle {(state.get('review') or {}).get('review_cycle')} already has "
+                        f"submitted verdicts on snapshot {cur_target}; rework must go through phase implement"
+                    )
             pre_impl = state["implementation"].get("pre_impl_snapshot")
             allowed = (state.get("implementation") or {}).get("allowed_paths") or []
             if pre_impl and allowed and not allow_drift_override:
@@ -1532,7 +1887,11 @@ def transition_phase(
                 state["writer"] = None
             state["implementation"]["pass_active"] = False
             state["implementation"]["last_known_snapshot"] = snap
-            state["review"]["target_snapshot_id"] = snap["snapshot_id"]
+            if open_new_cycle:
+                _open_review_cycle(state, snap["snapshot_id"])
+            elif not _cycle_has_submissions(state):
+                state["review"]["target_snapshot_id"] = snap["snapshot_id"]
+                state["review"]["cycle_snapshot_id"] = snap["snapshot_id"]
             if pre_impl:
                 diff_info = compute_meeting_diff(session_id, active_root, pre_impl, snap)
                 _write_implementation_report_md(session_id, state, diff_info)
@@ -1544,24 +1903,65 @@ def transition_phase(
                 release_worktree_write_lock(active_root, session_id)
                 state["writer"] = None
 
-            if state["mode"] == "full":
-                # Verify independent review + reviewer identity + decision binding + scope + snapshot match + observed passing test
-                assigned_rev = state.get("reviewer")
-                if not assigned_rev or assigned_rev == state.get("implementer"):
+            # Full mode always gates on review; standalone review mode gates whenever reviewers are designated.
+            # Host-observed run-test is required only in full mode (standalone review never edits code).
+            if (
+                state["mode"] == "review"
+                and not state_reviewers(state)
+                and (state.get("review") or {}).get("degraded_reviewers")
+                and not user_approved
+            ):
+                # Reviewers were designated but all were degraded before submitting: never complete silently.
+                raise RuntimeError(
+                    "REVIEWERS_DEGRADED: every designated reviewer "
+                    f"({', '.join((state.get('review') or {}).get('degraded_reviewers') or [])}) was degraded before "
+                    "submitting; reassign a reviewer or pass --user-approved to complete without review"
+                )
+            review_gate = state["mode"] == "full" or (state["mode"] == "review" and bool(state_reviewers(state)))
+            if review_gate:
+                # Verify independent review + reviewer identity + decision binding + scope + snapshot match (+ observed passing test in full mode)
+                assigned_revs = state_reviewers(state)
+                impl_now = state.get("implementer")
+                if not assigned_revs or (impl_now and impl_now in assigned_revs):
                     raise RuntimeError("INDEPENDENT_REVIEW_MISSING: cannot mark complete without independent reviewer")
                 rev = state.get("review") or {}
-                if rev.get("reviewer") != assigned_rev:
-                    raise RuntimeError(
-                        f"ASSIGNED_REVIEWER_MISMATCH: review was recorded by {rev.get('reviewer')!r}, expected designated reviewer {assigned_rev!r}"
-                    )
+                agg = aggregate_review_cycle(state)
                 cur_dec_id = (state.get("decision") or {}).get("decision_id")
-                if cur_dec_id and rev.get("decision_id") and rev.get("decision_id") != cur_dec_id:
+                bound_ids = {r.get("decision_id") for r in agg["records"] if r.get("decision_id")}
+                if cur_dec_id and bound_ids and bound_ids != {cur_dec_id}:
                     raise RuntimeError(
-                        f"REVIEW_DECISION_MISMATCH: review bound to {rev.get('decision_id')!r}, current decision is {cur_dec_id!r}"
+                        f"REVIEW_DECISION_MISMATCH: review bound to {sorted(bound_ids)!r}, current decision is {cur_dec_id!r}"
                     )
-                if rev.get("verdict") != "APPROVE" or not rev.get("approved_snapshot_id"):
+                if not agg["current"] or not agg["verdicts"]:
                     raise RuntimeError(
                         f"REVIEW_NOT_APPROVED: current review verdict is {rev.get('verdict')!r}"
+                    )
+                foreign = [r for r in agg["verdicts"] if r not in agg["expected"] and r not in assigned_revs]
+                if foreign:
+                    raise RuntimeError(
+                        f"ASSIGNED_REVIEWER_MISMATCH: review was recorded by {', '.join(foreign)!r}, "
+                        f"expected designated reviewer(s) {', '.join(assigned_revs)!r}"
+                    )
+                negatives = {r: v["verdict"] for r, v in agg["verdicts"].items() if v["verdict"] != "APPROVE"}
+                if negatives:
+                    raise RuntimeError(
+                        f"REVIEW_NOT_APPROVED: current review verdict is {agg['verdict']!r} "
+                        f"(negative verdicts: {', '.join(f'{k}={v}' for k, v in sorted(negatives.items()))})"
+                    )
+                missing = [r for r in assigned_revs if r not in agg["verdicts"]]
+                if agg["pending"] or missing or not agg["closed"]:
+                    raise RuntimeError(
+                        "REVIEW_NOT_APPROVED: unanimous APPROVE required; pending reviewer(s): "
+                        f"{', '.join(dict.fromkeys([*agg['pending'], *missing])) or '-'}"
+                    )
+                if agg["verdict"] != "APPROVE" or not rev.get("approved_snapshot_id"):
+                    raise RuntimeError(
+                        f"REVIEW_NOT_APPROVED: current review verdict is {rev.get('verdict')!r}"
+                    )
+                stale = [r for r, v in agg["verdicts"].items() if v.get("snapshot_id") != rev["approved_snapshot_id"]]
+                if stale:
+                    raise RuntimeError(
+                        f"REVIEW_NOT_APPROVED: approvals from {', '.join(stale)!r} target a different snapshot"
                     )
                 cur_snap = capture_git_snapshot(active_root)
                 pre_impl = (state.get("implementation") or {}).get("pre_impl_snapshot")
@@ -1588,15 +1988,15 @@ def transition_phase(
                     raise RuntimeError(state["halt_reason"])
 
                 last_test = (state.get("implementation") or {}).get("last_test") or {}
-                if last_test.get("status") != "pass":
+                if state["mode"] == "full" and last_test.get("status") != "pass":
                     raise RuntimeError(
                         f"TESTS_NOT_PASSED: cannot mark complete with test status={last_test.get('status', 'not_run')!r}"
                     )
-                if not last_test.get("observed") or last_test.get("exit_code") != 0:
+                if state["mode"] == "full" and (not last_test.get("observed") or last_test.get("exit_code") != 0):
                     raise RuntimeError(
                         "TESTS_NOT_OBSERVED: full-mode completion requires host-executed `roundtable run-test` with exit_code=0"
                     )
-                if last_test.get("snapshot_id") != cur_snap["snapshot_id"]:
+                if state["mode"] == "full" and last_test.get("snapshot_id") != cur_snap["snapshot_id"]:
                     raise RuntimeError(
                         f"TESTS_STALE: passing test was on snapshot {last_test.get('snapshot_id')}, "
                         f"current snapshot is {cur_snap['snapshot_id']}"
@@ -1631,6 +2031,9 @@ def transition_phase(
             state["status"] = "active"
             resume_clock(state)
 
+        rounds = blind_discussion_state(state)
+        if rounds is not None and new_phase not in ("discuss", "paused"):
+            _end_blind_rounds(rounds, "phase_exit")
         state["phase"] = new_phase
         committed = append_transcript_entry(
             session_id,
@@ -1679,6 +2082,26 @@ def _refund_reserved_attempt(state: dict[str, Any], active_call: dict[str, Any])
     if active_call.get("reserved_in_discussion", state["phase"] == "discuss"):
         usage["discussion_calls_attempted"] -= 1
     usage["participants"][active_call["participant"]]["attempts"] -= 1
+
+
+def _apply_delivered_cursors(participant: dict[str, Any], delivery: dict[str, Any], seq: int) -> None:
+    cursor = max(int(participant["cursor"]), int(delivery.get("delivered_up_to_seq", participant["cursor"])))
+    knowledge_cursor = max(
+        int(participant.get("knowledge_cursor", 0)), int(delivery.get("delivered_knowledge_seq", 0))
+    )
+    upper_seq = int(delivery.get("upper_seq", 0))
+    knowledge_upper_seq = delivery.get("knowledge_upper_seq")
+    if knowledge_upper_seq is not None:
+        cursor = min(cursor, upper_seq)
+        knowledge_cursor = min(knowledge_cursor, int(knowledge_upper_seq))
+    elif (
+        delivery.get("truncated_remaining", 0) == 0
+        and not delivery.get("single_entry_truncated")
+        and not delivery.get("blind_filtered")
+        and seq == upper_seq + 1
+    ):
+        cursor = max(cursor, seq)
+    participant.update(cursor=cursor, knowledge_cursor=knowledge_cursor)
 
 
 def recover_session(session_id: str) -> dict[str, Any]:
@@ -1753,13 +2176,7 @@ def recover_session(session_id: str) -> dict[str, Any]:
                 if meta.get("native_session_id"):
                     p_state["native_session_id"] = meta["native_session_id"]
                     p_state["needs_recovery"] = False
-                deliv = int(ac.get("delivered_up_to_seq", p_state["cursor"]))
-                if ac.get("truncated_remaining", 0) == 0 and int(matched["seq"]) == int(ac.get("upper_seq", 0)) + 1:
-                    p_state["cursor"] = max(int(p_state["cursor"]), int(matched["seq"]))
-                else:
-                    p_state["cursor"] = max(int(p_state["cursor"]), deliv)
-                deliv_k = int(ac.get("delivered_knowledge_seq", p_state.get("knowledge_cursor", 0)))
-                p_state["knowledge_cursor"] = max(int(p_state.get("knowledge_cursor", 0)), deliv_k)
+                _apply_delivered_cursors(p_state, ac, int(matched["seq"]))
 
                 record_call_usage(
                     state,
@@ -1912,13 +2329,16 @@ def replace_participant_session(session_id: str, participant: str, reason: str) 
         p = state["participants"][participant]
         old_sid = p.get("native_session_id")
         old_gen = int(p.get("session_generation", 1))
+        blind = blind_discussion_state(state) is not None
+        recovery_cursor = 0 if blind else int(state.get("summary_watermark_seq", 0))
+        recovery_context = "transcript and knowledge" if blind else "summary + delta"
         p.setdefault("replaced_history", []).append(
             {
                 "generation": old_gen,
                 "old_session_id": old_sid,
                 "reason": reason,
                 "replaced_at": utc_now(),
-                "recovery_cursor": int(state.get("summary_watermark_seq", 0)),
+                "recovery_cursor": recovery_cursor,
             }
         )
         p["native_session_id"] = None
@@ -1932,8 +2352,8 @@ def replace_participant_session(session_id: str, participant: str, reason: str) 
                 "role": "system",
                 "type": "RECOVERY",
                 "summary": f"{participant} native session rotated (gen {old_gen} -> {old_gen + 1})",
-                "content": f"Reason: {reason}. Roundtable ID {session_id} preserved; next call will rehydrate from summary + delta.",
-                "evidence": [f"summary_watermark:#{state.get('summary_watermark_seq', 0)}"],
+                "content": f"Reason: {reason}. Roundtable ID {session_id} preserved; next call will rehydrate from {recovery_context}.",
+                "evidence": [] if blind else [f"summary_watermark:#{recovery_cursor}"],
             },
         )
         state["last_seq"] = committed["seq"]
@@ -1942,7 +2362,7 @@ def replace_participant_session(session_id: str, participant: str, reason: str) 
             "participant": participant,
             "old_session_id": old_sid,
             "new_generation": p["session_generation"],
-            "recovery_cursor": int(state.get("summary_watermark_seq", 0)),
+            "recovery_cursor": recovery_cursor,
             "entry": committed,
         }
 
@@ -1996,6 +2416,8 @@ def override_limit(
 def update_summary(session_id: str, content: str, watermark_seq: int | None = None) -> dict[str, Any]:
     with session_lock(session_id):
         state = _load_state(session_id)
+        if blind_discussion_state(state) is not None:
+            raise RuntimeError("SUMMARY_FORBIDDEN_DURING_BLIND_ROUND: wait until blind discussion ends")
         wm = int(watermark_seq) if watermark_seq is not None else int(state["last_seq"])
         spath = session_dir(session_id) / "summary.md"
         header = f"# Roundtable Summary ({session_id})\n\n- **Watermark**: #{wm}\n- **Updated**: {utc_now()}\n\n"
@@ -2008,7 +2430,18 @@ def update_summary(session_id: str, content: str, watermark_seq: int | None = No
 def add_knowledge(session_id: str, fact: str, source: str = "host") -> dict[str, Any]:
     with session_lock(session_id):
         state = _load_state(session_id)
-        added = _add_knowledge_entries(state, session_id, [fact], source)
+        rounds = blind_discussion_state(state)
+        after_seq = None
+        if rounds is not None:
+            # The committed transcript can be ahead of state following a crash.
+            transcript = read_transcript(session_id, ignore_corrupt_tail=True)
+            after_seq = int(transcript[-1]["seq"]) if transcript else 0
+        added = _add_knowledge_entries(state, session_id, [fact], source, after_seq=after_seq)
+        if (
+            added and rounds is not None and rounds["current_round"] == 1
+            and not rounds["submitted"] and not rounds.get("barrier_locked") and not state.get("active_call")
+        ):
+            rounds["round_barrier_k_seq"] = added[-1]["k_seq"]
         _save_state(session_id, state)
         return {
             "knowledge_path": str(session_dir(session_id) / "knowledge.md"),
@@ -2064,6 +2497,26 @@ def snapshot_action(session_id: str, kind: str = "check") -> dict[str, Any]:
                 _write_implementation_report_md(session_id, state, diff_info)
             _save_state(session_id, state)
         elif kind == "review_target":
+            # Never let a republished target silently reset a cycle that already holds verdicts.
+            open_standalone_cycle = False
+            pass_active_now = bool((state.get("implementation") or {}).get("pass_active", False))
+            if review_cycle_is_current(state) and _cycle_has_submissions(state) and not pass_active_now:
+                rev_now = state.get("review") or {}
+                cur_target = rev_now.get("cycle_snapshot_id") or rev_now.get("target_snapshot_id")
+                if snap["snapshot_id"] != cur_target:
+                    agg_now = aggregate_review_cycle(state)
+                    if state.get("mode") == "review" and agg_now["closed"] and state.get("phase") == "review":
+                        open_standalone_cycle = True
+                    else:
+                        raise RuntimeError(
+                            f"REVIEW_CYCLE_OPEN: review cycle {rev_now.get('review_cycle')} already has submitted "
+                            f"verdicts on snapshot {cur_target}; "
+                            + (
+                                "wait until every designated reviewer has submitted"
+                                if state.get("mode") == "review"
+                                else "rework must go through phase implement"
+                            )
+                        )
             allowed = (state.get("implementation") or {}).get("allowed_paths") or []
             violations = []
             if pre_impl and allowed:
@@ -2078,7 +2531,12 @@ def snapshot_action(session_id: str, kind: str = "check") -> dict[str, Any]:
                 _save_state(session_id, state)
                 raise RuntimeError(state["halt_reason"])
             state["implementation"]["last_known_snapshot"] = snap
-            state["review"]["target_snapshot_id"] = snap["snapshot_id"]
+            if open_standalone_cycle:
+                _open_review_cycle(state, snap["snapshot_id"])
+            else:
+                state["review"]["target_snapshot_id"] = snap["snapshot_id"]
+                if review_cycle_is_current(state) and not _cycle_has_submissions(state):
+                    state["review"]["cycle_snapshot_id"] = snap["snapshot_id"]
             if pre_impl and diff_info:
                 _write_implementation_report_md(session_id, state, diff_info)
             _save_state(session_id, state)
@@ -2171,14 +2629,20 @@ def _build_handoff_for_invocation(
             }
         )
     if role == "implementer" and state.get("decision"):
-        return redact_secrets_deep(
-            {
-                "decision": state["decision"],
-                "work_root": work_root(state),
-                "allowed_paths": (state.get("implementation") or {}).get("allowed_paths") or [],
-                "last_review": (state.get("review") or {}).get("history", [])[-1:] or [],
+        # Hand over every reviewer's findings from the latest cycle of this decision, not just the last record.
+        last_cycle, last_cycle_records = latest_cycle_records_for_decision(state)
+        handoff: dict[str, Any] = {
+            "decision": state["decision"],
+            "work_root": work_root(state),
+            "allowed_paths": (state.get("implementation") or {}).get("allowed_paths") or [],
+            "last_review": list(last_cycle_records),
+        }
+        if last_cycle_records:
+            handoff["last_review_cycle"] = {
+                "review_cycle": last_cycle,
+                "verdicts": {r.get("reviewer"): r.get("verdict") for r in last_cycle_records},
             }
-        )
+        return redact_secrets_deep(handoff)
     return None
 
 
@@ -2305,10 +2769,7 @@ def invoke_participant(
                     raise RuntimeError(f"REVIEW_FORBIDDEN_IN_PHASE: phase is {state['phase']}, expected review")
                 if state.get("implementer") == participant:
                     raise RuntimeError("INDEPENDENT_REVIEW_VIOLATION: implementer cannot be invoked as reviewer")
-                if state.get("reviewer") and state.get("reviewer") != participant:
-                    raise RuntimeError(
-                        f"ASSIGNED_REVIEWER_MISMATCH: designated reviewer is {state.get('reviewer')!r}, not {participant!r}"
-                    )
+                _check_review_submission_allowed(state, participant)
 
             decision_allowed = list((state.get("implementation") or {}).get("allowed_paths") or [])
             # Always validate configured and requested scope rules BEFORE reserving/spawning!
@@ -2416,6 +2877,10 @@ def invoke_participant(
             )
             generation = int(state["participants"][participant].get("session_generation", 1))
             timeout_sec = max(1, int(preflight["effective_call_timeout_seconds"]))
+            rounds = blind_discussion_state(state)
+            reserved_blind_round = rounds["current_round"] if rounds is not None else None
+            if rounds is not None:
+                rounds["barrier_locked"] = True
 
             state["active_call"] = {
                 "invocation_id": inv_id,
@@ -2433,7 +2898,10 @@ def invoke_participant(
                 "upper_seq": prompt_pkg["upper_seq"],
                 "delivered_up_to_seq": prompt_pkg["delivered_up_to_seq"],
                 "delivered_knowledge_seq": prompt_pkg["delivered_knowledge_seq"],
+                "knowledge_upper_seq": prompt_pkg["knowledge_upper_seq"],
                 "truncated_remaining": prompt_pkg["truncated_remaining"],
+                "single_entry_truncated": prompt_pkg["single_entry_truncated"],
+                "blind_filtered": bool(prompt_pkg.get("blind_filtered")),
                 "pre_turn_snapshot_id": pre_turn_snapshot["snapshot_id"] if pre_turn_snapshot else None,
             }
             _save_state(session_id, state)
@@ -2595,6 +3063,10 @@ def invoke_participant(
                 # Validate review invariants BEFORE committing to transcript.jsonl!
                 try:
                     _validate_target(state, speech_act.get("target"))
+                    if isinstance(speech_act.get("review"), dict) and role != "reviewer":
+                        raise RuntimeError(
+                            f"REVIEW_ROLE_REQUIRED: review verdicts are accepted only from role=reviewer invocations, not role={role}"
+                        )
                     _validate_decision_and_review(
                         state,
                         participant,
@@ -2666,6 +3138,7 @@ def invoke_participant(
                         "elapsed_seconds": result["elapsed_seconds"],
                         "prompt_bytes": prompt_pkg["prompt_bytes"],
                         "call_kind": prompt_pkg["call_kind"],
+                        "blind_round": reserved_blind_round,
                         "token_report": token_report,
                         "path_violations": path_violations,
                     },
@@ -2681,18 +3154,7 @@ def invoke_participant(
                     p_state["native_session_id"] = extracted_sid
                     p_state["needs_recovery"] = False
 
-                if (
-                    prompt_pkg["truncated_remaining"] == 0
-                    and not prompt_pkg.get("single_entry_truncated")
-                    and int(committed["seq"]) == int(prompt_pkg["upper_seq"]) + 1
-                ):
-                    p_state["cursor"] = int(committed["seq"])
-                else:
-                    p_state["cursor"] = max(int(p_state["cursor"]), int(prompt_pkg["delivered_up_to_seq"]))
-                p_state["knowledge_cursor"] = max(
-                    int(p_state.get("knowledge_cursor", 0)),
-                    int(prompt_pkg.get("delivered_knowledge_seq", 0)),
-                )
+                _apply_delivered_cursors(p_state, prompt_pkg, int(committed["seq"]))
 
                 record_call_usage(
                     state,
@@ -2849,6 +3311,52 @@ def invoke_participant(
             return last_error
 
 
+def _degrade_role_changes(
+    state: dict[str, Any], participant: str
+) -> tuple[list[str], list[dict[str, Any]]]:
+    cleared_roles = []
+    submitted = []
+    if state.get("implementer") == participant:
+        cleared_roles.append("implementer")
+    if participant in state_reviewers(state) or participant in ((state.get("review") or {}).get("reviewers") or []):
+        submitted = [r for r in current_cycle_records(state) if r.get("reviewer") == participant]
+        if not submitted:
+            cleared_roles.append("reviewer")
+    return cleared_roles, submitted
+
+
+def _apply_degrade(session_id: str, state: dict[str, Any], participant: str) -> None:
+    cleared_roles, submitted = _degrade_role_changes(state, participant)
+    state["participants"][participant]["degraded"] = True
+    state["queue"] = [q for q in (state.get("queue") or []) if q.get("speaker") != participant]
+
+    if "implementer" in cleared_roles:
+        state["implementer"] = None
+    if "reviewer" in cleared_roles:
+        set_state_reviewers(state, [r for r in state_reviewers(state) if r != participant])
+        review = state.setdefault("review", {})
+        review["reviewers"] = [r for r in (review.get("reviewers") or []) if r != participant]
+        removed = review.setdefault("degraded_reviewers", [])
+        if participant not in removed:
+            removed.append(participant)
+    for verdict in submitted:
+        verdict["degraded_after_submit"] = True
+    if (submitted or "reviewer" in cleared_roles) and review_cycle_is_current(state):
+        _apply_review_cycle_outcome(state)
+        _render_review_md(session_id, state)
+
+    # Only a matching CLI-availability failure can be cleared by degrade.
+    halt_str = str(state.get("halt_reason") or "")
+    safe_degrade_prefixes = tuple(
+        f"{code} ({participant}):"
+        for code in ("AUTH_EXPIRED", "QUOTA_EXCEEDED", "CLI_UNAVAILABLE", "CLI_ERROR", "SCHEMA_VALIDATION_FAILED")
+    )
+    if state.get("status") == "paused" and halt_str.startswith(safe_degrade_prefixes):
+        state["status"] = "active"
+        state["halt_reason"] = None
+        resume_clock(state)
+
+
 def degrade_participant(
     session_id: str,
     participant: str,
@@ -2871,29 +3379,15 @@ def degrade_participant(
         # Require approval_ref (when supplied) to postdate session seed #1 and any prior failure
         _validate_approval_ref(session_id, approval_ref, min_seq=2)
 
-        state["participants"][participant]["degraded"] = True
-        # Remove queued items addressed to the degraded participant
-        state["queue"] = [q for q in (state.get("queue") or []) if q.get("speaker") != participant]
-
-        cleared_roles: list[str] = []
-        if state.get("implementer") == participant:
-            state["implementer"] = None
-            cleared_roles.append("implementer")
-        if state.get("reviewer") == participant:
-            state["reviewer"] = None
-            cleared_roles.append("reviewer")
-
-        # ONLY auto-resume if paused specifically for a CLI-availability error on this participant!
-        # NEVER clear safety halts like PARTIAL_WRITE_AFTER_FAILURE, ALLOWED_PATHS_VIOLATION, or EXTERNAL_DRIFT_DETECTED!
-        halt_str = str(state.get("halt_reason") or "")
-        safe_degrade_prefixes = tuple(
-            f"{code} ({participant}):"
-            for code in ("AUTH_EXPIRED", "QUOTA_EXCEEDED", "CLI_UNAVAILABLE", "CLI_ERROR", "SCHEMA_VALIDATION_FAILED")
-        )
-        if state.get("status") == "paused" and halt_str.startswith(safe_degrade_prefixes):
-            state["status"] = "active"
-            state["halt_reason"] = None
-            resume_clock(state)
+        cleared_roles, submitted = _degrade_role_changes(state, participant)
+        remaining = [p for p in active_participants(state) if p != participant]
+        review_cycle_note = ""
+        if submitted:
+            review_cycle_note = f" Submitted verdict(s) in the current review cycle are preserved for {participant}."
+        elif "reviewer" in cleared_roles and review_cycle_is_current(state):
+            agg = aggregate_review_cycle(state)
+            if not any(p != participant for p in agg["expected"]) and not agg["verdicts"]:
+                review_cycle_note = " No designated reviewer remains; user confirmation is required."
 
         deg_sp, deg_role, deg_meta = _approval_attribution(state, approval_ref)
         committed = append_transcript_entry(
@@ -2903,15 +3397,18 @@ def degrade_participant(
                 "role": deg_role,
                 "type": "DEGRADE",
                 "summary": f"Two-party degrade approved: {participant} excluded ({reason})",
-                "content": f"Approved degrading {participant}. Active participants: {', '.join(active_participants(state))}. Cleared roles: {', '.join(cleared_roles) or 'none'}.",
+                "content": (
+                    f"Approved degrading {participant}. Active participants: {', '.join(remaining)}. "
+                    f"Cleared roles: {', '.join(cleared_roles) or 'none'}.{review_cycle_note}"
+                ),
                 "reply_to": approval_ref,
                 "evidence": [],
-                "meta": deg_meta,
-                "effects": False,
+                "meta": {**deg_meta, "degraded_participant": participant},
+                "effects": True,
             },
         )
         state["last_seq"] = committed["seq"]
-        state["effects_applied_seq"] = max(int(state.get("effects_applied_seq", 0)), committed["seq"])
+        _apply_speech_act_effects(session_id, state, committed)
         _save_state(session_id, state)
         return {
             "degraded": participant,
@@ -3000,5 +3497,17 @@ def get_status(session_id: str) -> dict[str, Any]:
     nxt = compute_next_turn(state, transcript)
     status = build_readonly_status(session_id, next_turn_info=nxt, state=state, transcript=transcript)
     status["target_snapshot_id"] = (state.get("review") or {}).get("target_snapshot_id")
+    status["reviewers"] = state_reviewers(state)
+    if review_cycle_is_current(state):
+        agg = aggregate_review_cycle(state)
+        status["review_cycle"] = {
+            "review_cycle": agg["review_cycle"],
+            "decision_recorded_seq": agg["decision_recorded_seq"],
+            "snapshot_id": agg["snapshot_id"],
+            "expected": agg["expected"],
+            "pending": agg["pending"],
+            "verdict": agg["verdict"],
+            "closed": agg["closed"],
+        }
     status["awaiting_user_approval"] = _awaiting_implementation_approval(state)
     return status

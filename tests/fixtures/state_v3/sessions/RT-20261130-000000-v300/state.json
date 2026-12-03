@@ -1,19 +1,20 @@
 {
-  "schema_version": 2,
-  "id": "RT-20261130-000000-v200",
-  "title": "Legacy v2 Golden Session",
-  "agenda": "Verify backward compatibility for state.json schema_version 2",
+  "schema_version": 3,
+  "created_by_runtime": "0.3.0",
+  "id": "RT-20261130-000000-v300",
+  "title": "Schema v3 Golden Session",
+  "agenda": "Verify schema v3 session continuity across runtime updates.",
   "scope": "read-only verification",
   "acceptance_criteria": [
     "Loads cleanly under new runtime"
   ],
   "mode": "discuss",
-  "isolation": "inplace",
   "profile": "fast",
   "recipe": "brainstorm",
   "recipe_guidance": "RECIPE=BRAINSTORM: Explore distinct options concisely.",
   "exploration_guidance": "Fast profile",
-  "language": "en",
+  "review_policy": "single",
+  "cross_implement": "prefer",
   "participant_models": {},
   "participant_efforts": {},
   "config_snapshot": {
@@ -41,7 +42,7 @@
   "halt_reason": null,
   "moderator": "moderator",
   "implementer": null,
-  "reviewer": null,
+  "reviewers": [],
   "writer": null,
   "last_seq": 2,
   "effects_applied_seq": 2,
@@ -57,7 +58,9 @@
       "cursor": 2,
       "knowledge_cursor": 0,
       "degraded": false,
-      "consecutive_turns": 1
+      "consecutive_turns": 1,
+      "needs_recovery": false,
+      "replaced_history": []
     },
     "codex": {
       "native_session_id": null,
@@ -65,7 +68,9 @@
       "cursor": 0,
       "knowledge_cursor": 0,
       "degraded": false,
-      "consecutive_turns": 0
+      "consecutive_turns": 0,
+      "needs_recovery": false,
+      "replaced_history": []
     },
     "claude": {
       "native_session_id": null,
@@ -73,7 +78,9 @@
       "cursor": 0,
       "knowledge_cursor": 0,
       "degraded": false,
-      "consecutive_turns": 0
+      "consecutive_turns": 0,
+      "needs_recovery": false,
+      "replaced_history": []
     }
   },
   "queue": [],
@@ -170,8 +177,44 @@
     }
   },
   "decision": null,
-  "implementation": {},
-  "review": {},
-  "tests": {},
-  "snapshots": {}
+  "implementation": {
+    "pre_impl_snapshot": null,
+    "last_known_snapshot": null,
+    "last_test": null,
+    "allowed_paths": [],
+    "pass_active": false,
+    "impl_approved_decision_id": null
+  },
+  "review": {
+    "target_snapshot_id": null,
+    "approved_snapshot_id": null,
+    "verdict": null,
+    "reviewers": [],
+    "decision_id": null,
+    "rework_pending": false,
+    "history": [],
+    "review_cycle": 0,
+    "decision_recorded_seq": 0,
+    "cycle_snapshot_id": null,
+    "cycle_start_seq": 0,
+    "cycle_start_k_seq": 0,
+    "revision_counted_keys": [],
+    "cycle_verdicts": {},
+    "pending_reviewers": [],
+    "cycle_closed": false
+  },
+  "blind_rounds": {
+    "total_rounds": 0,
+    "current_round": 0,
+    "active": false,
+    "round_barrier_seq": 1,
+    "round_barrier_k_seq": 0,
+    "barrier_locked": false,
+    "prev_round_seqs": [],
+    "submitted": [],
+    "submitted_seqs": {},
+    "completed_rounds": 0,
+    "ended_reason": null
+  },
+  "limit_overrides": []
 }

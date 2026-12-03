@@ -66,6 +66,22 @@ def _make_wrapper(bin_dir: Path, name: str, kind: str, state_file: Path, log_dir
 
 
 class RoundtableConfigTests(unittest.TestCase):
+    def test_blind_round_bounds_and_safe_repository_precedence(self) -> None:
+        key = "defaults.blind_rounds"
+        self.assertEqual(SCHEMA_BY_KEY[key].default, 1)
+        for value in (0, 4):
+            self.assertEqual(validate_config_entry(key, value), value)
+        for value in (-1, 5, True, 1.0, None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                validate_config_entry(key, value)
+        repo = _init_git_repo(self.tmp / "blind-config")
+        (repo / ".roundtable.toml").write_text("[defaults]\nblind_rounds = 2\n", encoding="utf-8")
+        args = ["init", "--repo", str(repo), "--title", "Configured", "--agenda", "Test precedence"]
+        configured = self._run(self.meeting_sh, args)
+        override = self._run(self.meeting_sh, [*args, "--blind-rounds", "0"])
+        self.assertEqual(json.loads(configured[1])["blind_rounds"], 2)
+        self.assertEqual(json.loads(override[1])["blind_rounds"], 0)
+
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="rt-cfg-test-"))
         self.state_dir = self.tmp / "state"
@@ -138,7 +154,7 @@ class RoundtableConfigTests(unittest.TestCase):
             import tomllib  # type: ignore[import-not-found]
 
             sample = (
-                '[defaults]\nprofile = "fast"\nlanguage = "en"\ntest_timeout = 120\n'
+                '[defaults]\nprofile = "fast"\nreview_policy = "all"\ntest_timeout = 120\n'
                 'status_interval = 0.5\nparticipants = ["agy", "codex"]\n'
                 '[export]\nauto_to_repo = true\n'
             )
@@ -180,7 +196,7 @@ class RoundtableConfigTests(unittest.TestCase):
             '[defaults]\nopts = {a = 1}\n',  # inline table
             '[defaults]\ndate = 2026-11-30\n',  # date
             '[[items]]\nname = "x"\n',  # array of tables
-            '[defaults]\nprofile = "fast"\n[defaults]\nlanguage = "en"\n',  # duplicate section
+            '[defaults]\nprofile = "fast"\n[defaults]\nreview_policy = "all"\n',  # duplicate section
             '[defaults]\nprofile = "fast"\nprofile = "deep"\n',  # duplicate key
         ]
         for case in bad_cases:
@@ -194,11 +210,11 @@ class RoundtableConfigTests(unittest.TestCase):
         before_mode = stat.S_IMODE(repo.stat().st_mode)
 
         # User config init + set + unset preserves comments and uses 0600/0700
-        self._run(self.config_sh, ["init"])
+        self._run(self.config_sh, ["init", "--user"])
         assert_private_mode(self, self.user_cfg, 0o600)
         assert_private_mode(self, self.user_cfg.parent, 0o700)
 
-        self._run(self.config_sh, ["set", "models.codex", "gpt-5.4"])
+        self._run(self.config_sh, ["set", "models.codex", "gpt-5.4", "--user"])
         self._run(self.config_sh, ["set", "effort.claude", "high"])
         self._run(self.config_sh, ["set", "defaults.profile", "fast"])
         content = self.user_cfg.read_text(encoding="utf-8")
@@ -218,19 +234,25 @@ class RoundtableConfigTests(unittest.TestCase):
         self._run(self.config_sh, ["validate"])
 
         # unset comments key back out without stripping comments
-        self._run(self.config_sh, ["unset", "models.codex"])
+        self._run(self.config_sh, ["unset", "models.codex", "--user"])
         self.assertNotIn("models.codex", parse_toml_subset(self.user_cfg.read_text(encoding="utf-8")))
         self.assertIn("Explicit Codex sub-CLI model", self.user_cfg.read_text(encoding="utf-8"))
 
+        for args in (["init"], ["set", "defaults.profile", "deep"], ["unset", "defaults.profile"]):
+            with self.subTest(command=args[0]):
+                rc, _, err = self._run(self.config_sh, [*args, "--user", "--repo", str(repo)], expect_ok=False)
+                self.assertNotEqual(rc, 0)
+                self.assertIn("not allowed with argument", err)
+
         # Repo config init + set must NOT chmod the repo root
         self._run(self.config_sh, ["init", "--repo", str(repo)])
-        self._run(self.config_sh, ["set", "defaults.language", "en", "--repo", str(repo)])
+        self._run(self.config_sh, ["set", "defaults.review_policy", "all", "--repo", str(repo)])
         after_mode = stat.S_IMODE(repo.stat().st_mode)
         self.assertEqual(before_mode, after_mode, "Writing .roundtable.toml must never chmod repo root")
 
         # Sub-CLIs are refused from running config commands
         sub_env = dict(self.env, ROUNDTABLE_SUBCLI="1")
-        rc, _, err = self._run(self.config_sh, ["set", "defaults.language", "ko"], expect_ok=False, env=sub_env)
+        rc, _, err = self._run(self.config_sh, ["set", "defaults.review_policy", "single"], expect_ok=False, env=sub_env)
         self.assertNotEqual(rc, 0)
         self.assertIn("HOST_ONLY", err)
 
@@ -309,7 +331,7 @@ class RoundtableConfigTests(unittest.TestCase):
         self.user_cfg.write_text(
             '[defaults]\n'
             'profile = "balanced"\n'
-            'language = "ko"\n'
+            'review_policy = "single"\n'
             '[models]\n'
             'codex = "user-codex"\n'
             '[effort]\n'
@@ -323,7 +345,7 @@ class RoundtableConfigTests(unittest.TestCase):
         (repo / ".roundtable.toml").write_text(
             '[defaults]\n'
             'profile = "deep"\n'
-            'language = "en"\n'
+            'review_policy = "all"\n'
             'host = "codex"\n'
             '[models]\n'
             'codex = "repo-codex"\n'
@@ -343,7 +365,7 @@ class RoundtableConfigTests(unittest.TestCase):
         )
         init_res = json.loads(out)
         self.assertEqual(init_res["host"], "agy")
-        self.assertEqual(init_res["language"], "en")
+        self.assertEqual(init_res["review_policy"], "all")
         self.assertEqual(init_res["participant_models"]["codex"], "repo-codex")
         self.assertEqual(init_res["participant_efforts"]["codex"], "low")
         self.assertEqual(init_res["participant_efforts"]["claude"], "medium")
@@ -539,7 +561,7 @@ class RoundtableConfigTests(unittest.TestCase):
                 validate_export_dir(bad_export)
 
         real_cfg = self.tmp / "real.toml"
-        real_cfg.write_text('[defaults]\nlanguage = "en"\n', encoding="utf-8")
+        real_cfg.write_text('[defaults]\nreview_policy = "all"\n', encoding="utf-8")
         sym_cfg = self.tmp / "sym.toml"
         link_file(self, sym_cfg, real_cfg)
         with self.assertRaises(ValueError) as ctx_sym:
@@ -612,6 +634,37 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         )
         return json.loads(result.stdout)
 
+    def test_cross_implement_configuration_and_decide_flags(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "project")
+        key = "defaults.cross_implement"
+        self.assertEqual(resolve_effective_config()["values"][key], "prefer")
+        with self.assertRaisesRegex(ValueError, r"defaults\.cross_implement"):
+            validate_config_entry(key, "always")
+
+        (repo / ".roundtable.toml").write_text('[defaults]\ncross_implement = "off"\n', encoding="utf-8")
+        inherited = self._start_meeting(repo)
+        self.assertEqual(inherited["cross_implement"], "off")
+        self.assertIn(key, inherited["repo_config_applied"])
+
+        meeting = self._start_meeting(repo, "--cross-implement", "prefer")
+        session = Path(meeting["state_dir"])
+        state = json.loads((session / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(meeting["cross_implement"], "prefer")
+        self.assertEqual(state["cross_implement"], "prefer")
+        self.assertEqual(state["schema_version"], 3)
+        self.assertEqual(state["config_snapshot"]["sources"][key], "flag")
+
+        result = self._run_meeting(
+            repo, "decide", meeting["session_id"], "--decision-id", "D-1",
+            "--chosen", "Example", "--rationale", "Exercise the decision flags", "--scope", "src",
+            "--lead-proposer", "codex", "--implementer", "codex", "--reviewer", "claude",
+        )
+        decision = json.loads(result.stdout)
+        self.assertEqual(decision["decision"]["lead_proposer"], "codex")
+        self.assertEqual(len(decision["warnings"]), 1)
+        self.assertTrue(decision["warnings"][0].startswith("CROSS_IMPLEMENT_ADVISORY:"))
+        self.assertIn("- **Lead Proposer**: codex", (session / "decision.md").read_text(encoding="utf-8"))
+
     def test_setup_preview_uses_sources_and_detects_first_project_meeting(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "project")
         other_repo = init_hermetic_git_repo(self.tmp / "another-project")
@@ -620,28 +673,34 @@ class RoundtableSetupTests(HermeticUnitTestCase):
 
         self.config_file.parent.mkdir(parents=True, exist_ok=True)
         self.config_file.write_text(
-            '[defaults]\nprofile = "fast"\nlanguage = "ko"\n'
+            '[defaults]\nprofile = "fast"\nreview_policy = "single"\n'
             '[cli]\ncodex_bin = "/user-only-cli"\n',
             encoding="utf-8",
         )
         repo_config = repo / ".roundtable.toml"
-        repo_config.write_text('[defaults]\nlanguage = "en"\nhost = "codex"\n', encoding="utf-8")
+        repo_config.write_text('[defaults]\nreview_policy = "all"\nhost = "codex"\n', encoding="utf-8")
         preview = self._run_config(repo / "src", "show", "--setup", "--json")
         self.assertEqual(preview.returncode, 0, preview.stderr)
         payload = json.loads(preview.stdout)
         self.assertTrue(payload["first_run"])
+        self.assertFalse(payload["first_global_run"])
         self.assertTrue(payload["files"]["user"]["exists"])
         self.assertEqual(payload["files"]["repo"]["path"], str(repo_config))
-        self.assertEqual(
-            payload["settings"]["defaults.profile"],
-            {"value": "fast", "source": "user", "choices": ["fast", "balanced", "deep"]},
-        )
-        self.assertEqual(payload["settings"]["defaults.language"]["source"], "repo")
-        self.assertEqual(payload["settings"]["defaults.language"]["value"], "en")
+        profile = payload["settings"]["defaults.profile"]
+        self.assertEqual((profile["value"], profile["source"], profile["recommended"]), ("fast", "user", "balanced"))
+        self.assertEqual(profile["choices"], ["fast", "balanced", "deep"])
+        self.assertTrue(profile["description"])
+        self.assertEqual(payload["settings"]["defaults.review_policy"]["source"], "repo")
+        self.assertEqual(payload["settings"]["defaults.review_policy"]["value"], "all")
+        self.assertEqual(payload["settings"]["defaults.review_policy"]["choices"], ["single", "all"])
+        self.assertEqual(payload["settings"]["defaults.review_policy"]["recommended"], "single")
+        blind_rounds = payload["settings"]["defaults.blind_rounds"]
+        self.assertEqual((blind_rounds["recommended"], blind_rounds["min"], blind_rounds["max"]), (1, 0, 4))
+        self.assertNotIn("choices", blind_rounds)
         self.assertEqual(payload["repo_skipped"][0]["key"], "defaults.host")
         self.assertNotIn("user-only-cli", preview.stdout)
         self.assertEqual(sorted(self.state_dir.rglob("*")), previous_state)
-        self.assertEqual(repo_config.read_text(), '[defaults]\nlanguage = "en"\nhost = "codex"\n')
+        self.assertEqual(repo_config.read_text(), '[defaults]\nreview_policy = "all"\nhost = "codex"\n')
 
         trusted = self._run_config(repo, "show", "--setup", "--trust-repo-config", "--json")
         self.assertEqual(trusted.returncode, 0, trusted.stderr)
@@ -664,16 +723,17 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         repo_argument = ["--repo", str(repo), "--no-repo-config", "--json"]
         preview = self._run_config(repo, "show", "--setup", *repo_argument)
         full = self._run_config(repo, "show", "--effective", *repo_argument)
-        value = self._run_config(repo, "get", "defaults.language", *repo_argument)
+        value = self._run_config(repo, "get", "defaults.review_policy", *repo_argument)
         for result in (preview, full, value):
             self.assertEqual(result.returncode, 0, result.stderr)
 
         setup = json.loads(preview.stdout)
+        self.assertTrue(setup["first_global_run"])
         self.assertIsNone(setup["files"]["repo"]["path"])
         self.assertEqual(json.loads(full.stdout)["repo_applied"], [])
         actual = self._start_meeting(repo, "--no-repo-config")
-        self.assertEqual(setup["settings"]["defaults.language"]["value"], actual["language"])
-        self.assertEqual(json.loads(value.stdout)["value"], actual["language"])
+        self.assertEqual(setup["settings"]["defaults.review_policy"]["value"], actual["review_policy"])
+        self.assertEqual(json.loads(value.stdout)["value"], actual["review_policy"])
 
     def test_setup_rejects_state_root_inside_target_project(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "project")
@@ -817,13 +877,13 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         repo = init_hermetic_git_repo(self.tmp / "recipe-project")
         self.config_file.parent.mkdir(parents=True, exist_ok=True)
         self.config_file.write_text(
-            '[defaults]\nmode = "full"\nprofile = "deep"\nlanguage = "ko"\n'
+            '[defaults]\nmode = "full"\nprofile = "deep"\nreview_policy = "single"\n'
             '[limits]\nmax_discussion_calls = 6\n',
             encoding="utf-8",
         )
         repo_config = repo / ".roundtable.toml"
         repo_config.write_text(
-            '[defaults]\nmode = "full"\nlanguage = "en"\nhost = "codex"\n',
+            '[defaults]\nmode = "full"\nreview_policy = "all"\nhost = "codex"\n',
             encoding="utf-8",
         )
 
@@ -833,22 +893,24 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         setup = json.loads(preview.stdout)
         self.assertEqual(setup["recipe"], "brainstorm")
         self.assertEqual(setup["recipe_overrides"], ["defaults.profile", "defaults.mode"])
-        self.assertEqual(setup["durable_setup_keys"], ["defaults.profile", "defaults.language"])
+        durable_keys = ["defaults.blind_rounds", "defaults.cross_implement", "defaults.review_policy", "defaults.profile"]
+        self.assertEqual(setup["durable_setup_keys"], durable_keys)
+        self.assertEqual(set(setup["settings"]), {*durable_keys, "defaults.mode"})
         self.assertIn("apply to this meeting only", setup["persistence_note"])
         self.assertIn("all future plain meetings", setup["persistence_note"])
         self.assertEqual(setup["settings"]["defaults.mode"]["value"], "discuss")
         self.assertEqual(setup["settings"]["defaults.mode"]["source"], "recipe")
         self.assertEqual(setup["settings"]["defaults.profile"]["value"], "fast")
         self.assertEqual(setup["settings"]["defaults.profile"]["source"], "recipe")
-        self.assertEqual(setup["settings"]["defaults.language"]["value"], "en")
-        self.assertEqual(setup["settings"]["defaults.language"]["source"], "repo")
+        self.assertEqual(setup["settings"]["defaults.review_policy"]["value"], "all")
+        self.assertEqual(setup["settings"]["defaults.review_policy"]["source"], "repo")
         self.assertEqual(setup["base_settings"]["defaults.profile"], {"value": "deep", "source": "user"})
         self.assertEqual(setup["base_settings"]["defaults.mode"], {"value": "full", "source": "repo"})
-        self.assertEqual(setup["base_settings"]["defaults.language"], {"value": "en", "source": "repo"})
+        self.assertEqual(setup["base_settings"]["defaults.review_policy"], {"value": "all", "source": "repo"})
         self.assertEqual(setup["repo_skipped"][0]["key"], "defaults.host")
         self.assertEqual(
             repo_config.read_text(encoding="utf-8"),
-            '[defaults]\nmode = "full"\nlanguage = "en"\nhost = "codex"\n',
+            '[defaults]\nmode = "full"\nreview_policy = "all"\nhost = "codex"\n',
         )
 
         # Without a recipe, base_settings matches settings and recipe_overrides is empty
@@ -868,8 +930,8 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         no_repo = self._run_config(repo, "show", "--setup", "--recipe", "brainstorm", "--no-repo-config", "--json")
         self.assertEqual(no_repo.returncode, 0, no_repo.stderr)
         no_repo_setup = json.loads(no_repo.stdout)
-        self.assertEqual(no_repo_setup["settings"]["defaults.language"]["value"], "ko")
-        self.assertEqual(no_repo_setup["base_settings"]["defaults.language"], {"value": "ko", "source": "user"})
+        self.assertEqual(no_repo_setup["settings"]["defaults.review_policy"]["value"], "single")
+        self.assertEqual(no_repo_setup["base_settings"]["defaults.review_policy"], {"value": "single", "source": "user"})
         self.assertEqual(no_repo_setup["base_settings"]["defaults.mode"], {"value": "full", "source": "user"})
 
         trusted_bs = self._run_config(repo, "show", "--setup", "--recipe", "brainstorm", "--trust-repo-config", "--json")
@@ -917,7 +979,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self.assertEqual(brainstorm["recipe"], "brainstorm")
         self.assertEqual(brainstorm["mode"], "discuss")
         self.assertEqual(brainstorm["profile"], "fast")
-        self.assertEqual(brainstorm["language"], setup["settings"]["defaults.language"]["value"])
+        self.assertEqual(brainstorm["review_policy"], setup["settings"]["defaults.review_policy"]["value"])
         self.assertEqual(brainstorm["phase"], "discuss")
 
         sid = brainstorm["session_id"]
@@ -939,7 +1001,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self.assertEqual(review["phase"], "review")
         self.assertEqual(review["review_base"], "HEAD")
         self.assertTrue(review["review_base_commit"])
-        self.assertEqual(review["reviewer"], "claude")
+        self.assertEqual(review["reviewers"], ["claude"])
 
         # Tier 1 plan resolves mode=plan and explicit --mode flag overrides recipe
         plan = self._start_meeting(repo, "--recipe", "plan")

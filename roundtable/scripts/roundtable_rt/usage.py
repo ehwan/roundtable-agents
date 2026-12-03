@@ -18,7 +18,17 @@ from .constants import (
     session_participants,
 )
 from .security import assert_safe_runtime_location
-from .storage import read_json, read_recent_live_events, read_transcript, state_path, validate_state_schema, utc_now
+from .storage import (
+    blind_discussion_state,
+    load_and_migrate_state_dict,
+    read_json,
+    read_recent_live_events,
+    read_transcript,
+    state_path,
+    state_reviewers,
+    validate_state_schema,
+    utc_now,
+)
 
 
 def init_usage_state(participants: tuple[str, ...] = PARTICIPANTS) -> dict[str, Any]:
@@ -361,7 +371,7 @@ def build_readonly_status(
         spath = state_path(session_id)
         if not spath.exists():
             raise FileNotFoundError(f"Session not found: {session_id}")
-        state = read_json(spath)
+        state = load_and_migrate_state_dict(read_json(spath), session_id=session_id)
     validate_state_schema(state, session_id=session_id)
     assert_safe_runtime_location(state.get("repo_root"))
     if transcript is None:
@@ -429,6 +439,18 @@ def build_readonly_status(
         nxt_part = "Waiting for next turn"
     lines.append(f"{curr_part} · {nxt_part}")
 
+    rounds = state.get("blind_rounds") or {}
+    blind_active = blind_discussion_state(state) is not None
+    blind_status = {
+        "active": blind_active,
+        "total_rounds": rounds.get("total_rounds", 0),
+        "current_round": rounds.get("current_round", 0),
+        "completed_rounds": rounds.get("completed_rounds", 0),
+        "ended_reason": rounds.get("ended_reason"),
+    }
+    if blind_active:
+        lines.append(f"Blind opening round {blind_status['current_round']}/{blind_status['total_rounds']}")
+
     if last_entry:
         lines.append(
             f"Last committed entry #{last_entry['seq']} [{last_entry.get('speaker')}/{last_entry.get('type')}]: {last_entry.get('summary', '')}"
@@ -467,11 +489,18 @@ def build_readonly_status(
         rev_info = state.get("review") or {}
         test_info = impl_info.get("last_test") or {}
         test_obs = f"rc={test_info.get('exit_code')}" if test_info.get("observed") else "unobserved"
+        reviewer_label = ",".join(state_reviewers(state)) or "-"
         lines.append(
-            f"implementer: {state.get('implementer') or '-'} · reviewer: {state.get('reviewer') or '-'} · "
+            f"implementer: {state.get('implementer') or '-'} · reviewer: {reviewer_label} · "
             f"test: {test_info.get('status', 'not_run')}({test_obs}) · review verdict: {rev_info.get('verdict', 'pending')} "
             f"(snapshot {rev_info.get('snapshot_id') or '-'})"
         )
+        pending_reviewers = rev_info.get("pending_reviewers") or []
+        if rev_info.get("review_cycle"):
+            lines.append(
+                f"review cycle: {rev_info.get('review_cycle')} · pending reviewers: "
+                f"{','.join(pending_reviewers) if pending_reviewers else '-'}"
+            )
 
     lines.append(f"Last state update: {state.get('updated_at')}")
 
@@ -496,6 +525,7 @@ def build_readonly_status(
         "last_seq": state.get("last_seq", 0),
         "last_entry": last_entry,
         "next_turn": next_turn_info,
+        "blind_rounds": blind_status,
         "active_blocks": active_blocks,
         "halt_reason": state.get("halt_reason"),
         "limits": limits,
