@@ -111,16 +111,16 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
     usage = state["usage"]
 
     if status in ("completed", "aborted"):
-        return {"next_speaker": None, "role": None, "reason": f"회의 종료 ({status})"}
+        return {"next_speaker": None, "role": None, "reason": f"Meeting ended ({status})"}
     if status == "paused":
-        return {"next_speaker": "user", "role": "user", "reason": state.get("halt_reason") or "일시 중지됨 — 사용자 확인 필요"}
+        return {"next_speaker": "user", "role": "user", "reason": state.get("halt_reason") or "Paused — user confirmation required"}
 
     # Budget / time exhaustion guard
     elapsed = current_active_seconds(state)
     if usage["total_calls_attempted"] >= limits["max_total_calls"]:
-        return {"next_speaker": "user", "role": "user", "reason": "전체 호출 한도 도달 — 사용자 판단 필요"}
+        return {"next_speaker": "user", "role": "user", "reason": "Total call limit reached — user decision required"}
     if elapsed >= limits["max_total_seconds"]:
-        return {"next_speaker": "user", "role": "user", "reason": "회의 누적 시간 한도 도달 — 사용자 판단 필요"}
+        return {"next_speaker": "user", "role": "user", "reason": "Meeting time limit reached — user decision required"}
 
     active_blocks = [b for b in state.get("blocks", []) if not b.get("resolved")]
 
@@ -129,25 +129,25 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
             return {
                 "next_speaker": MODERATOR_SPEAKER,
                 "role": "moderator",
-                "reason": f"미해결 BLOCK #{active_blocks[0]['seq']} 해소 필요",
+                "reason": f"Unresolved BLOCK #{active_blocks[0]['seq']} must be resolved",
             }
         impl = state.get("implementer")
         if impl:
-            return {"next_speaker": impl, "role": "implementer", "reason": "지정된 단일 구현자 작업 진행"}
-        return {"next_speaker": MODERATOR_SPEAKER, "role": "moderator", "reason": "구현자 지정 필요"}
+            return {"next_speaker": impl, "role": "implementer", "reason": "Designated single implementer proceeds"}
+        return {"next_speaker": MODERATOR_SPEAKER, "role": "moderator", "reason": "Implementer must be assigned"}
 
     if phase == "review":
         rev = state.get("reviewer")
         if rev:
-            return {"next_speaker": rev, "role": "reviewer", "reason": "독립 리뷰어 스냅샷 검토 예정"}
-        return {"next_speaker": "user", "role": "user", "reason": "독립 리뷰어 미지정 — 사용자 확인 필요"}
+            return {"next_speaker": rev, "role": "reviewer", "reason": "Independent reviewer to review snapshot"}
+        return {"next_speaker": "user", "role": "user", "reason": "No independent reviewer assigned — user confirmation required"}
 
     if phase in ("discuss", "decide") and _awaiting_implementation_approval(state):
         dec_id = (state.get("decision") or {}).get("decision_id", "")
         return {
             "next_speaker": "user",
             "role": "user",
-            "reason": f"결정 {dec_id} 구현 진입 사용자 승인 대기",
+            "reason": f"Awaiting user approval to implement decision {dec_id}",
         }
 
     if phase == "decide":
@@ -157,24 +157,24 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
             return {
                 "next_speaker": directive["speaker"],
                 "role": directive.get("role") or "participant",
-                "reason": directive.get("reason", directive.get("kind", "대기열 배정")),
+                "reason": directive.get("reason", directive.get("kind", "Queue assignment")),
                 "priority": 1,
                 "ref_seq": directive.get("ref_seq"),
             }
-        return {"next_speaker": MODERATOR_SPEAKER, "role": "moderator", "reason": "중재자 결정 작성 및 담당자 지정"}
+        return {"next_speaker": MODERATOR_SPEAKER, "role": "moderator", "reason": "Moderator to write decision and assign roles"}
 
     # phase == "discuss"
     if usage["no_progress_streak"] >= limits["max_no_progress"]:
         return {
             "next_speaker": MODERATOR_SPEAKER,
             "role": "moderator",
-            "reason": f"토론 무진전 ({usage['no_progress_streak']}/{limits['max_no_progress']}) — 기존 근거로 중재자 결론 또는 사용자 판단 필요",
+            "reason": f"Discussion stalled ({usage['no_progress_streak']}/{limits['max_no_progress']}) — moderator conclusion from existing evidence or user decision required",
         }
     if usage["discussion_calls_attempted"] >= limits["max_discussion_calls"]:
         return {
             "next_speaker": MODERATOR_SPEAKER,
             "role": "moderator",
-            "reason": f"토론 호출 상한 도달 ({usage['discussion_calls_attempted']}/{limits['max_discussion_calls']}) — 중재자 결론 또는 사용자 판단 필요",
+            "reason": f"Discussion call limit reached ({usage['discussion_calls_attempted']}/{limits['max_discussion_calls']}) — moderator conclusion or user decision required",
         }
 
     # Check priority queue: 1=USER_DIRECTIVE, 2=BLOCK, 3=INTERRUPT, 4=QUESTION/CHALLENGE, 5=REQUEST_TOOL
@@ -186,7 +186,7 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
             return {
                 "next_speaker": cand,
                 "role": item.get("role") or ("host" if cand == HOST_SPEAKER else "moderator"),
-                "reason": item.get("reason", item.get("kind", "대기열 배정")),
+                "reason": item.get("reason", item.get("kind", "Queue assignment")),
                 "priority": int(item.get("priority", 99)),
                 "ref_seq": item.get("ref_seq"),
             }
@@ -199,7 +199,7 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
             return {
                 "next_speaker": cand,
                 "role": item.get("role") or "participant",
-                "reason": item.get("reason", item.get("kind", "대기열 배정")),
+                "reason": item.get("reason", item.get("kind", "Queue assignment")),
                 "priority": prio,
                 "ref_seq": item.get("ref_seq"),
             }
@@ -208,7 +208,7 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
         return {
             "next_speaker": MODERATOR_SPEAKER,
             "role": "moderator",
-            "reason": f"미해결 BLOCK #{active_blocks[0]['seq']} 검토",
+            "reason": f"Review unresolved BLOCK #{active_blocks[0]['seq']}",
         }
 
     # Pick an active participant who has spoken least recently (or hasn't spoken since last USER_INPUT/PROPOSE)
@@ -219,7 +219,7 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
         return {
             "next_speaker": MODERATOR_SPEAKER,
             "role": "moderator",
-            "reason": "전원 합의/패스 표시 — 중재자 결론 정리 예정",
+            "reason": "All participants signaled consensus/pass — moderator to summarize conclusion",
         }
 
     # Prefer active participants who haven't passed yet and spoke earliest
@@ -229,7 +229,7 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
     return {
         "next_speaker": chosen,
         "role": "participant" if chosen in active_p else "moderator",
-        "reason": "일반 후속 발언 (최소 최근 발언 기준)",
+        "reason": "Regular follow-up turn (least recent speaker)",
     }
 
 

@@ -923,7 +923,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         sid = brainstorm["session_id"]
         status_json = json.loads(self._run_meeting(repo, "status", sid, "--json").stdout)
         self.assertEqual(status_json["recipe"], "brainstorm")
-        self.assertIn("레시피 brainstorm", status_json["formatted"])
+        self.assertIn("recipe brainstorm", status_json["formatted"])
 
         view_json = json.loads(self._run_meeting(repo, "view", sid, "--transcript", "--json").stdout)
         self.assertEqual(view_json["recipe"], "brainstorm")

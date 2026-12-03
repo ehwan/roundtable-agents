@@ -571,7 +571,7 @@ def init_session(
                     "speaker": "user",
                     "role": "user",
                     "type": "USER_INPUT",
-                    "summary": f"회의 시작: {title}",
+                    "summary": f"Meeting started: {title}",
                     "content": redact_secrets(seed_content),
                     "target": None,
                     "reply_to": None,
@@ -730,7 +730,7 @@ def _apply_speech_act_effects(
                 "seq": seq,
                 "speaker": speaker,
                 "reason": entry.get("block_reason") or entry.get("summary"),
-                "unblock_condition": entry.get("unblock_condition") or "중재자/사용자 확인 필요",
+                "unblock_condition": entry.get("unblock_condition") or "Moderator/user confirmation required",
                 "resolved": False,
                 "resolved_by": None,
                 "resolved_reason": None,
@@ -745,7 +745,7 @@ def _apply_speech_act_effects(
                 "speaker": MODERATOR_SPEAKER,
                 "role": "moderator",
                 "ref_seq": seq,
-                "reason": f"발언 #{seq} 보류(BLOCK) 사유 검토 필요",
+                "reason": f"Review BLOCK reason for #{seq}",
             },
         )
     elif etype == "INTERRUPT":
@@ -759,7 +759,7 @@ def _apply_speech_act_effects(
                     "speaker": who,
                     "role": "participant",
                     "ref_seq": seq,
-                    "reason": f"발언 #{seq} 긴급 발언 요청 ({entry.get('requested_action') or entry.get('summary')})",
+                    "reason": f"Urgent speaking request from #{seq} ({entry.get('requested_action') or entry.get('summary')})",
                 },
             )
     elif etype in ("QUESTION", "CHALLENGE") and target in active_p:
@@ -771,7 +771,7 @@ def _apply_speech_act_effects(
                 "speaker": target,
                 "role": "participant",
                 "ref_seq": seq,
-                "reason": f"발언 #{seq}에 지목됨 ({etype})",
+                "reason": f"Addressed by #{seq} ({etype})",
             },
         )
     elif etype in ("QUESTION", "CHALLENGE") and is_moderator_speaker(target):
@@ -783,7 +783,7 @@ def _apply_speech_act_effects(
                 "speaker": MODERATOR_SPEAKER,
                 "role": "moderator",
                 "ref_seq": seq,
-                "reason": f"발언 #{seq}에 지목됨 ({etype})",
+                "reason": f"Addressed by #{seq} ({etype})",
             },
         )
     elif etype == "REQUEST_TOOL":
@@ -795,7 +795,7 @@ def _apply_speech_act_effects(
                 "speaker": HOST_SPEAKER,
                 "role": "host",
                 "ref_seq": seq,
-                "reason": f"발언 #{seq} 도구/조사 요청 승인 여부 판단 ({entry.get('requested_action') or ''})",
+                "reason": f"Decide whether to approve tool/investigation request #{seq} ({entry.get('requested_action') or ''})",
             },
         )
     elif etype == "USER_INPUT" and target in active_p:
@@ -807,7 +807,7 @@ def _apply_speech_act_effects(
                 "speaker": target,
                 "role": "participant",
                 "ref_seq": seq,
-                "reason": f"사용자 지시 #{seq}",
+                "reason": f"User directive #{seq}",
             },
         )
     elif etype == "USER_INPUT" and is_moderator_speaker(target):
@@ -819,7 +819,7 @@ def _apply_speech_act_effects(
                 "speaker": MODERATOR_SPEAKER,
                 "role": "moderator",
                 "ref_seq": seq,
-                "reason": f"사용자 지시 #{seq}",
+                "reason": f"User directive #{seq}",
             },
         )
 
@@ -965,7 +965,7 @@ def unblock_issue(session_id: str, block_seq: int, by: str = MODERATOR_SPEAKER, 
                 "speaker": actor,
                 "role": "user" if actor == "user" else "moderator",
                 "type": "UNBLOCK",
-                "summary": f"BLOCK #{block_seq} 해제 ({actor})",
+                "summary": f"BLOCK #{block_seq} released ({actor})",
                 "content": reason,
                 "reply_to": block_seq,
                 "evidence": [f"#{block_seq}"],
@@ -1009,11 +1009,11 @@ def moderator_check(
                 "type": "MODERATOR_CHECK",
                 "summary": summary
                 or (
-                    f"중재자 점검 #{usage['moderator_checks']}: 진전 있음"
+                    f"Moderator check #{usage['moderator_checks']}: progress made"
                     if made_progress
-                    else f"중재자 점검 #{usage['moderator_checks']}: 진전 없음 ({usage['no_progress_streak']}/{limits['max_no_progress']})"
+                    else f"Moderator check #{usage['moderator_checks']}: no progress ({usage['no_progress_streak']}/{limits['max_no_progress']})"
                 ),
-                "content": evidence or "(진전 근거 없음)",
+                "content": evidence or "(no progress evidence)",
                 "evidence": [evidence] if evidence else [],
                 "meta": {
                     "made_progress": made_progress,
@@ -1078,7 +1078,7 @@ def record_decision(
                 "speaker": MODERATOR_SPEAKER,
                 "role": "moderator",
                 "type": "DECISION",
-                "summary": redact_secrets(summary or f"결정 {decision_id}: {chosen_option}"),
+                "summary": redact_secrets(summary or f"Decision {decision_id}: {chosen_option}"),
                 "content": redact_secrets(rationale),
                 "decision": dec,
                 "evidence": [f"decision:{decision_id}"],
@@ -1254,7 +1254,7 @@ def run_test_command(
                 "speaker": "system",
                 "role": "system",
                 "type": "TEST_RESULT",
-                "summary": f"호스트 테스트 실행 [{status}, rc={rc}]: {command}",
+                "summary": f"Host test run [{status}, rc={rc}]: {command}",
                 "content": test_rec["output_excerpt"] or f"status={status} exit_code={rc}",
                 "evidence": [
                     f"snapshot:{after_snap['snapshot_id']}",
@@ -1298,7 +1298,7 @@ def record_test_result(
                 "speaker": "system",
                 "role": "system",
                 "type": "TEST_RESULT",
-                "summary": f"테스트 결과 기록(미관찰) [{status}]: {command}",
+                "summary": f"Test result recorded (unobserved) [{status}]: {command}",
                 "content": test_rec["output_excerpt"] or f"status={status}",
                 "evidence": [f"snapshot:{snap['snapshot_id']}", f"cmd:{command}"],
                 "effects": False,
@@ -1487,7 +1487,7 @@ def transition_phase(
                         "speaker": app_sp,
                         "role": app_role,
                         "type": "APPROVAL",
-                        "summary": f"구현 진입 승인 (decision {dec_id})",
+                        "summary": f"Implementation approved (decision {dec_id})",
                         "content": reason or f"Approved entering implement for decision {dec_id}",
                         "reply_to": approval_ref,
                         "evidence": [f"decision:{dec_id}"],
@@ -1620,7 +1620,7 @@ def transition_phase(
                 release_worktree_write_lock(active_root, session_id)
                 state["writer"] = None
             state["status"] = "aborted"
-            state["halt_reason"] = reason or "사용자 중단"
+            state["halt_reason"] = reason or "Aborted by user"
             pause_clock(state)
 
         else:
@@ -1638,7 +1638,7 @@ def transition_phase(
                 "speaker": "system",
                 "role": "system",
                 "type": "PHASE_CHANGE",
-                "summary": f"단계 전환: {old_phase} -> {new_phase}",
+                "summary": f"Phase change: {old_phase} -> {new_phase}",
                 "content": reason or f"Phase changed from {old_phase} to {new_phase}",
                 "evidence": [],
                 "effects": False,
@@ -1668,7 +1668,7 @@ def transition_phase(
         return out_payload
 
 
-def pause_session(session_id: str, reason: str = "사용자 일시 중지") -> dict[str, Any]:
+def pause_session(session_id: str, reason: str = "Paused by user") -> dict[str, Any]:
     return transition_phase(session_id, "paused", reason=reason)
 
 
@@ -1931,7 +1931,7 @@ def replace_participant_session(session_id: str, participant: str, reason: str) 
                 "speaker": "system",
                 "role": "system",
                 "type": "RECOVERY",
-                "summary": f"{participant} 네이티브 세션 교체 (gen {old_gen} -> {old_gen + 1})",
+                "summary": f"{participant} native session rotated (gen {old_gen} -> {old_gen + 1})",
                 "content": f"Reason: {reason}. Roundtable ID {session_id} preserved; next call will rehydrate from summary + delta.",
                 "evidence": [f"summary_watermark:#{state.get('summary_watermark_seq', 0)}"],
             },
@@ -1983,7 +1983,7 @@ def override_limit(
                 "speaker": "user",
                 "role": "user",
                 "type": "BUDGET_OVERRIDE",
-                "summary": f"한도 조정: {limit_name} {old_val} -> {new_value}",
+                "summary": f"Limit adjusted: {limit_name} {old_val} -> {new_value}",
                 "content": reason,
                 "evidence": [],
             },
@@ -2723,11 +2723,11 @@ def invoke_participant(
                     spent = get_participant_total_tokens(state["usage"]["participants"][participant])
                     if spent >= int(tb["max_tokens"]):
                         warnings.append(
-                            f"{participant} 토큰 예산 도달 ({spent:,}/{int(tb['max_tokens']):,}) — 다음 호출 중단 예정"
+                            f"{participant} token budget reached ({spent:,}/{int(tb['max_tokens']):,}) — next call will be halted"
                         )
                     elif tb.get("strict") and state["usage"]["participants"][participant]["tokens"]["unmeasured_calls"] > 0:
                         warnings.append(
-                            f"{participant} 필수 토큰 예산 설정 상태에서 미측정 호출 발생 — 다음 자동 호출 보류 예정"
+                            f"{participant} made an unmeasured call while a required token budget is set — next automatic call will be held"
                         )
 
                 _save_state(session_id, state)
@@ -2902,7 +2902,7 @@ def degrade_participant(
                 "speaker": deg_sp,
                 "role": deg_role,
                 "type": "DEGRADE",
-                "summary": f"2자 축소 승인: {participant} 제외 ({reason})",
+                "summary": f"Two-party degrade approved: {participant} excluded ({reason})",
                 "content": f"Approved degrading {participant}. Active participants: {', '.join(active_participants(state))}. Cleared roles: {', '.join(cleared_roles) or 'none'}.",
                 "reply_to": approval_ref,
                 "evidence": [],
@@ -2925,7 +2925,7 @@ def degrade_participant(
 def restore_participant(
     session_id: str,
     participant: str,
-    reason: str = "CLI 복구",
+    reason: str = "CLI recovered",
 ) -> dict[str, Any]:
     """Re-enable a previously degraded sub-CLI participant."""
     with session_lock(session_id):
@@ -2940,7 +2940,7 @@ def restore_participant(
                 "speaker": "user",
                 "role": "user",
                 "type": "RESTORE",
-                "summary": f"참가자 복구: {participant} ({reason})",
+                "summary": f"Participant restored: {participant} ({reason})",
                 "content": f"Restored {participant}. Active participants: {', '.join(active_participants(state))}.",
                 "evidence": [],
                 "effects": False,

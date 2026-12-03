@@ -160,7 +160,7 @@ def view_session(session_id: str, section: str, tail: int | None = None) -> dict
                 result[name] = display_text(path.read_text(encoding="utf-8")).rstrip()
             except FileNotFoundError:
                 result[name] = None
-            formatted.append(result[name] or f"# {name.title()}\n\n아직 기록이 없습니다.")
+            formatted.append(result[name] or f"# {name.title()}\n\nNot recorded yet.")
     result["formatted"] = "\n\n".join(formatted)
     return result
 

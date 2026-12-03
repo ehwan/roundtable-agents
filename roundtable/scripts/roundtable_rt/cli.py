@@ -262,7 +262,7 @@ def main(argv: list[str] | None = None) -> int:
     # pause
     p_pause = sub.add_parser("pause", help="Pause session and stop runtime clock")
     p_pause.add_argument("session_id")
-    p_pause.add_argument("--reason", default="사용자 일시 중지")
+    p_pause.add_argument("--reason", default="Paused by user")
 
     # status
     p_stat = sub.add_parser("status", help="Pure read-only status and usage summary")
@@ -379,7 +379,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rst = sub.add_parser("restore", help="Re-enable a degraded sub-CLI participant")
     p_rst.add_argument("session_id")
     p_rst.add_argument("--participant", required=True, choices=PARTICIPANTS)
-    p_rst.add_argument("--reason", default="CLI 복구")
+    p_rst.add_argument("--reason", default="CLI recovered")
 
     # step
     p_stp = sub.add_parser("step", help="Inspect next turn + status, optionally executing the next sub-CLI turn")
@@ -647,7 +647,7 @@ def main(argv: list[str] | None = None) -> int:
                     if args.as_json:
                         _print_json({"sessions": rows})
                     elif not rows:
-                        print("이 레포의 회의 기록이 없습니다.")
+                        print("No roundtable sessions found for this repository.")
                     else:
                         for row in rows:
                             print(display_text(f"{row['id']}  {row['status']}/{row['phase']}  {row['title']}"))

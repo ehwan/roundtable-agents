@@ -44,7 +44,7 @@ def init_usage_state(participants: tuple[str, ...] = PARTICIPANTS) -> dict[str, 
                 # Anthropic/Claude input_tokens excludes cache_read and cache_creation.
                 "input_includes_cache": get_adapter(p).input_includes_cache,
                 "last_session_cumulative": {},  # native_session_id -> cumulative snapshot for delta dedup
-                "scope_note": "CLI 보고값 기준",
+                "scope_note": "CLI-reported values",
             },
             "last_updated": None,
         }
@@ -188,31 +188,31 @@ def check_80pct_warnings(state: dict[str, Any], now_ts: float | None = None) -> 
             "total_calls",
             total_calls,
             limits["max_total_calls"],
-            f"전체 호출 80% 도달 ({total_calls}/{limits['max_total_calls']})",
+            f"Total calls at 80% ({total_calls}/{limits['max_total_calls']})",
         ),
         (
             "discussion_calls",
             discussion_calls,
             limits["max_discussion_calls"],
-            f"토론 호출 80% 도달 ({discussion_calls}/{limits['max_discussion_calls']})",
+            f"Discussion calls at 80% ({discussion_calls}/{limits['max_discussion_calls']})",
         ),
         (
             "moderator_checks",
             usage["moderator_checks"],
             limits["max_moderator_checks"],
-            f"중재자 점검 80% 도달 ({usage['moderator_checks']}/{limits['max_moderator_checks']})",
+            f"Moderator checks at 80% ({usage['moderator_checks']}/{limits['max_moderator_checks']})",
         ),
         (
             "revisions",
             usage["revisions_used"],
             limits["max_revisions"],
-            f"수정·재리뷰 80% 도달 ({usage['revisions_used']}/{limits['max_revisions']})",
+            f"Revisions/re-reviews at 80% ({usage['revisions_used']}/{limits['max_revisions']})",
         ),
         (
             "total_time",
             current_active_seconds(state, now_ts),
             limits["max_total_seconds"],
-            f"회의 누적 시간 80% 도달 ({int(current_active_seconds(state, now_ts) // 60)}/{int(limits['max_total_seconds'] // 60)}분)",
+            f"Meeting time at 80% ({int(current_active_seconds(state, now_ts) // 60)}/{int(limits['max_total_seconds'] // 60)} min)",
         ),
     ]
 
@@ -321,30 +321,30 @@ def _format_participant_usage_line(name: str, p_usage: dict[str, Any], is_inflig
     measured = tok["measured_calls"]
     unmeasured = tok["unmeasured_calls"]
     completed = p_usage["succeeded"] + p_usage["failed"]
-    inflight_suffix = " · 현재 호출 처리 중" if is_inflight else ""
+    inflight_suffix = " · call in progress" if is_inflight else ""
 
     if measured == 0:
-        return f"{label} 토큰 미측정 · 완료 {completed}건 (미측정 {unmeasured}건){inflight_suffix}"
+        return f"{label} tokens unmeasured · {completed} completed ({unmeasured} unmeasured){inflight_suffix}"
 
     if tok.get("input_includes_cache"):
         uncached = max(0, int(tok["input_tokens"]) - int(tok["cached_input_tokens"]))
-        in_part = f"입력 {tok['input_tokens']:,} (캐시 {tok['cached_input_tokens']:,} 포함)"
-        extra_in = f" · 비캐시 {uncached:,}"
+        in_part = f"in {tok['input_tokens']:,} (incl. {tok['cached_input_tokens']:,} cached)"
+        extra_in = f" · uncached {uncached:,}"
     else:
         total_in = tok["input_tokens"] + tok["cached_input_tokens"] + tok["cache_creation_input_tokens"]
         in_part = (
-            f"입력 총 {total_in:,} (신규 {tok['input_tokens']:,} + 캐시읽기 {tok['cached_input_tokens']:,} "
-            f"+ 캐시쓰기 {tok['cache_creation_input_tokens']:,})"
+            f"in total {total_in:,} (new {tok['input_tokens']:,} + cache read {tok['cached_input_tokens']:,} "
+            f"+ cache write {tok['cache_creation_input_tokens']:,})"
         )
         extra_in = ""
-    out_part = f"출력 {tok['output_tokens']:,}"
+    out_part = f"out {tok['output_tokens']:,}"
     if tok.get("reasoning_tokens", 0) > 0:
-        out_part += f" (추론 {tok['reasoning_tokens']:,})"
+        out_part += f" (reasoning {tok['reasoning_tokens']:,})"
 
     if tok["measurement_status"] == "partial":
-        scope = f"부분 집계 · 완료 {completed}건 중 {measured}건 측정"
+        scope = f"partial · {measured} of {completed} completed calls measured"
     else:
-        scope = f"완료 호출 {measured}건 집계"
+        scope = f"{measured} completed calls counted"
 
     return f"{label} {in_part} / {out_part}{extra_in} · {scope}{inflight_suffix}"
 
@@ -381,14 +381,14 @@ def build_readonly_status(
     last_entry = transcript[-1] if transcript else None
     active_blocks = [b for b in state.get("blocks", []) if not b.get("resolved")]
 
-    phase_ko = {
-        "discuss": "토론 중",
-        "decide": "결정 중",
-        "implement": "구현 중",
-        "review": "독립 리뷰 중",
-        "complete": "완료",
-        "paused": "일시 중지",
-        "aborted": "중단됨",
+    phase_label = {
+        "discuss": "discussing",
+        "decide": "deciding",
+        "implement": "implementing",
+        "review": "independent review",
+        "complete": "complete",
+        "paused": "paused",
+        "aborted": "aborted",
     }.get(state.get("phase", ""), state.get("phase", ""))
 
     lines: list[str] = []
@@ -398,44 +398,44 @@ def build_readonly_status(
     configured = session_participants(state)
     active = active_participants(state)
     degraded = [p for p in configured if p not in active]
-    recipe_suffix = f" · 레시피 {recipe}" if recipe else ""
-    deg_suffix = f" · 축소제외: {','.join(degraded)}" if degraded else ""
+    recipe_suffix = f" · recipe {recipe}" if recipe else ""
+    deg_suffix = f" · degraded out: {','.join(degraded)}" if degraded else ""
     lines.append(
-        f"회의 {state['id']} · {phase_ko} ({state['status']}) · 호스트 {PARTICIPANT_LABELS[host]} · "
-        f"프로파일 {prof}{recipe_suffix}{deg_suffix} · 안건: {state['title']}"
+        f"Meeting {state['id']} · {phase_label} ({state['status']}) · host {PARTICIPANT_LABELS[host]} · "
+        f"profile {prof}{recipe_suffix}{deg_suffix} · agenda: {state['title']}"
     )
 
     if active_call:
         who = PARTICIPANT_LABELS.get(
             active_call.get("participant", ""), active_call.get("participant", "")
         )
-        task = active_call.get("task") or active_call.get("role") or "호출"
-        curr_part = f"현재 {who} {task} 진행 중 ({inflight_sec}초, 시작 {active_call.get('started_at')})"
+        task = active_call.get("task") or active_call.get("role") or "call"
+        curr_part = f"Current: {who} {task} in progress ({inflight_sec}s, started {active_call.get('started_at')})"
     else:
-        curr_part = "현재 실행 중인 호출 없음"
+        curr_part = "No call currently running"
 
     if next_turn_info and next_turn_info.get("next_speaker"):
         speaker = next_turn_info["next_speaker"]
         if speaker == "user":
-            nxt_who = "사용자"
+            nxt_who = "user"
         elif speaker == MODERATOR_SPEAKER:
-            nxt_who = f"중재자({PARTICIPANT_LABELS[host]})"
+            nxt_who = f"moderator ({PARTICIPANT_LABELS[host]})"
         elif speaker == HOST_SPEAKER:
-            nxt_who = f"호스트({PARTICIPANT_LABELS[host]})"
+            nxt_who = f"host ({PARTICIPANT_LABELS[host]})"
         else:
             nxt_who = PARTICIPANT_LABELS.get(speaker, speaker)
-        nxt_part = f"다음 {nxt_who} 예정 — {next_turn_info.get('reason', '')}"
+        nxt_part = f"Next: {nxt_who} — {next_turn_info.get('reason', '')}"
     else:
-        nxt_part = "다음 차례 대기 중"
+        nxt_part = "Waiting for next turn"
     lines.append(f"{curr_part} · {nxt_part}")
 
     if last_entry:
         lines.append(
-            f"직전 확정 발언 #{last_entry['seq']} [{last_entry.get('speaker')}/{last_entry.get('type')}]: {last_entry.get('summary', '')}"
+            f"Last committed entry #{last_entry['seq']} [{last_entry.get('speaker')}/{last_entry.get('type')}]: {last_entry.get('summary', '')}"
         )
 
     if recent_activity:
-        lines.append("최근 에이전트 활동")
+        lines.append("Recent agent activity")
         for activity in recent_activity:
             path = f" · {activity['path']}" if activity.get("path") else ""
             lines.append(
@@ -444,11 +444,11 @@ def build_readonly_status(
             )
 
     lines.append(
-        f"전체 호출 {usage['total_calls_attempted']}/{limits['max_total_calls']} · "
-        f"토론 {usage['discussion_calls_attempted']}/{limits['max_discussion_calls']} · "
-        f"실행 {int(elapsed_sec // 60)}/{int(limits['max_total_seconds'] // 60)}분 · "
-        f"수정 {usage['revisions_used']}/{limits['max_revisions']} · "
-        f"진전 없는 점검 {usage['no_progress_streak']}/{limits['max_no_progress']}"
+        f"total calls {usage['total_calls_attempted']}/{limits['max_total_calls']} · "
+        f"discussion {usage['discussion_calls_attempted']}/{limits['max_discussion_calls']} · "
+        f"runtime {int(elapsed_sec // 60)}/{int(limits['max_total_seconds'] // 60)} min · "
+        f"revisions {usage['revisions_used']}/{limits['max_revisions']} · "
+        f"no-progress checks {usage['no_progress_streak']}/{limits['max_no_progress']}"
     )
 
     for p in configured:
@@ -457,23 +457,23 @@ def build_readonly_status(
 
     if active_blocks:
         blk_summary = "; ".join(f"#{b['seq']}({b['speaker']}): {b['reason']}" for b in active_blocks)
-        lines.append(f"차단(BLOCK) 사유: {blk_summary}")
+        lines.append(f"BLOCK reasons: {blk_summary}")
 
     if state.get("halt_reason"):
-        lines.append(f"중단/보류 사유: {state['halt_reason']}")
+        lines.append(f"Halt/hold reason: {state['halt_reason']}")
 
     if state.get("phase") in ("implement", "review", "complete"):
         impl_info = state.get("implementation") or {}
         rev_info = state.get("review") or {}
         test_info = impl_info.get("last_test") or {}
-        test_obs = f"rc={test_info.get('exit_code')}" if test_info.get("observed") else "미관찰"
+        test_obs = f"rc={test_info.get('exit_code')}" if test_info.get("observed") else "unobserved"
         lines.append(
-            f"구현자: {state.get('implementer') or '-'} · 리뷰어: {state.get('reviewer') or '-'} · "
-            f"테스트: {test_info.get('status', 'not_run')}({test_obs}) · 리뷰 판정: {rev_info.get('verdict', 'pending')} "
-            f"(스냅샷 {rev_info.get('snapshot_id') or '-'})"
+            f"implementer: {state.get('implementer') or '-'} · reviewer: {state.get('reviewer') or '-'} · "
+            f"test: {test_info.get('status', 'not_run')}({test_obs}) · review verdict: {rev_info.get('verdict', 'pending')} "
+            f"(snapshot {rev_info.get('snapshot_id') or '-'})"
         )
 
-    lines.append(f"마지막 상태 갱신: {state.get('updated_at')}")
+    lines.append(f"Last state update: {state.get('updated_at')}")
 
     return {
         "session_id": state["id"],

@@ -905,7 +905,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         self.assertEqual(full["participant_models"]["agy"], "gemini-fast-sub")
         st_full = read_json(state_path(sid))
         self.assertEqual(st_full["token_budgets"]["agy"], {"max_tokens": 5000, "strict": True})
-        self.assertEqual(st_full["usage"]["participants"]["agy"]["tokens"]["scope_note"], "CLI 보고값 기준")
+        self.assertEqual(st_full["usage"]["participants"]["agy"]["tokens"]["scope_note"], "CLI-reported values")
 
         # Invoking role="moderator" is rejected; invoking participant="agy" (matching host) succeeds
         with self.assertRaisesRegex(ValueError, "MODERATOR_NOT_SUBCLI"):

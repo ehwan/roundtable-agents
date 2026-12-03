@@ -1117,7 +1117,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
 
         def _bg_invoke() -> None:
             result_holder["res"] = self._json(
-                self.invoke_sh, [sid, "--participant", "claude", "--task", "반론 확인"]
+                self.invoke_sh, [sid, "--participant", "claude", "--task", "verify rebuttal"]
             )
 
         t = threading.Thread(target=_bg_invoke)
@@ -1131,7 +1131,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             if st_json.get("active_call") is not None:
                 saw_inflight = True
                 self.assertEqual(st_json["active_call"]["participant"], "claude")
-                self.assertIn("진행 중", st_json["formatted"])
+                self.assertIn("in progress", st_json["formatted"])
                 break
 
         t.join(timeout=10)
@@ -1410,7 +1410,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertEqual(cx_tok["input_tokens"], 18200)
         self.assertEqual(cx_tok["cached_input_tokens"], 12400)
         self.assertEqual(cx_tok["output_tokens"], 760)
-        self.assertIn("입력 18,200 (캐시 12,400 포함) / 출력 760", st1["formatted"])
+        self.assertIn("in 18,200 (incl. 12,400 cached) / out 760", st1["formatted"])
 
         # 2nd call brings codex total to 18960 + 1600 = 20560 >= 20000
         self._json(self.invoke_sh, [sid, "--participant", "codex"])
@@ -1468,7 +1468,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self._json(self.invoke_sh, [sid2, "--participant", "claude"])
         st3 = self._json(self.status_sh, [sid2, "--json"])
         self.assertEqual(st3["usage"]["participants"]["claude"]["tokens"]["measurement_status"], "partial")
-        self.assertIn("부분 집계", st3["formatted"])
+        self.assertIn("partial · ", st3["formatted"])
 
         # 4th call blocked because strict token budget has unmeasured call!
         r_cl4 = self._json(self.invoke_sh, [sid2, "--participant", "claude"], expect_ok=False)
@@ -2449,7 +2449,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                     self.assertEqual(set(status["usage"]["participants"]), set(expected_roster))
                     for participant in expected_roster:
                         self.assertEqual(
-                            status["usage"]["participants"][participant]["tokens"]["scope_note"], "CLI 보고값 기준"
+                            status["usage"]["participants"][participant]["tokens"]["scope_note"], "CLI-reported values"
                         )
                     self.assertEqual(status["usage"]["participants"][host]["attempts"], 1)
 
@@ -2570,7 +2570,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertEqual(rebound["host_conversation_id"], "other-chat")
         self.assertNotIn("agy_conversation_id", rebound)
         status = self._json(self.status_sh, [sid, "--json"])
-        self.assertIn("AGY 토큰 미측정", status["formatted"])
+        self.assertIn("AGY tokens unmeasured", status["formatted"])
         step = self._json(self.meeting_sh, ["step", sid])
         self.assertFalse(step["executed"])
         self.assertEqual(
