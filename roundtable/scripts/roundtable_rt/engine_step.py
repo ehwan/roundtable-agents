@@ -7,6 +7,7 @@ import os
 import time
 from typing import Any
 
+from .approval_policy import preapproved_write_hold
 from .constants import (
     CLOSING_WRAP_UP_RATIO,
     HOST_SPEAKER,
@@ -204,6 +205,14 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
                 "next_speaker": "user",
                 "role": "user",
                 "reason": "The current implementation decision needs explicit approval",
+            }
+        pending_input = preapproved_write_hold(state, transcript)
+        if pending_input is not None:
+            return {
+                "next_speaker": "user",
+                "role": "user",
+                "reason": f"PENDING_USER_INPUT: consider user input #{pending_input} before re-approving implementation",
+                "awaiting_user_approval": True,
             }
         impl = state.get("implementer")
         if impl:

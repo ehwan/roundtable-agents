@@ -25,6 +25,7 @@ from .approval_policy import (
     extension_preapproval,
     implementation_preapproval,
     policy_summary,
+    preapproved_write_hold,
     require_host_process,
 )
 from .cli_runner import run_sub_cli
@@ -116,6 +117,7 @@ from .git_ops import (
     resolve_git_ref,
     resolve_repo_root,
     save_pre_impl_file_copies,
+    scope_changed_files,
     validate_allowed_paths,
 )
 from .prompts import build_participant_prompt
@@ -1887,7 +1889,19 @@ def transition_phase(
             dec_seq = current_decision_seq(state)
             impl_meta = state["implementation"]
             already_approved_for_dec = implementation_decision_approved(state)
-            if not already_approved_for_dec and preapproval is None:
+            pending_input = None
+            if already_approved_for_dec and impl_meta.get("impl_approval_source") == AUTHORIZATION_SOURCE:
+                pending_input = preapproved_write_hold(state, read_transcript(session_id))
+            if pending_input is not None:
+                if not user_approved or approval_ref is None:
+                    raise RuntimeError(
+                        f"PENDING_USER_INPUT: approve implementation again after user input #{pending_input} "
+                        "with --user-approved --approval-ref <USER_INPUT_SEQ>"
+                    )
+                approval_input = _validate_approval_ref(session_id, approval_ref, min_seq=pending_input)
+                if approval_input.get("speaker") != "user":
+                    raise RuntimeError(f"INVALID_APPROVAL_REF: #{approval_ref} must be a USER_INPUT from the user")
+            elif not already_approved_for_dec and preapproval is None:
                 if not user_approved:
                     raise RuntimeError(
                         "IMPLEMENTATION_APPROVAL_REQUIRED: initial transition from decide to implement requires --user-approved"
@@ -1949,9 +1963,9 @@ def transition_phase(
                     pass
                 raise
 
-            if not already_approved_for_dec:
-                state["implementation"]["impl_approved_decision_id"] = dec_id
-                state["implementation"]["impl_approved_decision_seq"] = dec_seq
+            if not already_approved_for_dec or pending_input is not None:
+                impl_meta["impl_approved_decision_id"] = dec_id
+                impl_meta["impl_approved_decision_seq"] = dec_seq
                 if preapproval is not None:
                     app_sp, app_role = session_host(state), "host"
                     app_meta = {
@@ -1967,12 +1981,14 @@ def transition_phase(
                         f"Implementation pre-approved (decision {dec_id}, session grant #{preapproval.get('consent_ref')})"
                     )
                     app_reply = dec_seq
-                    state["implementation"]["impl_approval_source"] = AUTHORIZATION_SOURCE
+                    impl_meta["impl_approval_source"] = AUTHORIZATION_SOURCE
                 else:
                     app_sp, app_role, app_meta = _approval_attribution(state, approval_ref)
                     app_summary = f"Implementation approved (decision {dec_id})"
                     app_reply = approval_ref
-                    state["implementation"]["impl_approval_source"] = app_meta.get("attested_by")
+                    if pending_input is not None:
+                        app_meta["authorization_source"] = "user_approved"
+                    impl_meta["impl_approval_source"] = app_meta.get("authorization_source", app_meta.get("attested_by"))
                 app_entry = append_transcript_entry(
                     session_id,
                     {
@@ -1987,6 +2003,7 @@ def transition_phase(
                         "effects": False,
                     },
                 )
+                impl_meta["impl_approval_seq"] = app_entry["seq"]
                 state["last_seq"] = app_entry["seq"]
                 state["effects_applied_seq"] = max(int(state.get("effects_applied_seq", 0)), app_entry["seq"])
 
@@ -2016,8 +2033,7 @@ def transition_phase(
             pre_impl = state["implementation"].get("pre_impl_snapshot")
             allowed = (state.get("implementation") or {}).get("allowed_paths") or []
             if pre_impl and allowed and not allow_drift_override:
-                drift_since_pre = detect_drift(pre_impl, snap)
-                violations = check_allowed_paths(drift_since_pre["changed_files"], allowed)
+                violations = check_allowed_paths(scope_changed_files(active_root, pre_impl, snap), allowed)
                 if violations:
                     if state.get("writer"):
                         release_worktree_write_lock(active_root, session_id)
@@ -2116,8 +2132,7 @@ def transition_phase(
                 pre_impl = (state.get("implementation") or {}).get("pre_impl_snapshot")
                 allowed = (state.get("implementation") or {}).get("allowed_paths") or []
                 if pre_impl and allowed and not allow_drift_override:
-                    drift_since_pre = detect_drift(pre_impl, cur_snap)
-                    violations = check_allowed_paths(drift_since_pre["changed_files"], allowed)
+                    violations = check_allowed_paths(scope_changed_files(active_root, pre_impl, cur_snap), allowed)
                     if violations:
                         state["status"] = "paused"
                         state["halt_reason"] = (
@@ -2727,8 +2742,7 @@ def snapshot_action(session_id: str, kind: str = "check") -> dict[str, Any]:
             allowed = (state.get("implementation") or {}).get("allowed_paths") or []
             violations: list[str] = []
             if pre_impl and allowed:
-                drift_from_pre = detect_drift(pre_impl, snap)
-                violations = check_allowed_paths(drift_from_pre["changed_files"], allowed)
+                violations = check_allowed_paths(scope_changed_files(active_root, pre_impl, snap), allowed)
             if violations:
                 state["status"] = "paused"
                 state["halt_reason"] = (
@@ -2765,8 +2779,7 @@ def snapshot_action(session_id: str, kind: str = "check") -> dict[str, Any]:
             allowed = (state.get("implementation") or {}).get("allowed_paths") or []
             violations = []
             if pre_impl and allowed:
-                drift_from_pre = detect_drift(pre_impl, snap)
-                violations = check_allowed_paths(drift_from_pre["changed_files"], allowed)
+                violations = check_allowed_paths(scope_changed_files(active_root, pre_impl, snap), allowed)
             if violations:
                 state["status"] = "paused"
                 state["halt_reason"] = (
@@ -3041,6 +3054,9 @@ def invoke_participant(
                     )
                 if state.get("approval_policy") and not implementation_decision_approved(state):
                     raise RuntimeError("IMPLEMENTATION_APPROVAL_REQUIRED: approve the current DECISION before writing")
+                pending_input = preapproved_write_hold(state, transcript)
+                if pending_input is not None:
+                    raise RuntimeError(f"PENDING_USER_INPUT: user input #{pending_input} requires implementation re-approval")
                 active_blocks = [b for b in state.get("blocks", []) if not b.get("resolved")]
                 if active_blocks:
                     raise RuntimeError(f"UNRESOLVED_BLOCK: BLOCK #{active_blocks[0]['seq']} must be resolved first")
@@ -3310,9 +3326,9 @@ def invoke_participant(
 
                 if mode == "write" and pre_turn_snapshot is not None:
                     post_snap = capture_git_snapshot(active_root)
-                    drift_after = detect_drift(pre_turn_snapshot, post_snap)
                     if eff_allowed_paths:
-                        path_violations = check_allowed_paths(drift_after["changed_files"], eff_allowed_paths)
+                        changed = scope_changed_files(active_root, pre_turn_snapshot, post_snap)
+                        path_violations = check_allowed_paths(changed, eff_allowed_paths)
                     # Only advance last_known_snapshot if write stayed within allowed_paths!
                     if not path_violations:
                         state["implementation"]["last_known_snapshot"] = post_snap
@@ -3516,8 +3532,10 @@ def invoke_participant(
             if mode == "write" and pre_turn_snapshot is not None:
                 cur_snap = capture_git_snapshot(active_root)
                 if cur_snap["snapshot_id"] != pre_turn_snapshot["snapshot_id"]:
-                    drift_fail = detect_drift(pre_turn_snapshot, cur_snap)
-                    fail_violations = check_allowed_paths(drift_fail["changed_files"], eff_allowed_paths) if eff_allowed_paths else []
+                    fail_violations = []
+                    if eff_allowed_paths:
+                        changed = scope_changed_files(active_root, pre_turn_snapshot, cur_snap)
+                        fail_violations = check_allowed_paths(changed, eff_allowed_paths)
                     viol_suffix = f"; ALLOWED_PATHS_VIOLATION: {', '.join(fail_violations)}" if fail_violations else ""
                     state["status"] = "paused"
                     state["halt_reason"] = (
@@ -3802,7 +3820,7 @@ def get_status(session_id: str) -> dict[str, Any]:
             "verdict": agg["verdict"],
             "closed": agg["closed"],
         }
-    status["awaiting_user_approval"] = _awaiting_implementation_approval(state)
+    status["awaiting_user_approval"] = bool(nxt.get("awaiting_user_approval")) or _awaiting_implementation_approval(state)
     # Read-only pre-approval view: eligibility and an executable suggestion; the host decides and the
     # runtime rechecks everything under the lock when the host runs the command.
     status["approval_policy"] = policy_summary(state)

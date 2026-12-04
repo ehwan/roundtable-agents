@@ -11,8 +11,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from .constants import active_participants
-from .engine_step import _awaiting_implementation_approval, _pending_user_directive, _unresolved_questions
+from .constants import HOST_SPEAKER, MODERATOR_SPEAKER, active_participants
 from .git_ops import is_allowed_paths_subset, is_working_tree_dirty, normalize_scope_rule
 from .storage import current_decision_seq, implementation_decision_approved, state_reviewers
 from .usage import check_preflight_budgets, current_active_seconds
@@ -137,12 +136,44 @@ def _norm_set(paths: list[str]) -> set[str]:
     return {normalize_scope_rule(p) for p in paths}
 
 
+def preapproved_write_hold(state: dict[str, Any], transcript: list[dict[str, Any]]) -> int | None:
+    """Return the newest user input or directive that needs explicit re-approval."""
+    impl = state.get("implementation") or {}
+    if impl.get("impl_approval_source") != AUTHORIZATION_SOURCE or not implementation_decision_approved(state):
+        return None
+
+    approval_seq = impl.get("impl_approval_seq")
+    if approval_seq is None:
+        # Older sessions recorded the approval in the transcript only.
+        dec_seq = current_decision_seq(state)
+        approval_seq = next((
+            entry["seq"] for entry in reversed(transcript)
+            if entry.get("type") == "APPROVAL"
+            and (entry.get("meta") or {}).get("authorization_source") == AUTHORIZATION_SOURCE
+            and (entry.get("meta") or {}).get("decision_recorded_seq") == dec_seq
+        ), dec_seq)
+
+    latest = max((
+        entry["seq"] for entry in transcript
+        if entry.get("speaker") == "user" and entry.get("type") == "USER_INPUT"
+    ), default=0)
+    active = active_participants(state)
+    for item in state.get("queue") or []:
+        if item.get("kind") == "USER_DIRECTIVE" and (
+            item.get("speaker") in active or item.get("speaker") in (MODERATOR_SPEAKER, HOST_SPEAKER)
+        ):
+            latest = max(latest, int(item.get("ref_seq") or 0))
+    return latest if latest > approval_seq else None
+
+
 def implementation_preapproval(
     state: dict[str, Any],
     transcript: list[dict[str, Any]],
     decision_ref: int | None = None,
 ) -> dict[str, Any]:
     """Eligibility of the first implementation under the session policy (checkout checked separately)."""
+    from .engine_step import _awaiting_implementation_approval, _pending_user_directive, _unresolved_questions
+
     pol = active_policy(state)
     reasons: list[str] = []
     out: dict[str, Any] = {"action": "implement", "eligible": False, "reasons": reasons}

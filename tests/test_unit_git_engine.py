@@ -48,6 +48,7 @@ from roundtable_rt.git_ops import (  # noqa: E402
     is_working_tree_dirty,
     resolve_git_ref,
     resolve_repo_root,
+    scope_changed_files,
     validate_allowed_paths,
 )
 from roundtable_rt.storage import (  # noqa: E402
@@ -85,6 +86,35 @@ class GitOpsUnitTests(HermeticUnitTestCase):
         # Only allowing src/ must reject destination other/a.py; only allowing other/ must reject source src/a.py
         self.assertEqual(check_allowed_paths(drift["changed_files"], ["src/"]), ["other/a.py"])
         self.assertEqual(check_allowed_paths(drift["changed_files"], ["other/"]), ["src/a.py"])
+
+    def test_scope_checks_both_sides_of_a_committed_rename_and_fails_closed(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "committed-rename")
+        before = capture_git_snapshot(str(repo))
+        subprocess.run(["git", "mv", "src/app.py", "new name.py"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "Rename app"], cwd=repo, check=True)
+        after = capture_git_snapshot(str(repo))
+
+        self.assertFalse(is_working_tree_dirty(after))
+        self.assertEqual(detect_drift(before, after)["changed_files"], [])
+        changed = scope_changed_files(str(repo), before, after)
+        self.assertEqual(changed, ["new name.py", "src/app.py"])
+        self.assertEqual(check_allowed_paths(changed, ["src/"]), ["new name.py"])
+        self.assertEqual(check_allowed_paths(changed, ["new name.py"]), ["src/app.py"])
+
+        bad_head = dict(after, head="f" * len(after["head"]))
+        blocked = check_allowed_paths(scope_changed_files(str(repo), before, bad_head), ["*"])
+        self.assertEqual(len(blocked), 1)
+        self.assertIn("committed changes unverifiable", blocked[0])
+
+    def test_scope_compares_unborn_head_with_the_first_commit(self) -> None:
+        repo = self.tmp / "unborn"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        before = capture_git_snapshot(str(repo))
+        self.assertIsNone(before["head"])
+        init_hermetic_git_repo(repo, {"first file.txt": "first\n"})
+        after = capture_git_snapshot(str(repo))
+        self.assertEqual(scope_changed_files(str(repo), before, after), ["first file.txt"])
 
     def test_symlink_safe_snapshot_and_ref_diff(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "sym-repo")
@@ -178,6 +208,41 @@ class GitOpsUnitTests(HermeticUnitTestCase):
 
 
 class EngineUnitTests(HermeticUnitTestCase):
+    def test_write_turn_checks_committed_paths_before_advancing_snapshot(self) -> None:
+        for path, expected in (("src/app.py", []), ("README.md", ["README.md"])):
+            with self.subTest(path=path):
+                repo = init_hermetic_git_repo(self.tmp / path.replace("/", "-"))
+                sid = init_session(repo=str(repo), title="Scope", agenda="Edit src only")["session_id"]
+                record_decision(sid, "D-1", "Edit app", "Test scope", "src/", implementer="codex",
+                                reviewer="claude", allowed_paths=["src/"])
+                transition_phase(sid, "implement", user_approved=True)
+                before = read_json(state_path(sid))["implementation"]["last_known_snapshot"]["snapshot_id"]
+
+                def runner(**kwargs):
+                    (repo / path).write_text("updated\n", encoding="utf-8")
+                    subprocess.run(["git", "commit", "-qam", "Update tracked file"], cwd=repo, check=True)
+                    return {
+                        "ok": True, "spawned": True, "elapsed_seconds": 0.1,
+                        "speech_act": {
+                            "type": "PROPOSE", "summary": "Updated file", "content": "Finished the edit",
+                            "target": None, "reply_to": None, "evidence": [], "block_reason": None,
+                            "unblock_condition": None, "requested_action": None, "knowledge_updates": [], "review": None,
+                        },
+                    }
+
+                with mock.patch("roundtable_rt.engine.run_sub_cli", side_effect=runner):
+                    result = invoke_participant(sid, "codex", "implementer", mode="write")
+                self.assertEqual(result["path_violations"], expected)
+                after = capture_git_snapshot(str(repo))
+                self.assertFalse(is_working_tree_dirty(after))
+                state = read_json(state_path(sid))
+                self.assertEqual(state["implementation"]["last_known_snapshot"]["snapshot_id"],
+                                 before if expected else after["snapshot_id"])
+                self.assertEqual(state["status"], "paused" if expected else "active")
+                if expected:
+                    with self.assertRaisesRegex(RuntimeError, "ALLOWED_PATHS_VIOLATION.*README.md"):
+                        snapshot_action(sid, "post_impl")
+
     def test_record_decision_cross_implement_advisory(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "cross-implement-repo")
         init_args = {"repo": str(repo), "title": "Cross-implement", "agenda": "Assign roles"}

@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 from tests._support import HermeticUnitTestCase, init_hermetic_git_repo
 
@@ -271,6 +272,71 @@ class ImplementPreapprovalTests(_Base):
         self.assertEqual(step["next_turn"]["next_speaker"], "user")
         with self.assertRaisesRegex(RuntimeError, "IMPLEMENTATION_APPROVAL_REQUIRED"):
             invoke_participant(sid, "claude", "implementer", mode="write", dry_run=True)
+
+    def test_new_user_input_holds_preapproved_write_until_explicit_reapproval(self) -> None:
+        sid = self.start_auto()
+        dseq = self.decide(sid)
+        transition_phase(sid, "implement", reason="ok", use_preapproval=True, decision_ref=dseq)
+        first_approval = next(e for e in read_transcript(sid) if e["type"] == "APPROVAL")
+        self.assertEqual(_load_state(sid)["implementation"]["impl_approval_seq"], first_approval["seq"])
+        prior_input = record_entry(sid, "user", "user", "USER_INPUT", "Wait", "Review the plan")["entry"]
+
+        step = step_session(sid, execute=True)
+        self.assertFalse(step["executed"])
+        self.assertTrue(step["awaiting_user_approval"])
+        self.assertEqual(step["next_turn"]["next_speaker"], "user")
+        self.assertIn("PENDING_USER_INPUT", step["next_turn"]["reason"])
+        before = self.state_bytes(sid)
+        with (
+            mock.patch("roundtable_rt.engine.capture_git_snapshot") as snapshot,
+            mock.patch("roundtable_rt.engine.acquire_worktree_write_lock") as lock,
+            self.assertRaisesRegex(RuntimeError, "PENDING_USER_INPUT"),
+        ):
+            invoke_participant(sid, "claude", "implementer", mode="write", dry_run=True)
+        snapshot.assert_not_called()
+        lock.assert_not_called()
+        self.assertEqual(self.state_bytes(sid), before)
+
+        with self.assertRaisesRegex(RuntimeError, "PENDING_USER_INPUT"):
+            transition_phase(sid, "implement", user_approved=True)
+        approval_input = record_entry(sid, "user", "user", "USER_INPUT", "Proceed", "Approve this decision",
+                                      target="moderator")["entry"]
+        with self.assertRaisesRegex(RuntimeError, "STALE_APPROVAL_REF"):
+            transition_phase(sid, "implement", user_approved=True, approval_ref=prior_input["seq"])
+        transition_phase(sid, "implement", user_approved=True, approval_ref=approval_input["seq"])
+        approvals = [e for e in read_transcript(sid) if e["type"] == "APPROVAL"]
+        self.assertEqual(len(approvals), 2)
+        self.assertEqual(approvals[-1]["reply_to"], approval_input["seq"])
+        impl = _load_state(sid)["implementation"]
+        self.assertEqual(impl["impl_approval_source"], "user_approved")
+        self.assertEqual(impl["impl_approval_seq"], approvals[-1]["seq"])
+        self.assertEqual(impl["impl_approved_decision_seq"], dseq)
+        self.assertEqual(step_session(sid)["next_turn"]["next_speaker"], "claude")
+        self.assertTrue(invoke_participant(sid, "claude", "implementer", mode="write", dry_run=True)["ok"])
+
+    def test_pending_directive_holds_older_preapprovals_without_a_stored_approval_seq(self) -> None:
+        sid = self.start_auto()
+        dseq = self.decide(sid)
+        transition_phase(sid, "implement", reason="ok", use_preapproval=True, decision_ref=dseq)
+        self.mutate(sid, lambda st: st["implementation"].pop("impl_approval_seq"))
+        self.assertEqual(step_session(sid)["next_turn"]["next_speaker"], "claude")
+
+        def queue_directive(st):
+            st["queue"].append({"kind": "USER_DIRECTIVE", "speaker": "moderator", "role": "moderator",
+                                "priority": 1, "ref_seq": st["last_seq"], "reason": "Pending user directive"})
+
+        self.mutate(sid, queue_directive)
+        self.assertEqual(step_session(sid)["next_turn"]["next_speaker"], "user")
+        with self.assertRaisesRegex(RuntimeError, "PENDING_USER_INPUT"):
+            invoke_participant(sid, "claude", "implementer", mode="write", dry_run=True)
+
+    def test_new_user_input_does_not_hold_a_manually_approved_write(self) -> None:
+        sid = self.start_auto()
+        self.decide(sid)
+        transition_phase(sid, "implement", user_approved=True)
+        record_entry(sid, "user", "user", "USER_INPUT", "Comment", "One more note", target="moderator")
+        self.assertEqual(step_session(sid)["next_turn"]["next_speaker"], "claude")
+        self.assertTrue(invoke_participant(sid, "claude", "implementer", mode="write", dry_run=True)["ok"])
 
     def test_only_first_implementation_and_no_widening_by_reused_decision_id(self) -> None:
         sid = self.start_auto()

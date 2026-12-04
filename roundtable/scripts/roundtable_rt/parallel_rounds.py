@@ -24,7 +24,7 @@ import os
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 from .cli_runner import run_sub_cli
@@ -699,8 +699,7 @@ def _commit(session_id: str, state: dict[str, Any], pr: dict[str, Any], slot: di
         eng._validate_decision_and_review(state, member, speech_act["type"], None, speech_act.get("review"))
     except (ValueError, RuntimeError) as exc:
         policy = dict(result, ok=False, error_type="POLICY_VALIDATION_FAILED", error_message=str(exc))
-        if extracted_sid:
-            state["participants"][member]["native_session_id"] = extracted_sid
+        _mark_native_stale(state, member, extracted_sid)
         return _fail(session_id, state, pr, slot, policy)
 
     entry_payload: dict[str, Any] = {
@@ -876,34 +875,32 @@ def run_parallel_round(
     results: dict[str, dict[str, Any]] = {}
     members = plan["members"]
     started = time.monotonic()
+    executor: ThreadPoolExecutor | None = None
+    futures: dict[str, Future[dict[str, Any]]] = {}
     with _LIVE_LOCK:
         _LIVE_BATCHES.add(plan["batch_id"])
-    executor = ThreadPoolExecutor(max_workers=len(members), thread_name_prefix="rt-parallel-round")
     try:
-        futures = {m: executor.submit(_run_member, session_id, plan, m, cancel, spawned) for m in members}
         try:
+            executor = ThreadPoolExecutor(max_workers=len(members), thread_name_prefix="rt-parallel-round")
+            for member in members:
+                futures[member] = executor.submit(_run_member, session_id, plan, member, cancel, spawned)
             for member in members:
                 results[member] = futures[member].result()
         except BaseException:
             # Ctrl-C or another host failure: stop every child, join workers, settle charges, re-raise.
             cancel.set()
-            for member in members:
+            if executor is not None:
+                executor.shutdown(wait=True, cancel_futures=True)
+            for member, future in futures.items():
                 if member not in results:
                     try:
-                        results[member] = futures[member].result()
+                        results[member] = future.result()
                     except BaseException:  # noqa: BLE001
                         results[member] = {"ok": False, "spawned": spawned.get(member, False),
                                            "error_type": "CANCELLED", "error_message": "cancelled"}
-            try:
-                _finalize(session_id, plan, results, cancelled=True)
-            finally:
-                with _LIVE_LOCK:
-                    _LIVE_BATCHES.discard(plan["batch_id"])
+            _finalize(session_id, plan, results, cancelled=True)
             raise
-    finally:
-        cancel.set()
         executor.shutdown(wait=True)
-    try:
         outcome = _finalize(session_id, plan, results, cancelled=False)
     finally:
         with _LIVE_LOCK:
