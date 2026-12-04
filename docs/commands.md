@@ -30,6 +30,7 @@ roundtable init --repo . --title "CSV export" --agenda "Implement CSV export" \
 - `--auto-max-total-calls` and `--auto-max-total-seconds` must exceed their effective starting limits. Both are cumulative ceilings. The host can request an increase only once the corresponding starting or extended limit is exhausted.
 - `decide`, `step`, and `status --json` report `approval_candidates`. In an eligible candidate, `suggested_command` provides the action and its bound. The host chooses whether to proceed, includes its reason, and uses `phase implement --use-preapproval --decision-ref <DECISION_SEQ>` or `override-limit --use-preapproval`. The runtime checks the conditions again under the session lock.
 - User input received after a session grant was used to approve implementation holds the next write. The host reviews the new input, records the user's explicit approval as `USER_INPUT`, and runs `roundtable phase <ID> implement --user-approved --approval-ref <USER_INPUT_SEQ>` to release the hold for the same decision.
+- If `record` returns `CALL_IN_PROGRESS` during a write invocation, keep the input in the host conversation. Let the invocation return, then record the input as `USER_INPUT` before launching another write. Use the approval command above after the user explicitly approves proceeding.
 - Plans with unclear scope or risky side effects go to the user's native choice tool. Host tool policies such as Codex Full Access or Claude Auto govern the tools themselves. The meeting grants come from the user's explicit `init` choices and are recorded with each use.
 
 Opt-in meetings use state schema v5. Runtimes supporting only older schemas cannot open those meetings. Manual meetings retain their existing schema, including v4 when they use parallel rounds.
@@ -1199,6 +1200,8 @@ Sample output (`override-limit`, excerpt):
 ### `roundtable recover` & `roundtable replace-session`
 
 Repair a torn JSONL tail, reconcile an interrupted call, or cleanly replace a lost native sub-CLI session thread.
+
+If a write pauses with `SESSION_STATE_TAMPERED`, inspect the `session-tampered-*` diagnostics and ask the user how to proceed before resuming writes.
 
 ```bash
 roundtable recover RT-20261130-101012-a8c4

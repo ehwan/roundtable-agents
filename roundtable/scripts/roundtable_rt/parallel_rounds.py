@@ -226,10 +226,10 @@ def _check_meeting_gates(state: dict[str, Any], transcript: list[dict[str, Any]]
 
 def _mark_native_stale(state: dict[str, Any], member: str, native_sid: str | None) -> None:
     """A launched but uncommitted turn may live on in the provider session: resume from a fresh one."""
+    p_state = state["participants"][member]
     if native_sid:
-        p_state = state["participants"][member]
         p_state["native_session_id"] = native_sid
-        p_state["needs_recovery"] = True
+    p_state["needs_recovery"] = True
 
 
 def _plan_new_round(
@@ -650,6 +650,7 @@ def _fail(session_id: str, state: dict[str, Any], pr: dict[str, Any], slot: dict
     spawned = result.get("spawned") is not False
     if spawned:
         _charge_failure(state, slot, result)
+        _mark_native_stale(state, member, result.get("native_session_id") or slot.get("native_session_id"))
         slot["state"] = "failed"
     else:
         _refund_slot(state, member)
@@ -670,9 +671,7 @@ def _fail(session_id: str, state: dict[str, Any], pr: dict[str, Any], slot: dict
             "cursor_preserved": state["participants"][member]["cursor"],
         },
     )
-    if err_type == "SESSION_NOT_FOUND":
-        state["participants"][member]["needs_recovery"] = True
-    elif err_type in _PAUSING_ERRORS and state["status"] == "active":
+    if err_type in _PAUSING_ERRORS and state["status"] == "active":
         state["status"] = "paused"
         state["halt_reason"] = f"{err_type} ({member}): {err_msg}"
         pause_clock(state)
@@ -699,7 +698,6 @@ def _commit(session_id: str, state: dict[str, Any], pr: dict[str, Any], slot: di
         eng._validate_decision_and_review(state, member, speech_act["type"], None, speech_act.get("review"))
     except (ValueError, RuntimeError) as exc:
         policy = dict(result, ok=False, error_type="POLICY_VALIDATION_FAILED", error_message=str(exc))
-        _mark_native_stale(state, member, extracted_sid)
         return _fail(session_id, state, pr, slot, policy)
 
     entry_payload: dict[str, Any] = {
@@ -820,9 +818,6 @@ def _finalize(
                     members_out.append(_suppress(state, pr, slot, result))
                 else:
                     members_out.append(_fail(session_id, state, pr, slot, result))
-                    # Cancelled/suppressed mid-turn: the provider session may hold a partial turn.
-                    if result.get("spawned") is not False:
-                        _mark_native_stale(state, member, result.get("native_session_id") or slot.get("native_session_id"))
                 continue
             if result.get("ok"):
                 out = _commit(session_id, state, pr, slot, result)

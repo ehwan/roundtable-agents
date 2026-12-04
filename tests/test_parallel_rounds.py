@@ -265,6 +265,7 @@ class ParallelRoundTests(HermeticUnitTestCase):
             self.assertFalse(res["ok"])
             self.assertEqual((res["round_status"], res["missing"]), ("open", [first]))
             self.assertIn("--retry-round", res["retry_command"])
+            self.assertTrue(self.state(sid)["participants"][first]["needs_recovery"])
             self.assertEqual(self.run_round(sid, "new", retry=True)["error_type"], "BRIEFING_NOT_ALLOWED")
             retry = self.run_round(sid, retry=True)
         self.assertTrue(retry["ok"])
@@ -306,9 +307,44 @@ class ParallelRoundTests(HermeticUnitTestCase):
         self.assertIsNone(retry.call_args.kwargs["native_session_id"])
         self.assertEqual([e["speaker"] for e in self.participant_entries(sid)], [second, first])
 
+    def test_schema_rejection_retries_with_a_fresh_native_session(self) -> None:
+        sid = self.start()
+        preset = self.state(sid)
+        first, second = active_participants(preset)
+        preset["participants"][first]["native_session_id"] = "previous-session"
+        atomic_write_json(state_path(sid), preset)
+
+        def runner(**kw):
+            kw["on_spawn"](os.getpid())
+            if kw["participant"] == first:
+                self.assertEqual(kw["native_session_id"], "previous-session")
+                return {
+                    "ok": False, "spawned": True, "error_type": "SCHEMA_VALIDATION_FAILED",
+                    "error_message": "Invalid speech act", "elapsed_seconds": 0.1,
+                    "native_session_id": "schema-rejected-session", "usage": None,
+                }
+            return _ok(second, "Reply")
+
+        with mock.patch.object(parallel_rounds, "run_sub_cli", side_effect=runner):
+            result = self.run_round(sid, "Brief")
+        rejected = next(member for member in result["members"] if member["participant"] == first)
+        self.assertEqual(rejected["error_type"], "SCHEMA_VALIDATION_FAILED")
+        participant = self.state(sid)["participants"][first]
+        self.assertEqual(participant["native_session_id"], "schema-rejected-session")
+        self.assertTrue(participant["needs_recovery"])
+
+        with mock.patch.object(parallel_rounds, "run_sub_cli", return_value=_ok(first, "Fixed")) as retry:
+            self.assertTrue(self.run_round(sid, retry=True)["ok"])
+        retry.assert_called_once()
+        self.assertEqual(retry.call_args.kwargs["participant"], first)
+        self.assertIsNone(retry.call_args.kwargs["native_session_id"])
+
     def test_unlaunched_failure_is_refunded_and_pauses(self) -> None:
         sid = self.start()
-        first, _ = active_participants(self.state(sid))
+        preset = self.state(sid)
+        first, _ = active_participants(preset)
+        preset["participants"][first]["native_session_id"] = "previous-session"
+        atomic_write_json(state_path(sid), preset)
 
         def runner(**kw):
             if kw["participant"] == first:
@@ -322,6 +358,8 @@ class ParallelRoundTests(HermeticUnitTestCase):
         state = self.state(sid)
         self.assertEqual(state["usage"]["participants"][first]["attempts"], 0)
         self.assertEqual(state["usage"]["total_calls_attempted"], 1)
+        self.assertEqual(state["participants"][first]["native_session_id"], "previous-session")
+        self.assertFalse(state["participants"][first]["needs_recovery"])
         self.assertEqual(state["status"], "paused")
         self.assertEqual(res["missing"], [first])
 

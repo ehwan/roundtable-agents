@@ -15,6 +15,7 @@ from roundtable_rt.approval_policy import AUTHORIZATION_SOURCE  # noqa: E402
 from roundtable_rt.cli import main as cli_main  # noqa: E402
 from roundtable_rt.constants import PREAPPROVAL_STATE_SCHEMA_VERSION  # noqa: E402
 from roundtable_rt.engine import (  # noqa: E402
+    add_knowledge,
     get_status,
     init_session,
     invoke_participant,
@@ -22,9 +23,13 @@ from roundtable_rt.engine import (  # noqa: E402
     pause_session,
     record_decision,
     record_entry,
+    recover_session,
+    replace_participant_session,
+    resume_session,
     snapshot_action,
     step_session,
     transition_phase,
+    update_summary,
 )
 from roundtable_rt.engine_state import _load_state, _save_state  # noqa: E402
 from roundtable_rt.storage import read_transcript, state_path, validate_state_schema  # noqa: E402
@@ -314,6 +319,60 @@ class ImplementPreapprovalTests(_Base):
         self.assertEqual(step_session(sid)["next_turn"]["next_speaker"], "claude")
         self.assertTrue(invoke_participant(sid, "claude", "implementer", mode="write", dry_run=True)["ok"])
 
+    def test_user_input_during_write_is_held_until_snapshot_is_adopted(self) -> None:
+        sid = self.start_auto()
+        dseq = self.decide(sid)
+        transition_phase(sid, "implement", reason="ok", use_preapproval=True, decision_ref=dseq)
+        before = _load_state(sid)["implementation"]["last_known_snapshot"]["snapshot_id"]
+        user_input = (sid, "user", "user", "USER_INPUT", "Hold", "Review the plan")
+
+        def runner(**kwargs):
+            self.assertIsNone(_load_state(sid)["active_call"]["pid"])
+            reserved_state = self.state_bytes(sid)
+            transcript = read_transcript(sid)
+            commands = (
+                ("record", lambda: record_entry(*user_input)),
+                ("override-limit", lambda: override_limit(sid, "max_total_calls", 40, "More calls", True)),
+                ("override-limit --use-preapproval", lambda: override_limit(
+                    sid, "max_total_calls", 40, "More calls", False, use_preapproval=True,
+                )),
+                ("knowledge", lambda: add_knowledge(sid, "A verified fact")),
+                ("summary", lambda: update_summary(sid, "Work in progress")),
+                ("replace-session", lambda: replace_participant_session(sid, "claude", "Thread lost")),
+                ("snapshot --kind baseline", lambda: snapshot_action(sid, "baseline")),
+            )
+            for command, run in commands:
+                with self.subTest(command=command), self.assertRaisesRegex(RuntimeError, "^CALL_IN_PROGRESS:"):
+                    run()
+            with mock.patch("roundtable_rt.engine.repair_transcript_tail") as repair:
+                self.assertTrue(recover_session(sid)["in_progress"])
+                self.assertTrue(resume_session(sid)["in_progress"])
+                repair.assert_not_called()
+            self.assertEqual(snapshot_action(sid, "check")["snapshot"]["snapshot_id"], before)
+            self.assertEqual(self.state_bytes(sid), reserved_state)
+            self.assertEqual(read_transcript(sid), transcript)
+            (self.repo / "src/app.py").write_text("x = 2\n", encoding="utf-8")
+            return {
+                "ok": True, "spawned": True, "elapsed_seconds": 0.1,
+                "speech_act": {
+                    "type": "PROPOSE", "summary": "Updated app", "content": "Edited src/app.py",
+                    "target": None, "reply_to": None, "evidence": [], "block_reason": None,
+                    "unblock_condition": None, "requested_action": None, "knowledge_updates": [], "review": None,
+                },
+            }
+
+        with mock.patch("roundtable_rt.engine.run_sub_cli", side_effect=runner):
+            result = invoke_participant(sid, "claude", "implementer", mode="write")
+        self.assertTrue(result["ok"])
+        self.assertNotEqual(_load_state(sid)["implementation"]["last_known_snapshot"]["snapshot_id"], before)
+
+        record_entry(*user_input)
+        with self.assertRaisesRegex(RuntimeError, "PENDING_USER_INPUT"):
+            invoke_participant(sid, "claude", "implementer", mode="write", dry_run=True)
+        approval = record_entry(sid, "user", "user", "USER_INPUT", "Proceed", "Approve this decision")["entry"]
+        transition_phase(sid, "implement", user_approved=True, approval_ref=approval["seq"])
+        self.assertTrue(invoke_participant(sid, "claude", "implementer", mode="write", dry_run=True)["ok"])
+
     def test_pending_directive_holds_older_preapprovals_without_a_stored_approval_seq(self) -> None:
         sid = self.start_auto()
         dseq = self.decide(sid)
@@ -492,6 +551,20 @@ class BudgetPreapprovalTests(_Base):
         self.assertEqual(res["entry"]["speaker"], "user")
         self.assertEqual(res["override"]["authorization_source"], "user_approved")
         self.assertEqual(_load_state(sid)["status"], "active")
+
+    def test_manual_override_preserves_session_tamper_pause(self) -> None:
+        sid = self.start()
+        halt = "SESSION_STATE_TAMPERED: transcript.jsonl modified unexpectedly during write turn"
+        self.exhaust_calls(sid, 36, halt)
+
+        result = override_limit(sid, "max_total_calls", 40, "Increase budget without resuming", True)
+
+        self.assertEqual(result["limits"]["max_total_calls"], 40)
+        self.assertEqual(result["entry"]["type"], "BUDGET_OVERRIDE")
+        state = _load_state(sid)
+        self.assertEqual(state["status"], "paused")
+        self.assertEqual(state["halt_reason"], halt)
+        self.assertIsNone(state["usage"]["clock_running_since"])
 
 
 class CliPreapprovalTests(_Base):

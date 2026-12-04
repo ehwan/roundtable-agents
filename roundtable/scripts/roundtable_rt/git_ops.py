@@ -568,28 +568,13 @@ def detect_drift(expected: dict[str, Any], current: dict[str, Any]) -> dict[str,
     }
 
 
-def scope_changed_files(repo_root: str, expected: dict[str, Any], current: dict[str, Any]) -> list[str]:
-    """Include committed paths when comparing snapshots for implementation scope."""
+def scope_changed_files(expected: dict[str, Any], current: dict[str, Any]) -> list[str]:
+    """Report changed paths and flag any HEAD movement during implementation."""
     paths = detect_drift(expected, current)["changed_files"]
-    from_head, to_head = expected.get("head"), current.get("head")
-    if not (expected.get("is_git") and current.get("is_git")) or from_head == to_head:
-        return paths
-
-    if from_head is None or to_head is None:
-        # Git recognizes the empty tree by its object ID, even in a freshly initialized repository.
-        object_format = "sha256" if len(from_head or to_head) == 64 else "sha1"
-        empty_tree = hashlib.new(object_format, b"tree 0\0", usedforsecurity=False).hexdigest()
-        from_head, to_head = from_head or empty_tree, to_head or empty_tree
-
-    try:
-        diff = _run_git(repo_root, [
-            "diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", from_head, to_head, "--",
-        ], check=True)
-    except (OSError, GitUnavailableError, subprocess.CalledProcessError):
+    if expected.get("is_git") and current.get("is_git") and expected.get("head") != current.get("head"):
         # A leading slash makes this diagnostic fail every scope rule, including wildcards.
-        return [*paths, "/<HEAD moved: committed changes unverifiable>"]
-    committed = {path.decode("utf-8", errors="surrogateescape") for path in diff.stdout.split(b"\x00") if path}
-    return sorted(committed.union(paths))
+        paths.append("/<HEAD moved during implementation: commits are not allowed>")
+    return paths
 
 
 def _read_pre_impl_content(session_id: str, repo_root: str, rel: str, pre_impl_snap: dict[str, Any]) -> bytes | None:

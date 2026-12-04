@@ -964,6 +964,16 @@ def _require_settled_parallel_batch(state: dict[str, Any]) -> None:
         require_settled_batch(state)
 
 
+def _require_no_active_write_call(state: dict[str, Any]) -> None:
+    """Protect write-turn integrity from host mutations until finalization."""
+    call = state.get("active_call") or {}
+    if call.get("mode") == "write":
+        raise RuntimeError(
+            f"CALL_IN_PROGRESS: write invocation {call.get('invocation_id')} is active; "
+            "hold any input and retry after the call returns"
+        )
+
+
 def _end_blind_rounds(rounds: dict[str, Any], reason: str) -> None:
     rounds.update(active=False, current_round=0, ended_reason=reason)
 
@@ -1274,6 +1284,7 @@ def record_entry(
     with session_lock(session_id):
         state = _load_state(session_id)
         _require_settled_parallel_batch(state)
+        _require_no_active_write_call(state)
         active = active_participants(state)
         if speaker not in ("user", "system", MODERATOR_SPEAKER, HOST_SPEAKER):
             require_participant(speaker, active, "speaker")
@@ -1312,6 +1323,7 @@ def unblock_issue(session_id: str, block_seq: int, by: str = MODERATOR_SPEAKER, 
     with session_lock(session_id):
         state = _load_state(session_id)
         _require_settled_parallel_batch(state)
+        _require_no_active_write_call(state)
         if by != "user" and not is_moderator_speaker(by):
             require_participant(by, active_participants(state), "unblock actor")
         actor = MODERATOR_SPEAKER if by == HOST_SPEAKER else by
@@ -1358,6 +1370,7 @@ def moderator_check(
     with session_lock(session_id):
         state = _load_state(session_id)
         _require_settled_parallel_batch(state)
+        _require_no_active_write_call(state)
         usage = state["usage"]
         limits = state["limits"]
 
@@ -1432,8 +1445,7 @@ def record_decision(
     with session_lock(session_id):
         state = _load_state(session_id)
         _require_settled_parallel_batch(state)
-        if state.get("approval_policy") and (state.get("active_call") or {}).get("mode") == "write":
-            raise RuntimeError("CALL_IN_PROGRESS: finish the write invocation before replacing its decision")
+        _require_no_active_write_call(state)
         # A new DECISION abandons the current review cycle; only allow it once that cycle ended in
         # REDESIGN (or had no submissions), unless the user explicitly approves the override.
         if review_cycle_is_current(state) and _cycle_has_submissions(state) and not user_approved:
@@ -1599,6 +1611,7 @@ def run_test_command(
     with session_lock(session_id):
         state = _load_state(session_id)
         _require_settled_parallel_batch(state)
+        _require_no_active_write_call(state)
         ac = state.get("active_call")
         if ac and (is_pid_alive(ac.get("pid")) or is_pid_alive(ac.get("host_pid"))):
             raise RuntimeError("CALL_IN_PROGRESS: cannot run tests while an invocation is active")
@@ -1709,6 +1722,7 @@ def record_test_result(
     with session_lock(session_id):
         state = _load_state(session_id)
         _require_settled_parallel_batch(state)
+        _require_no_active_write_call(state)
         snap = capture_git_snapshot(work_root(state))
         test_rec = {
             "command": command,
@@ -1757,6 +1771,7 @@ def record_review(
     with session_lock(session_id):
         state = _load_state(session_id)
         _require_settled_parallel_batch(state)
+        _require_no_active_write_call(state)
         require_participant(reviewer, active_participants(state), "reviewer")
         current_snap = capture_git_snapshot(work_root(state))
         review_obj = redact_secrets_deep(
@@ -2033,7 +2048,7 @@ def transition_phase(
             pre_impl = state["implementation"].get("pre_impl_snapshot")
             allowed = (state.get("implementation") or {}).get("allowed_paths") or []
             if pre_impl and allowed and not allow_drift_override:
-                violations = check_allowed_paths(scope_changed_files(active_root, pre_impl, snap), allowed)
+                violations = check_allowed_paths(scope_changed_files(pre_impl, snap), allowed)
                 if violations:
                     if state.get("writer"):
                         release_worktree_write_lock(active_root, session_id)
@@ -2132,7 +2147,7 @@ def transition_phase(
                 pre_impl = (state.get("implementation") or {}).get("pre_impl_snapshot")
                 allowed = (state.get("implementation") or {}).get("allowed_paths") or []
                 if pre_impl and allowed and not allow_drift_override:
-                    violations = check_allowed_paths(scope_changed_files(active_root, pre_impl, cur_snap), allowed)
+                    violations = check_allowed_paths(scope_changed_files(pre_impl, cur_snap), allowed)
                     if violations:
                         state["status"] = "paused"
                         state["halt_reason"] = (
@@ -2271,8 +2286,18 @@ def _apply_delivered_cursors(participant: dict[str, Any], delivery: dict[str, An
 def recover_session(session_id: str) -> dict[str, Any]:
     """Repair torn JSONL tail, reconcile interrupted active_call without duplicate commit/count, check drift (A07, A14)."""
     with session_lock(session_id):
-        repair_info = repair_transcript_tail(session_id)
         state = _load_state(session_id)
+        ac = state.get("active_call")
+        if ac and ac.get("mode") == "write" and (is_pid_alive(ac.get("pid")) or is_pid_alive(ac.get("host_pid"))):
+            return {
+                "session_id": session_id,
+                "in_progress": True,
+                "active_call": ac,
+                "actions": [],
+                "message": f"Write invocation {ac.get('invocation_id')} is active; wait before recovering",
+            }
+
+        repair_info = repair_transcript_tail(session_id)
         transcript = read_transcript(session_id)
         actions: list[str] = []
 
@@ -2458,6 +2483,7 @@ def resume_session(
 
     with session_lock(session_id):
         state = _load_state(session_id)
+        _require_no_active_write_call(state)
         bound_host = session_host(state)
         existing = state.get("host_conversation_id") or state.get("agy_conversation_id")
         conversation_id = host_conversation_id or existing
@@ -2503,6 +2529,7 @@ def replace_participant_session(session_id: str, participant: str, reason: str) 
     """Mark a participant's native CLI session for clean replacement using session summary + delta (A08)."""
     with session_lock(session_id):
         state = _load_state(session_id)
+        _require_no_active_write_call(state)
         _validate_sub_cli(state, participant, "replace", active=False)
         p = state["participants"][participant]
         old_sid = p.get("native_session_id")
@@ -2569,6 +2596,7 @@ def override_limit(
         return _override_limit_preapproved(session_id, limit_name, int(new_value), reason)
     with session_lock(session_id):
         state = _load_state(session_id)
+        _require_no_active_write_call(state)
         old_val = state["limits"][limit_name]
         state["limits"][limit_name] = int(new_value)
         rec = {
@@ -2580,8 +2608,8 @@ def override_limit(
             "authorization_source": "user_approved",
         }
         state.setdefault("limit_overrides", []).append(rec)
-        # Clear halt_reason if user just raised a limit and wants to resume
-        if state.get("status") == "paused" and state.get("halt_reason"):
+        halt = state.get("halt_reason") or ""
+        if state.get("status") == "paused" and halt and not halt.startswith("SESSION_STATE_TAMPERED"):
             state["status"] = "active"
             state["halt_reason"] = None
             resume_clock(state)
@@ -2605,6 +2633,7 @@ def _override_limit_preapproved(session_id: str, limit_name: str, new_value: int
     """Extend an exhausted total time/call budget within the init-selected cap (rechecked under lock)."""
     with session_lock(session_id):
         state = _load_state(session_id)
+        _require_no_active_write_call(state)
         now_ts = time.time()
         check = extension_preapproval(state, limit_name, new_value, now_ts=now_ts)
         if not check["eligible"]:
@@ -2676,6 +2705,7 @@ def _override_limit_preapproved(session_id: str, limit_name: str, new_value: int
 def update_summary(session_id: str, content: str, watermark_seq: int | None = None) -> dict[str, Any]:
     with session_lock(session_id):
         state = _load_state(session_id)
+        _require_no_active_write_call(state)
         if blind_discussion_state(state) is not None:
             raise RuntimeError("SUMMARY_FORBIDDEN_DURING_BLIND_ROUND: wait until blind discussion ends")
         wm = int(watermark_seq) if watermark_seq is not None else int(state["last_seq"])
@@ -2690,6 +2720,7 @@ def update_summary(session_id: str, content: str, watermark_seq: int | None = No
 def add_knowledge(session_id: str, fact: str, source: str = "host") -> dict[str, Any]:
     with session_lock(session_id):
         state = _load_state(session_id)
+        _require_no_active_write_call(state)
         rounds = blind_discussion_state(state)
         after_seq = None
         if rounds is not None:
@@ -2713,6 +2744,8 @@ def add_knowledge(session_id: str, fact: str, source: str = "host") -> dict[str,
 def snapshot_action(session_id: str, kind: str = "check") -> dict[str, Any]:
     with session_lock(session_id):
         state = _load_state(session_id)
+        if kind in ("baseline", "pre_impl", "post_impl", "review_target"):
+            _require_no_active_write_call(state)
         active_root = work_root(state)
         snap = capture_git_snapshot(active_root)
         last_known = (state.get("implementation") or {}).get("last_known_snapshot")
@@ -2742,7 +2775,7 @@ def snapshot_action(session_id: str, kind: str = "check") -> dict[str, Any]:
             allowed = (state.get("implementation") or {}).get("allowed_paths") or []
             violations: list[str] = []
             if pre_impl and allowed:
-                violations = check_allowed_paths(scope_changed_files(active_root, pre_impl, snap), allowed)
+                violations = check_allowed_paths(scope_changed_files(pre_impl, snap), allowed)
             if violations:
                 state["status"] = "paused"
                 state["halt_reason"] = (
@@ -2779,7 +2812,7 @@ def snapshot_action(session_id: str, kind: str = "check") -> dict[str, Any]:
             allowed = (state.get("implementation") or {}).get("allowed_paths") or []
             violations = []
             if pre_impl and allowed:
-                violations = check_allowed_paths(scope_changed_files(active_root, pre_impl, snap), allowed)
+                violations = check_allowed_paths(scope_changed_files(pre_impl, snap), allowed)
             if violations:
                 state["status"] = "paused"
                 state["halt_reason"] = (
@@ -3327,7 +3360,7 @@ def invoke_participant(
                 if mode == "write" and pre_turn_snapshot is not None:
                     post_snap = capture_git_snapshot(active_root)
                     if eff_allowed_paths:
-                        changed = scope_changed_files(active_root, pre_turn_snapshot, post_snap)
+                        changed = scope_changed_files(pre_turn_snapshot, post_snap)
                         path_violations = check_allowed_paths(changed, eff_allowed_paths)
                     # Only advance last_known_snapshot if write stayed within allowed_paths!
                     if not path_violations:
@@ -3534,7 +3567,7 @@ def invoke_participant(
                 if cur_snap["snapshot_id"] != pre_turn_snapshot["snapshot_id"]:
                     fail_violations = []
                     if eff_allowed_paths:
-                        changed = scope_changed_files(active_root, pre_turn_snapshot, cur_snap)
+                        changed = scope_changed_files(pre_turn_snapshot, cur_snap)
                         fail_violations = check_allowed_paths(changed, eff_allowed_paths)
                     viol_suffix = f"; ALLOWED_PATHS_VIOLATION: {', '.join(fail_violations)}" if fail_violations else ""
                     state["status"] = "paused"
@@ -3648,6 +3681,7 @@ def degrade_participant(
     with session_lock(session_id):
         state = _load_state(session_id)
         _require_settled_parallel_batch(state)
+        _require_no_active_write_call(state)
         _validate_sub_cli(state, participant, "degrade", active=False)
         if state["participants"][participant].get("degraded"):
             raise RuntimeError(f"ALREADY_DEGRADED: {participant} is already degraded")
@@ -3705,6 +3739,7 @@ def restore_participant(
     with session_lock(session_id):
         state = _load_state(session_id)
         _require_settled_parallel_batch(state)
+        _require_no_active_write_call(state)
         _validate_sub_cli(state, participant, "restore", active=False)
         if not state["participants"][participant].get("degraded"):
             raise RuntimeError(f"NOT_DEGRADED: {participant} is not degraded")
