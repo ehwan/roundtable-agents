@@ -115,6 +115,9 @@ class RoundtableSkillContractTests(unittest.TestCase):
             "roundtable recover <ID>",
             "--watch",
             "REQUEST_TOOL",
+            "--parallel-round --briefing-file <PATH>",
+            "--parallel-round --retry-round",
+            "parallel_round.round_status",
         ):
             with self.subTest(section="discussion", token=token):
                 self.assertIn(token, discussion)

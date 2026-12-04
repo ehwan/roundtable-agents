@@ -440,6 +440,16 @@ def main(argv: list[str] | None = None) -> int:
     p_stp.add_argument("session_id")
     p_stp.add_argument("--execute", action="store_true")
     _add_text_arg(p_stp, "--task", default="")
+    p_stp.add_argument(
+        "--parallel-round", action="store_true",
+        help="Opt in: run one read-only discussion round for every active participant concurrently "
+             "from one shared briefing (requires --execute; promotes the session to state schema v4)",
+    )
+    _add_text_arg(p_stp, "--briefing", default=None)
+    p_stp.add_argument(
+        "--retry-round", action="store_true",
+        help="With --parallel-round: rerun only the missing members of the open round with its frozen briefing",
+    )
 
     # record-review
     p_rev = sub.add_parser("record-review", help="Record independent review verdict bound to snapshot")
@@ -584,14 +594,25 @@ def main(argv: list[str] | None = None) -> int:
     p_self_rb.add_argument("--json", dest="as_json", action="store_true")
 
     args = parser.parse_args(argv)
-    try:
-        _resolve_text_file_args(args)
-    except (OSError, ValueError) as exc:
-        parser.error(str(exc))
+    # `step` and `next-turn` render transcript-derived summaries and queue text that a sub-CLI must not
+    # see outside its frozen prompt (e.g. same-round peers of an open parallel round). Check the
+    # guard before any --*-file argument is read.
+    host_only_violation = (
+        args.cmd in ("status", "view", "export", "config", "install", "self", "verify", "step", "next-turn")
+        and os.environ.get("ROUNDTABLE_SUBCLI") == "1"
+    )
+    if not host_only_violation:
+        try:
+            _resolve_text_file_args(args)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
 
     try:
-        if args.cmd in ("status", "view", "export", "config", "install", "self", "verify") and os.environ.get("ROUNDTABLE_SUBCLI") == "1":
-            raise RuntimeError("HOST_ONLY: session viewers, exports, config, and runtime management commands are for the host and user")
+        if host_only_violation:
+            raise RuntimeError(
+                "HOST_ONLY: session viewers, step/next-turn, exports, config, and runtime management commands "
+                "are for the host and user"
+            )
 
         if args.cmd == "init":
             excerpt = args.excerpt
@@ -834,8 +855,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "step":
-            res = step_session(args.session_id, execute=args.execute, task=args.task)
+            res = step_session(
+                args.session_id, execute=args.execute, task=args.task,
+                parallel_round=args.parallel_round, briefing=args.briefing, retry_round=args.retry_round,
+            )
             _print_json(res)
+            if args.parallel_round:
+                round_res = res.get("parallel_round") or {}
+                if round_res.get("rejected"):
+                    return 1
+                return 0 if round_res.get("ok") else 2
             if res.get("executed") and not (res.get("invocation") or {}).get("ok"):
                 return 2
             return 0
@@ -1145,6 +1174,7 @@ def main(argv: list[str] | None = None) -> int:
                 "speech_act_schema": SPEECH_ACT_SCHEMA_VERSION,
                 "features": [
                     "sequential-blind-rounds",
+                    "parallel-discussion-rounds",
                     "thin-skill",
                     "immutable-zipapp",
                     "capabilities-v1",

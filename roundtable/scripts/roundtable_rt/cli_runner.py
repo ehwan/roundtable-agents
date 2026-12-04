@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import queue
 import re
 import selectors
@@ -646,6 +647,49 @@ def parse_agy_output(stdout: str) -> dict[str, Any]:
     return AGY_ADAPTER.parse_output(stdout, ParseContext())
 
 
+# POSIX launch gate (parallel rounds): the contained process-group leader is this isolated Python
+# stub. It blocks on a one-shot inherited pipe until the host has durably registered its PID, then
+# execs the real CLI in place (same PID and process group). If the host dies first the pipe hits EOF
+# and the stub exits without ever starting the provider CLI.
+_LAUNCH_GATE_SOURCE = (
+    "import os, sys\n"
+    "fd = int(sys.argv[1])\n"
+    "try:\n"
+    "    go = os.read(fd, 1)\n"
+    "finally:\n"
+    "    os.close(fd)\n"
+    "if go != b'1':\n"
+    "    os._exit(75)\n"
+    "os.execv(sys.argv[2], sys.argv[2:])\n"
+)
+
+
+def _close_gate(holder: list[int | None], *, release: bool) -> None:
+    fd = holder[0]
+    if fd is None:
+        return
+    holder[0] = None
+    try:
+        if release:
+            os.write(fd, b"1")
+    finally:
+        os.close(fd)
+
+
+def _cancelled_result(participant: str, native_session_id: str | None, started: float) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "spawned": True,
+        "error_type": "CANCELLED",
+        "error_message": f"{participant} call cancelled by the host",
+        "returncode": -1,
+        "elapsed_seconds": round(time.monotonic() - started, 3),
+        "native_session_id": native_session_id,
+        "speech_act": None,
+        "usage": None,
+    }
+
+
 def run_sub_cli(
     participant: str,
     repo_root: str,
@@ -658,8 +702,19 @@ def run_sub_cli(
     on_spawn: Callable[[int], None] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     verified_binary: str | None = None,
+    cancel_event: threading.Event | None = None,
+    deadline_monotonic: float | None = None,
+    launch_gate: bool = False,
 ) -> dict[str, Any]:
-    """Execute Antigravity, Codex, or Claude CLI cleanly with timeout, process-group cleanup, and strict validation."""
+    """Execute Antigravity, Codex, or Claude CLI cleanly with timeout, process-group cleanup, and strict validation.
+
+    ``cancel_event`` (parallel rounds) lets another thread stop the call: an unspawned call returns
+    ``CANCELLED`` without launching; a running one has its contained process tree terminated.
+    ``deadline_monotonic`` (parallel rounds) is an absolute ``time.monotonic()`` bound re-applied after
+    binary resolution, spawn and ``on_spawn``: setup delays never extend provider execution past it.
+    ``launch_gate`` (POSIX, parallel rounds): the provider CLI is exec'd only after ``on_spawn`` returned
+    (its PID is durable) and the deadline check passed; Windows keeps its kill-on-close Job Object.
+    """
     def unavailable(message: str) -> dict[str, Any]:
         return {
             "ok": False,
@@ -687,9 +742,18 @@ def run_sub_cli(
     except (PermissionError, ValueError) as exc:
         return unavailable(redact_secrets(str(exc)))
 
+    if cancel_event is not None and cancel_event.is_set():
+        cancelled = unavailable(f"{participant} call cancelled before launch")
+        cancelled["error_type"] = "CANCELLED"
+        return cancelled
+
     tmp_last_msg: Path | None = None
     started = time.monotonic()
     stack = ExitStack()
+    watcher_stop = threading.Event()
+    cancel_fired = threading.Event()
+    gate_fd: list[int | None] = [None]  # Write end of the POSIX launch gate, if any.
+    watcher: threading.Thread | None = None
     try:
         schema_path: Path | None = None
         schema_text: str | None = None
@@ -718,29 +782,54 @@ def run_sub_cli(
             windows_sandbox=windows_sandbox,
         )
 
+        argv = prepare_argv(cmd, repo_root=cwd)
+        spawn_kwargs: dict[str, Any] = {}
+        gate_read: int | None = None
+        if launch_gate and not IS_WINDOWS:
+            gate_read, gate_fd[0] = os.pipe()  # Both ends non-inheritable; pass_fds shares only the read end.
+            argv = [sys.executable, "-I", "-S", "-c", _LAUNCH_GATE_SOURCE, str(gate_read), *argv]
+            spawn_kwargs["pass_fds"] = (gate_read,)
         try:
             proc = spawn_contained(
-                prepare_argv(cmd, repo_root=cwd),
+                argv,
                 cwd=cwd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,
+                **spawn_kwargs,
             )
         except ContainmentError as exc:
             # Never run a sub-CLI (especially a write turn) whose descendants could outlive a kill.
             return unavailable(f"Could not contain {participant} process tree: {redact_secrets(str(exc))}")
         except (OSError, ValueError) as exc:
             return unavailable(f"Could not start {participant}: {redact_secrets(str(exc))}")
+        finally:
+            if gate_read is not None:
+                os.close(gate_read)
         if on_spawn is not None:
             try:
                 on_spawn(proc.pid)
             except BaseException:
+                _close_gate(gate_fd, release=False)
                 kill_process_tree(proc)
                 proc.stdin.close()
                 proc.stdout.close()
                 proc.stderr.close()
                 raise
+
+        if cancel_event is not None:
+            def watch_cancel() -> None:
+                while not watcher_stop.wait(0.05):
+                    if cancel_event.is_set():
+                        cancel_fired.set()
+                        # Kill the owned process group / Job Object even if the launcher already
+                        # exited: descendants may still hold stdout open and stall the stream.
+                        kill_process_tree(proc)
+                        return
+
+            watcher = threading.Thread(target=watch_cancel, name=f"rt-cancel-{participant}", daemon=True)
+            watcher.start()
 
         root = Path(cwd).resolve()
 
@@ -755,13 +844,43 @@ def run_sub_cli(
                 for activity in _activity_events(participant, event, root):
                     on_event(activity)
 
+        stream_timeout: float = max(1, int(timeout_seconds))
+        if deadline_monotonic is not None:
+            left = deadline_monotonic - time.monotonic()
+            if left <= 0:
+                # The shared deadline passed during setup: never deliver the prompt.
+                _close_gate(gate_fd, release=False)
+                kill_process_tree(proc)
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+                release_process_job(proc)
+                return {
+                    "ok": False,
+                    "spawned": True,
+                    "error_type": "TIMEOUT",
+                    "error_message": f"{participant} reached the shared round deadline before the prompt was sent",
+                    "returncode": -1,
+                    "elapsed_seconds": round(time.monotonic() - started, 3),
+                    "native_session_id": native_session_id,
+                    "speech_act": None,
+                    "usage": None,
+                }
+            stream_timeout = min(stream_timeout, left)
+
+        # PID is registered and the deadline holds: let the gated leader exec the provider CLI.
+        _close_gate(gate_fd, release=True)
         stdin_payload = adapter.encode_stdin(prompt_text)
         try:
             stdout_b, stderr_b = _stream_process(
-                proc, stdin_payload, max(1, int(timeout_seconds)),
+                proc, stdin_payload, stream_timeout,
                 emit_activity if on_event is not None else None,
             )
         except (subprocess.TimeoutExpired, _OutputLimitExceeded) as exc:
+            if cancel_fired.is_set():
+                return _cancelled_result(participant, native_session_id, started)
             timed_out = isinstance(exc, subprocess.TimeoutExpired)
             detail = (
                 f"{participant} call exceeded timeout ({timeout_seconds}s)"
@@ -789,6 +908,8 @@ def run_sub_cli(
                 "timeout_hint": timeout_hint,
             }
 
+        if cancel_fired.is_set():
+            return _cancelled_result(participant, native_session_id, started)
         elapsed = round(time.monotonic() - started, 3)
         stdout = stdout_b.decode("utf-8", errors="replace")
         stderr = stderr_b.decode("utf-8", errors="replace")
@@ -890,6 +1011,10 @@ def run_sub_cli(
             "warnings": runner_warnings,
         }
     finally:
+        _close_gate(gate_fd, release=False)  # Any unreleased gate exits without starting the CLI.
+        watcher_stop.set()
+        if watcher is not None:
+            watcher.join()
         stack.close()
         if tmp_last_msg is not None:
             try:

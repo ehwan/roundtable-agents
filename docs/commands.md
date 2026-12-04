@@ -768,6 +768,26 @@ When an active `full`-mode meeting has an unapproved `DECISION` (with an active 
 
 For recipe meetings in `discuss`, `closing_recommendation` reports wrap-up guidance; see [Recipe closing guidance](#recipe-closing-guidance). To check these boundaries on a real host, follow the [real-host smoke checklist](#real-host-smoke-checklist).
 
+#### Parallel discussion rounds (opt-in)
+
+```bash
+roundtable step RT-20261130-101012-a8c4 --execute --parallel-round --briefing-file round1.md
+roundtable step RT-20261130-101012-a8c4 --execute --parallel-round --retry-round
+```
+
+`--parallel-round` runs one read-only discussion round. Every active participant gets the same moderator briefing (`--briefing` or `--briefing-file`, `-` for stdin), and the calls run concurrently. One command runs one round. Between rounds, the host summarizes the committed replies into the next briefing. Sequential `step` stays the default.
+
+- **Gates.** A round starts only in an active `discuss` phase outside `review` mode. There must be no running or stale call, no unresolved `BLOCK`, no queued host or user action, and no pending approval, convergence, or stall turn. The first parallel round replaces a sequential blind opening only if that opening has not started. A rejected round returns `parallel_round.rejected: true` with an `error_type` (exit 1) before anything is reserved or launched. Examples: `BRIEFING_REQUIRED`, `BRIEFING_DOES_NOT_FIT`, `BATCH_EXCEEDS_BUDGET`, `MEETING_GATE`, `PENDING_HOST_ACTION`.
+- **Frozen view.** At reservation, the round freezes the briefing (after secret redaction) and the transcript and knowledge cutoffs. Every prompt must carry the whole briefing within `max_input_bytes`. Replies from the same round stay hidden until the round commits. Each participant keeps its own native session, model, effort, and cursors.
+- **Budget.** The round reserves every member's call and discussion budget at once, or nothing. Members share one per-call timeout bounded by the remaining meeting time.
+- **Commit.** After every member finishes, replies commit in roster order, not arrival order. Any entry recorded after the cutoff, such as `USER_INPUT` or a host action, discards all staged replies. A committed `BLOCK` discards the replies that would commit after it. Every launched call is counted once, discarded replies included, and their native sessions are marked for recovery. A call that never launched is refunded.
+- **Partial rounds.** When a member fails, its cursor stays where it was and the round stays `open`. `--retry-round` reruns only the missing members, using the same briefing and cutoffs. If anything was recorded after the cutoff, the retry is refused with `ROUND_STALE`, which closes the round. Starting a new round with a new briefing closes an open round as `superseded`.
+- **Exit codes.** 0 when every member commits, 2 for a partial or failed round, 1 for a rejected request.
+- **Leaving the round.** A real sequential `invoke` or `step --execute` closes an open round (`sequential_call`), even if that call fails, so `--retry-round` cannot reuse a native session that may have seen newer context. An unanswered user-addressed `QUESTION` blocks new rounds and retries until a `USER_INPUT --reply-to` answers it. A parallel reply consumes a queued request only if the request's full text reached the participant. That means either the reply's own prompt carried it, or an earlier round delivered it to the same native session (later rounds no longer repeat it in the delta). An eligible `reply_to` chooses which request is consumed. A truncated snippet or an omitted entry stays pending. A replaced or recovered native session does not inherit earlier deliveries.
+- **Crashes.** If a host dies mid-round, host commands that add transcript entries (such as `record`, `decide`, `degrade`, and `restore`) refuse with `RECOVERY_REQUIRED` until `roundtable recover <ID>` replays committed effects such as a `BLOCK`. Recovery refunds a slot only if no launch intent was saved. A slot that recorded intent but no PID is charged as an interrupted launch. On POSIX, each member starts as an isolated Python stub, which execs the provider CLI only after its PID is saved and the round deadline is confirmed. If the host dies first, the stub exits without starting the CLI. Recovery also waits while any process in a saved process group is still running, even after the group leader has exited. On Windows, the kill-on-close Job Object provides this containment.
+- **Isolation.** `step` and `next-turn` are host-only, like `status` and `view`, because their output can show same-round replies. The runtime does not sandbox the filesystem. A participant that can read the state directory can still read peer replies, so configure an external `storage.state_dir` that the participant sandbox cannot access.
+- **State.** The first reserved round permanently promotes the session to state schema v4. Older runtimes refuse v4 sessions instead of ignoring a batch. Ordinary sessions stay v3. While a round runs, `status` shows its slots, and phase changes, `invoke`, and tests are refused. Ctrl-C stops every member, discards their replies, and settles their charges. After a crash, `roundtable recover <ID>` reconciles each slot by invocation ID and never relaunches one.
+
 An inspection can include the following fields.
 
 ```json

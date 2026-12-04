@@ -723,7 +723,13 @@ def migrate_state_dict(
 ) -> tuple[dict[str, Any], bool]:
     """Apply pure vN -> vN+1 migrations up to ``target_version`` without mutating the input."""
     registry = STATE_MIGRATIONS if migrations is None else migrations
-    eff_target = MAX_STATE_SCHEMA_VERSION if target_version is None else target_version
+    if target_version is None:
+        # Default loads upgrade old states to the current persisted version only; opt-in newer
+        # versions (for example v4 parallel rounds) are kept as they are, never auto-promoted.
+        loaded = validate_state_schema(state, session_id=session_id, known_migrations=set(registry))
+        eff_target = max(loaded, CURRENT_STATE_SCHEMA_VERSION)
+    else:
+        eff_target = target_version
     version = validate_state_schema(
         state, session_id=session_id, max_version=eff_target, known_migrations=set(registry)
     )

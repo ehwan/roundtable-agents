@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Iterator
@@ -369,6 +370,56 @@ def _is_linux_zombie(pid: int) -> bool:
     return state in ("Z", "X", "x")
 
 
+def is_process_group_alive(pgid: int | None) -> bool:
+    """POSIX: probe (signal 0, never terminate) whether any member of a contained group still runs,
+    even after its leader exited. Windows containment is the kill-on-close Job Object instead, so
+    this returns False there and callers keep their PID check."""
+    if IS_WINDOWS or not pgid or pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # Someone exists in the group; Linux can still tell zombies apart below.
+    except OSError:
+        return False
+    # killpg(…, 0) also succeeds when only unreaped zombies remain (e.g. no reaping init in a
+    # container). On Linux, look for a member that is actually running; elsewhere, or when /proc
+    # gives no answer, stay conservative and report the group as alive.
+    members = _linux_group_member_states(pgid)
+    if members is None or not members:
+        return True
+    return any(state not in ("Z", "X", "x") for state in members)
+
+
+def _linux_group_member_states(pgid: int) -> list[str] | None:
+    """States of visible Linux processes in ``pgid`` (None when /proc cannot be scanned)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    states: list[str] = []
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "r", encoding="ascii", errors="replace") as handle:
+                text = handle.read(4096)
+        except OSError:
+            continue  # Exited while scanning, or hidden.
+        rparen = text.rfind(")")
+        if rparen < 0:
+            continue
+        fields = text[rparen + 1 :].split()
+        # Fields after "(comm)": state, ppid, pgrp, ...
+        if len(fields) >= 3 and fields[2].lstrip("-").isdigit() and int(fields[2]) == pgid:
+            states.append(fields[0])
+    return states
+
+
 def is_pid_alive(pid: int | None) -> bool:
     if not pid or pid <= 0:
         return False
@@ -482,14 +533,20 @@ def run_contained(args: list[str], *, timeout: float, **popen_kwargs: Any) -> su
     return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 
+_JOB_HANDLE_LOCK = threading.RLock()
+
+
 def release_process_job(proc: subprocess.Popen[Any]) -> None:
     """Close the child's Job Object; kill-on-close then reaps any descendants still running."""
     if not IS_WINDOWS:
         return
-    job = getattr(proc, _JOB_ATTR, None)
-    if job:
-        setattr(proc, _JOB_ATTR, None)
-        _kernel32.CloseHandle(job)
+    # A cancel watcher and the stream thread may tear down the same child concurrently: take and
+    # clear the handle atomically so it is closed exactly once.
+    with _JOB_HANDLE_LOCK:
+        job = getattr(proc, _JOB_ATTR, None)
+        if job:
+            setattr(proc, _JOB_ATTR, None)
+            _kernel32.CloseHandle(job)
 
 
 def _taskkill_tree(pid: int) -> None:
@@ -511,12 +568,13 @@ def _taskkill_tree(pid: int) -> None:
 def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
     """Terminate a child started with ``spawn_contained`` together with its descendants."""
     if IS_WINDOWS:
-        job = getattr(proc, _JOB_ATTR, None)
-        if job:
-            # Kills every process in the job, including descendants whose launcher already exited.
-            _kernel32.TerminateJobObject(job, 1)
-            release_process_job(proc)
-        elif proc.poll() is None:
+        with _JOB_HANDLE_LOCK:
+            job = getattr(proc, _JOB_ATTR, None)
+            if job:
+                # Kills every process in the job, including descendants whose launcher already exited.
+                _kernel32.TerminateJobObject(job, 1)
+                release_process_job(proc)
+        if not job and proc.poll() is None:
             _taskkill_tree(proc.pid)
             try:
                 proc.kill()

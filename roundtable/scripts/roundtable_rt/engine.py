@@ -496,6 +496,29 @@ def _enqueue_item(state: dict[str, Any], item: dict[str, Any]) -> None:
     queue.sort(key=lambda x: (int(x.get("priority", 99)), int(x.get("ref_seq", 0))))
 
 
+def _pop_queue_for_speaker_refs(
+    state: dict[str, Any], speaker: str, refs: set[int], prefer_ref: Any = None
+) -> None:
+    """Pop one queue item for ``speaker`` whose ref_seq is in ``refs``.
+
+    An explicit ``prefer_ref`` (the reply's ``reply_to``) wins when it is eligible and queued;
+    otherwise the first eligible item in queue order is consumed.
+    """
+    queue = state.get("queue") or []
+    candidates = [
+        idx for idx, item in enumerate(queue)
+        if item.get("speaker") == speaker and int(item.get("ref_seq") or 0) in refs
+    ]
+    if not candidates:
+        return
+    if isinstance(prefer_ref, int) and not isinstance(prefer_ref, bool) and prefer_ref in refs:
+        for idx in candidates:
+            if int(queue[idx].get("ref_seq") or 0) == prefer_ref:
+                queue.pop(idx)
+                return
+    queue.pop(candidates[0])
+
+
 def _pop_queue_for_speaker(state: dict[str, Any], speaker: str, max_ref_seq: int | None = None) -> None:
     queue = state.get("queue") or []
     for idx, item in enumerate(queue):
@@ -893,6 +916,14 @@ def _validate_decision_and_review(
             )
 
 
+def _require_settled_parallel_batch(state: dict[str, Any]) -> None:
+    """Refuse host appends while an interrupted parallel batch still awaits `recover` (see parallel_rounds)."""
+    if (state.get("active_call") or {}).get("kind") == "parallel_round":
+        from .parallel_rounds import require_settled_batch
+
+        require_settled_batch(state)
+
+
 def _end_blind_rounds(rounds: dict[str, Any], reason: str) -> None:
     rounds.update(active=False, current_round=0, ended_reason=reason)
 
@@ -987,7 +1018,16 @@ def _apply_speech_act_effects(
             else:
                 state["participants"][p]["consecutive_turns"] = 0
         max_ref_seq = int(rounds["round_barrier_seq"]) if rounds is not None else None
-        _pop_queue_for_speaker(state, speaker, max_ref_seq)
+        visible_seqs = meta.get("visible_seqs")
+        visible_upper = meta.get("visible_upper_seq")
+        if isinstance(visible_seqs, list):
+            # Parallel-round reply: it can only answer a request whose full text its prompt carried
+            # (a cursor watermark is not enough: an oversized entry advances it with only a snippet).
+            _pop_queue_for_speaker_refs(state, speaker, {int(s) for s in visible_seqs}, entry.get("reply_to"))
+        else:
+            if visible_upper is not None:
+                max_ref_seq = int(visible_upper) if max_ref_seq is None else min(max_ref_seq, int(visible_upper))
+            _pop_queue_for_speaker(state, speaker, max_ref_seq)
     elif speaker in (MODERATOR_SPEAKER, HOST_SPEAKER):
         if rounds is None:
             _pop_queue_for_speaker(state, MODERATOR_SPEAKER)
@@ -1191,6 +1231,7 @@ def record_entry(
 
     with session_lock(session_id):
         state = _load_state(session_id)
+        _require_settled_parallel_batch(state)
         active = active_participants(state)
         if speaker not in ("user", "system", MODERATOR_SPEAKER, HOST_SPEAKER):
             require_participant(speaker, active, "speaker")
@@ -1228,6 +1269,7 @@ def record_entry(
 def unblock_issue(session_id: str, block_seq: int, by: str = MODERATOR_SPEAKER, reason: str = "") -> dict[str, Any]:
     with session_lock(session_id):
         state = _load_state(session_id)
+        _require_settled_parallel_batch(state)
         if by != "user" and not is_moderator_speaker(by):
             require_participant(by, active_participants(state), "unblock actor")
         actor = MODERATOR_SPEAKER if by == HOST_SPEAKER else by
@@ -1273,6 +1315,7 @@ def moderator_check(
     """Record a moderator stall-detection checkpoint (Section 7.1 & A13)."""
     with session_lock(session_id):
         state = _load_state(session_id)
+        _require_settled_parallel_batch(state)
         usage = state["usage"]
         limits = state["limits"]
 
@@ -1346,6 +1389,7 @@ def record_decision(
 ) -> dict[str, Any]:
     with session_lock(session_id):
         state = _load_state(session_id)
+        _require_settled_parallel_batch(state)
         # A new DECISION abandons the current review cycle; only allow it once that cycle ended in
         # REDESIGN (or had no submissions), unless the user explicitly approves the override.
         if review_cycle_is_current(state) and _cycle_has_submissions(state) and not user_approved:
@@ -1506,6 +1550,7 @@ def run_test_command(
 
     with session_lock(session_id):
         state = _load_state(session_id)
+        _require_settled_parallel_batch(state)
         ac = state.get("active_call")
         if ac and (is_pid_alive(ac.get("pid")) or is_pid_alive(ac.get("host_pid"))):
             raise RuntimeError("CALL_IN_PROGRESS: cannot run tests while an invocation is active")
@@ -1615,6 +1660,7 @@ def record_test_result(
         raise ValueError("Test status must be one of: pass, fail, not_run")
     with session_lock(session_id):
         state = _load_state(session_id)
+        _require_settled_parallel_batch(state)
         snap = capture_git_snapshot(work_root(state))
         test_rec = {
             "command": command,
@@ -1662,6 +1708,7 @@ def record_review(
 
     with session_lock(session_id):
         state = _load_state(session_id)
+        _require_settled_parallel_batch(state)
         require_participant(reviewer, active_participants(state), "reviewer")
         current_snap = capture_git_snapshot(work_root(state))
         review_obj = redact_secrets_deep(
@@ -2141,6 +2188,20 @@ def recover_session(session_id: str) -> dict[str, Any]:
             actions.append(f"Replayed unapplied speech-act effects idempotently for seq(s): {replayed_seqs}")
 
         ac = state.get("active_call")
+        if ac and ac.get("kind") == "parallel_round":
+            from .parallel_rounds import reconcile_batch
+
+            batch_res = reconcile_batch(session_id, state, transcript)
+            if batch_res["in_progress"]:
+                return {
+                    "session_id": session_id,
+                    "in_progress": True,
+                    "active_call": ac,
+                    "actions": actions,
+                    "message": batch_res["message"],
+                }
+            actions.extend(batch_res["actions"])
+            ac = None
         if ac:
             pid = ac.get("pid")
             host_pid = ac.get("host_pid")
@@ -2864,6 +2925,11 @@ def invoke_participant(
                 }
 
             inv_id = f"inv-{uuid.uuid4().hex[:12]}"
+            # A real sequential call may deliver post-cutoff context into a missing member's native
+            # session even if it then fails: the open parallel round can no longer be retried.
+            open_round = state.get("parallel_round")
+            if isinstance(open_round, dict) and open_round.get("status") == "open":
+                open_round.update(status="closed", closed_reason="sequential_call")
             reserved_in_discussion = state["phase"] == "discuss"
             state["usage"]["total_calls_attempted"] += 1
             if reserved_in_discussion:
@@ -3377,6 +3443,7 @@ def degrade_participant(
         )
     with session_lock(session_id):
         state = _load_state(session_id)
+        _require_settled_parallel_batch(state)
         _validate_sub_cli(state, participant, "degrade", active=False)
         if state["participants"][participant].get("degraded"):
             raise RuntimeError(f"ALREADY_DEGRADED: {participant} is already degraded")
@@ -3433,6 +3500,7 @@ def restore_participant(
     """Re-enable a previously degraded sub-CLI participant."""
     with session_lock(session_id):
         state = _load_state(session_id)
+        _require_settled_parallel_batch(state)
         _validate_sub_cli(state, participant, "restore", active=False)
         if not state["participants"][participant].get("degraded"):
             raise RuntimeError(f"NOT_DEGRADED: {participant} is not degraded")
@@ -3463,8 +3531,39 @@ def step_session(
     session_id: str,
     execute: bool = False,
     task: str = "",
+    parallel_round: bool = False,
+    briefing: str | None = None,
+    retry_round: bool = False,
 ) -> dict[str, Any]:
-    """Inspect the next turn or run it and suggest what to do with the resulting state."""
+    """Inspect the next turn or run it and suggest what to do with the resulting state.
+
+    ``parallel_round=True`` (opt-in, requires ``execute``) runs one parallel read-only discussion round
+    from ``briefing`` (or reruns missing members with ``retry_round``); the result is under
+    ``parallel_round`` and the single-turn fields keep their sequential meaning.
+    """
+    if (briefing is not None or retry_round) and not parallel_round:
+        raise ValueError("--briefing and --retry-round require --parallel-round")
+    if parallel_round:
+        if not execute:
+            raise ValueError("--parallel-round requires --execute")
+        from .parallel_rounds import run_parallel_round
+
+        round_res = run_parallel_round(session_id, briefing=briefing, retry_round=retry_round, task=task)
+        st = get_status(session_id)
+        return {
+            "session_id": session_id,
+            "phase": st["phase"],
+            "status": st["status"],
+            "next_turn": st["next_turn"] or {},
+            "awaiting_user_approval": bool(st.get("awaiting_user_approval", False)),
+            "suggested_command": _suggest_command(session_id, st),
+            "executed": bool(round_res.get("launched")),
+            "executed_turn": None,
+            "invocation": None,
+            "parallel_round": round_res,
+            "closing_recommendation": None,
+            "status_summary": st["formatted"],
+        }
     st = get_status(session_id)
     executed_turn = _step_sub_cli_turn(st) if execute else None
     invocation_res = None
@@ -3516,4 +3615,8 @@ def get_status(session_id: str) -> dict[str, Any]:
             "closed": agg["closed"],
         }
     status["awaiting_user_approval"] = _awaiting_implementation_approval(state)
+    if state.get("parallel_round"):
+        from .parallel_rounds import parallel_round_status
+
+        status["parallel_round"] = parallel_round_status(state)
     return status

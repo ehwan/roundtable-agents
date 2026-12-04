@@ -53,7 +53,7 @@ def validate_state_schema(
 def migrate_state(
     state: dict[str, Any],
     *,
-    target_version: int = MAX_STATE_SCHEMA_VERSION,
+    target_version: int | None = None,
     migrations: dict[int, Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Apply pure vN -> vN+1 migrations up to ``target_version`` without mutating the input."""
@@ -64,7 +64,7 @@ def migrate_state_if_needed(
     session_id: str,
     state: dict[str, Any],
     *,
-    target_version: int = MAX_STATE_SCHEMA_VERSION,
+    target_version: int | None = None,
     migrations: dict[int, Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Upgrade an older session state under caller's session lock, writing a backup first."""

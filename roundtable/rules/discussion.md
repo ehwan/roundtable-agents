@@ -21,6 +21,14 @@
 - Questions, challenges, interrupts, and tool requests from the current round wait until its submissions are visible. Participant-directed requests can be handled in the next round when visible. The host and moderator handle their deferred requests after blind discussion.
 - The prompt prohibits reading `.roundtable-tmp/`. To isolate meeting files from a workspace-scoped participant, configure an external `storage.state_dir` inaccessible to the participant sandbox.
 
+## Parallel Discussion Rounds (opt-in)
+
+- `roundtable step <ID> --execute --parallel-round --briefing-file <PATH>` runs one read-only discussion round. Every active participant runs at the same time and receives the same moderator briefing, which is never truncated. Between rounds, the moderator writes the next briefing from the committed replies. Sequential `step` stays the default.
+- The runtime freezes the briefing and the transcript and knowledge cutoffs when it reserves the round. Recovery prompts in a round never read `summary.md`, `decision.md`, or `knowledge.md`. Same-round replies stay hidden until they commit. The round reserves every member's budget or none of it, and all members share one absolute deadline. A round that cannot fit is rejected before anything is launched.
+- Replies commit in roster order. Any entry recorded after the cutoff, such as `USER_INPUT` or a host action, discards all staged replies. A committed `BLOCK` discards the replies after it. Launched calls are counted once. Calls that never launched are refunded.
+- `--retry-round` reruns only the missing members, using the same briefing and cutoffs, while nothing newer was recorded. Otherwise the round closes as stale. `step` suggests a retry only after the host, user, approval, and `BLOCK` gates have passed.
+- Unresolved `BLOCK`s, queued host or user actions, pending approval, convergence, and stall turns all prevent a new round. Implementation and review stay serial.
+
 ## Dynamic Priority Queue
 After each completed turn, `roundtable next-turn <ID>` selects the next speaker in priority order:
 1. Pending `USER_INPUT` directives targeting a participant.

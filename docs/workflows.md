@@ -10,6 +10,19 @@ See the [README diagrams](../README.md#how-it-works) for the default workflow an
 - The barrier defers same-round questions, challenges, interrupts, and tool requests. A participant can respond in a later round once the request is visible. The host and moderator handle their deferred requests after the blind rounds.
 - A safety `BLOCK` ends the blind rounds and sends control to the moderator. New `USER_INPUT` ends an unfinished round and resumes dynamic ordering. User-approved degradation removes that participant from the pending roster and preserves any submission already recorded.
 
+### Parallel rounds (opt-in)
+
+To speed up discussion, the host can run whole rounds concurrently with `roundtable step <ID> --execute --parallel-round --briefing-file <PATH>`. A round proceeds in four steps:
+
+1. The host writes a briefing. The first briefing is usually the agenda.
+2. Every active participant answers that same briefing at the same time, from one frozen transcript and knowledge view.
+3. The runtime commits the replies in roster order.
+4. The host summarizes the replies into the next briefing.
+
+The first round replaces a blind opening only if that opening has not started yet.
+
+If a participant fails, the round stays open. `step` then suggests `--parallel-round --retry-round`, which reruns only the missing participants against the same frozen round. A new `USER_INPUT` or another intervening entry discards staged replies and makes a retry stale. A `BLOCK` stops the round. The session is promoted to state schema v4, which older runtimes refuse to open. See the [command reference](commands.md#parallel-discussion-rounds-opt-in).
+
 After the opening rounds, the scheduler prioritizes user directives, unresolved blocks, interrupts, targeted questions or challenges, host tool requests, then general follow-ups. The host mediates tool requests and runs moderator progress checks. Resumed participant calls receive transcript and knowledge deltas through separate cursors that advance on successful calls. See the [discussion rules](../roundtable/rules/discussion.md#dynamic-priority-queue).
 
 ## Role selection

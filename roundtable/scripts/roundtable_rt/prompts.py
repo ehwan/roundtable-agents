@@ -210,8 +210,14 @@ def build_participant_prompt(
     allowed_paths: list[str] | None = None,
     handoff_context: dict[str, Any] | None = None,
     active_repo_root: str | None = None,
+    parallel_round: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Assemble first-call, resume-delta, or recovery prompt strictly within max_input_bytes."""
+    """Assemble first-call, resume-delta, or recovery prompt strictly within max_input_bytes.
+
+    ``parallel_round`` ({round, briefing, cutoff_seq, cutoff_k_seq}) freezes transcript and knowledge
+    delivery at the round reservation and embeds the whole shared moderator briefing as a required
+    data block (never truncated); ``briefing_included`` reports whether it fit.
+    """
     sid = state["id"]
     host = session_host(state)
     active = active_participants(state)
@@ -231,6 +237,14 @@ def build_participant_prompt(
         knowledge_upper_seq = int(rounds["round_barrier_k_seq"])
         cursor = min(cursor, upper_seq)
         knowledge_cursor = min(knowledge_cursor, knowledge_upper_seq)
+    briefing = None
+    if parallel_round is not None:
+        upper_seq = min(upper_seq, int(parallel_round["cutoff_seq"]))
+        cutoff_k = int(parallel_round["cutoff_k_seq"])
+        knowledge_upper_seq = cutoff_k if knowledge_upper_seq is None else min(knowledge_upper_seq, cutoff_k)
+        cursor = min(cursor, upper_seq)
+        knowledge_cursor = min(knowledge_cursor, knowledge_upper_seq)
+        briefing = str(parallel_round["briefing"])
     max_bytes = int(state["limits"].get("max_input_bytes", 32768))
 
     is_first_call = native_sid is None and not needs_recovery
@@ -241,7 +255,10 @@ def build_participant_prompt(
     # Role-independent: any pending reviewer is blinded, whatever role this call uses.
     hidden_seqs = hidden_peer_review_seqs(state, participant)
     hidden_k_prefixes = tuple(f"#{s}/" for s in sorted(hidden_seqs))
-    blind_filtered = rounds is not None
+    # Blind openings and parallel rounds both freeze delivery: recovery must never read host files
+    # (summary.md, decision.md, knowledge.md) that may have been written after the frozen cutoffs.
+    frozen_view = rounds is not None or parallel_round is not None
+    blind_filtered = frozen_view
 
     # Gather structured knowledge entries (with legacy fallback to knowledge.md)
     all_k_entries: list[dict[str, Any]] = list(state.get("knowledge_entries") or [])
@@ -261,7 +278,7 @@ def build_participant_prompt(
     delivered_knowledge_seq = knowledge_cursor
 
     # Prepare candidate transcript entries first so nonce check covers every untrusted string
-    if is_recovery and (hidden_seqs or rounds is not None):
+    if is_recovery and (hidden_seqs or frozen_view):
         # Blind recovery replays visible entries from the start without using the summary watermark.
         delta_start_cursor = 0
     elif is_recovery:
@@ -294,11 +311,11 @@ def build_participant_prompt(
     if blind_hidden_seqs:
         blind_filtered = True
     # A host summary may quote peer verdicts, so recovery prompts skip it while blind filtering is active.
-    use_summary = is_recovery and not hidden_seqs and rounds is None
+    use_summary = is_recovery and not hidden_seqs and not frozen_view
     sum_text, _ = _read_optional_file(sdir / "summary.md", max_bytes=max(1024, max_bytes // 5)) if use_summary else ("", False)
-    dec_text, _ = _read_optional_file(sdir / "decision.md", max_bytes=max(512, max_bytes // 6)) if is_recovery and rounds is None else ("", False)
+    dec_text, _ = _read_optional_file(sdir / "decision.md", max_bytes=max(512, max_bytes // 6)) if is_recovery and not frozen_view else ("", False)
     legacy_k_text = ""
-    if rounds is None and not all_k_entries and (is_first_call or is_recovery):
+    if not frozen_view and not all_k_entries and (is_first_call or is_recovery):
         legacy_k_text, _ = _read_optional_file(sdir / "knowledge.md", max_bytes=max(1024, max_bytes // 5))
     k_blob = _format_knowledge_entries(pending_k) if pending_k else legacy_k_text
 
@@ -323,7 +340,7 @@ def build_participant_prompt(
     )
     agenda_json = json.dumps(agenda_obj, ensure_ascii=False, indent=2)
 
-    collision_blobs = [task, agenda_json, k_blob, sum_text, dec_text, handoff_json]
+    collision_blobs = [task, agenda_json, k_blob, sum_text, dec_text, handoff_json, briefing or ""]
     collision_blobs.extend(txt for _, txt in formatted_candidates)
     nonce = _pick_safe_nonce(collision_blobs)
     tag = f"untrusted_data_{nonce}"
@@ -349,6 +366,13 @@ def build_participant_prompt(
     if rounds is not None:
         blind_guidance = f"Blind round {rounds['current_round']}/{rounds['total_rounds']}. Current-round submissions are hidden."
         guidance_lines.append(blind_guidance)
+    parallel_guidance = ""
+    if parallel_round is not None:
+        parallel_guidance = (
+            f"Parallel round {int(parallel_round['round'])}. Every participant receives the same moderator "
+            "briefing; other replies from this round stay hidden until the round closes."
+        )
+        guidance_lines.append(parallel_guidance)
     if state.get("exploration_guidance"):
         guidance_lines.append(str(state["exploration_guidance"]))
     if state.get("recipe_guidance"):
@@ -376,6 +400,9 @@ def build_participant_prompt(
     ]
     if guidance_lines:
         core_headers.append("\n".join(guidance_lines))
+    briefing_block = _wrap_untrusted(tag, "round_briefing", briefing) if briefing is not None else ""
+    if briefing_block:
+        core_headers.append(briefing_block)
 
     optional_headers: list[tuple[str, str]] = []
     if is_first_call:
@@ -488,6 +515,8 @@ def build_participant_prompt(
         ]
         if blind_guidance:
             compact_headers.append(f"Blind round {rounds['current_round']}/{rounds['total_rounds']}.")
+        if parallel_guidance:
+            compact_headers.extend([parallel_guidance, briefing_block])
         rendered_task = append_task(compact_headers, "TASK: ")
         delivered_knowledge_seq = knowledge_cursor
         prefix_text = "\n\n".join(compact_headers) + delta_open
@@ -574,6 +603,17 @@ def build_participant_prompt(
         if _byte_len(notice) <= remaining_bytes:
             included_chunks.append(notice)
 
+    # Highest seq whose full text reached the participant (a truncated snippet or omitted-entry
+    # reference does not count). Deferred queue items above it stay pending for that participant.
+    fully_delivered_up_to_seq = delivered_up_to_seq
+    fully_included_seqs = list(included_seqs)
+    if single_entry_truncated and included_seqs:
+        fully_delivered_up_to_seq = included_seqs[-2] if len(included_seqs) > 1 else delta_start_cursor
+        fully_included_seqs = included_seqs[:-1]
+    elif fair_chunks is not None:
+        fully_delivered_up_to_seq = delta_start_cursor
+        fully_included_seqs = []
+
     prompt_text = prefix_text + "".join(included_chunks) + delta_close
     prompt_bytes = _byte_len(prompt_text)
 
@@ -594,6 +634,8 @@ def build_participant_prompt(
         "upper_seq": upper_seq,
         "delta_start_cursor": delta_start_cursor,
         "delivered_up_to_seq": delivered_up_to_seq,
+        "fully_delivered_up_to_seq": fully_delivered_up_to_seq,
+        "fully_included_seqs": fully_included_seqs,
         "delivered_knowledge_seq": delivered_knowledge_seq,
         "included_seqs": included_seqs,
         "skipped_self_seqs": skipped_self_seqs,
@@ -603,4 +645,5 @@ def build_participant_prompt(
         "knowledge_upper_seq": knowledge_upper_seq,
         "blind_filtered": blind_filtered,
         "blind_filtered_seqs": blind_hidden_seqs,
+        "briefing_included": briefing_block in prompt_text if briefing_block else True,
     }

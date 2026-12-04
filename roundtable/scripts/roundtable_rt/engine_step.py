@@ -425,6 +425,14 @@ def _suggest_command(session_id: str, status: dict[str, Any]) -> str | None:
             "--implementer <IMPLEMENTER> --reviewer <REVIEWER> --allowed-path <PATH>"
         )
 
+    # An incomplete parallel round is advertised for retry only after every host, user, approval,
+    # BLOCK, and moderator gate above has passed, and only while nothing was recorded after its cutoff.
+    pr = status.get("parallel_round") or {}
+    if phase == "discuss" and pr.get("status") == "open" and pr.get("missing") and not pr.get("batch"):
+        cutoff = int(pr.get("cutoff_seq") or 0)
+        if int(status.get("last_seq") or 0) - cutoff == len(pr.get("submitted") or {}):
+            return f"roundtable step {session_id} --execute --parallel-round --retry-round"
+
     sub_cli_turn = _step_sub_cli_turn(status)
     if sub_cli_turn:
         return (

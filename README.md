@@ -82,6 +82,8 @@ Use `$roundtable` in Codex and `/roundtable` in Claude Code and Antigravity.
 
 For `plan` and `brainstorm`, `step` reports `closing_recommendation` to help you decide when to wrap up. [Recipe closing guidance](docs/commands.md#recipe-closing-guidance)
 
+To shorten discussion, the host can opt in to parallel rounds with `step --execute --parallel-round`. In each round, every participant answers one shared briefing at the same time. The host then summarizes the replies into the next briefing, and `--retry-round` reruns only the participants who failed. Discussion stays sequential by default. Implementation and review always stay serial. [Parallel discussion rounds](docs/commands.md#parallel-discussion-rounds-opt-in)
+
 The first-run setup previews blind rounds, cross-implementation, reviewer assignment, and profile. Apply preferences to one meeting, the current repository, or all repositories. [First-meeting setup](roundtable/SKILL.md#0-capability-check--first-meeting-setup) · [Workflow recipes](roundtable/SKILL.md#workflow-recipes) · [Install and invoke](roundtable/SKILL.md#install-and-invoke)
 
 Use the Roundtable user config to pass environment variables to individual CLI participants, such as a separate `CODEX_HOME` for Codex. [Per-CLI environment settings](docs/commands.md#per-cli-environment-settings)
