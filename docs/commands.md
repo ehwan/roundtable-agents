@@ -1,6 +1,6 @@
 # Command Reference
 
-Roundtable runs from the user-space CLI (`roundtable`, installed at `~/.local/bin/roundtable` -> `~/.local/bin/.roundtable/roundtable-<ver>-<sha>.pyz`). Installed skill directories contain only Markdown documentation (zero executable scripts). The checkout provides bootstrap and development wrappers under `roundtable/scripts/` and `scripts/dev_sync.sh`.
+Roundtable runs from the user-space CLI (`roundtable`, installed at `~/.local/bin/roundtable` -> `~/.local/bin/.roundtable/roundtable-<ver>-<sha>.pyz`). Installed skill directories contain only Markdown documentation (zero executable scripts). A source checkout runs the same commands through `roundtable/scripts/roundtable_main.py` and refreshes the development install with `scripts/dev_sync.sh`.
 
 Participants follow the primary language of the meeting agenda and user messages. The examples below show CLI inputs and outputs matching the command parsers.
 
@@ -14,26 +14,32 @@ Participants follow the primary language of the meeting agenda and user messages
 
 Warnings emit once at 80% of each numeric budget. Optional per-sub-CLI token caps (`--token-budget claude:50000:strict` or `[token_budgets.*]`) apply uniformly to all configured participants and block the next call once reported usage reaches the cap.
 
-## Session approval policy
+## Approval mode
 
-Meetings use manual approval by default. A user can opt in to bounded approval for the first implementation, extra total time, extra total calls, or any combination of these. Set the grants on `init` for that meeting.
+Set `roundtable config set approval.mode auto --user` as a user default, or run `roundtable init --approval-mode auto ...` to opt in for one meeting. A loaded repository may require `manual`. See [Approval modes](workflows.md#approval-modes).
+
+Change the mode with `roundtable approval-mode`. Switching to `auto` requires `--user-input-ref` with the sequence of the user's recorded request. A request to switch to `manual` waits for a live write to finish.
 
 ```bash
-roundtable init --repo . --title "CSV export" --agenda "Implement CSV export" \
-  --host codex --mode full --approval-policy auto \
-  --auto-implement-path src/export/ --auto-implement-path tests/export/ \
-  --max-total-calls 30 --auto-max-total-calls 50 \
-  --max-total-seconds 1800 --auto-max-total-seconds 3600
+roundtable approval-mode RT-20261130-101012-a8c4 auto --user-input-ref 8
+roundtable approval-mode RT-20261130-101012-a8c4 manual
 ```
 
-- `--auto-implement-path` is repeatable and requires `full` mode. Specify a file or directory relative to the repository root. Auto implementation requires a clean checkout that matches the checkout at `init`, an independent reviewer, and a decision with nonempty paths within the grant.
-- `--auto-max-total-calls` and `--auto-max-total-seconds` must exceed their effective starting limits. Both are cumulative ceilings. The host can request an increase only once the corresponding starting or extended limit is exhausted.
-- `decide`, `step`, and `status --json` report `approval_candidates`. In an eligible candidate, `suggested_command` provides the action and its bound. The host chooses whether to proceed, includes its reason, and uses `phase implement --use-preapproval --decision-ref <DECISION_SEQ>` or `override-limit --use-preapproval`. The runtime checks the conditions again under the session lock.
-- User input received after a session grant was used to approve implementation holds the next write. The host reviews the new input, records the user's explicit approval as `USER_INPUT`, and runs `roundtable phase <ID> implement --user-approved --approval-ref <USER_INPUT_SEQ>` to release the hold for the same decision.
-- If `record` returns `CALL_IN_PROGRESS` during a write invocation, keep the input in the host conversation. Let the invocation return, then record the input as `USER_INPUT` before launching another write. Use the approval command above after the user explicitly approves proceeding.
-- Plans with unclear scope or risky side effects go to the user's native choice tool. Host tool policies such as Codex Full Access or Claude Auto govern the tools themselves. The meeting grants come from the user's explicit `init` choices and are recorded with each use.
+Sample output for the first command (excerpt):
 
-Opt-in meetings use state schema v5. Runtimes supporting only older schemas cannot open those meetings. Manual meetings retain their existing schema, including v4 when they use parallel rounds.
+```json
+{
+  "approval_mode": "auto",
+  "approval_mode_source": "user_input",
+  "changed": true,
+  "entry": {
+    "type": "APPROVAL",
+    "speaker": "system",
+    "reply_to": 8,
+    "seq": 9
+  }
+}
+```
 
 ## Workflow Recipes (`--recipe`)
 
@@ -57,7 +63,7 @@ During the `discuss` phase of a recipe meeting, `roundtable step` adds a read-on
 | `ready_to_close` | All active participants signalled `AGREE`/`PASS`/`CONSENSUS` since the last substantive entry, the stall limit was reached, or a discussion/call/time budget is exhausted. | `true` |
 | `wrap_up_soon` | Any discussion/call/time budget reached 80%. | `false` |
 
-Priority is `deferred > ready_to_close > wrap_up_soon`. A `QUESTION` counts as answered only when its addressee records an entry after the question whose `reply_to` is the question's `#seq`. Entries recorded before the question and a `PASS` without `reply_to` do not answer it. A question addressed to the user is answered only by a later `USER_INPUT`, so a user `PASS` leaves it open. Record the answer with `roundtable record <ID> --speaker user --role user --type USER_INPUT --reply-to <QUESTION_SEQ> ...`. Clear a `BLOCK` with `roundtable unblock`.
+Priority is `deferred > ready_to_close > wrap_up_soon`. Record a user's answer with `roundtable record <ID> --speaker user --role user --type USER_INPUT --reply-to <QUESTION_SEQ> ...`. See [Closing and handoff rules](workflows.md#read-only-endings-and-handoffs).
 
 The object also carries `template_sections` (the closing summary or decision outline), `suggested_closing_commands`, and `handoff_hint`:
 
@@ -65,43 +71,15 @@ The object also carries `template_sections` (the closing summary or decision out
 | --- | --- | --- |
 | `brainstorm` | `options`, `trade_offs`, `priorities`, `validation_questions` | `roundtable summary`, then `roundtable phase <ID> complete` |
 | `plan` | `chosen_option`, `rationale`, `scope`, `allowed_paths`, `acceptance_criteria` | `roundtable decide` with `--decision-id`, `--chosen`, `--rationale`, `--scope`, `--allowed-path`, `--criteria`, then `roundtable phase <ID> complete` |
-| `review` | `verdict`, `snapshot_id`, `findings`, `unverified_scope` | Metadata only. No closing recommendation is produced, even when `--mode discuss` overrides the recipe mode. Review sessions close through `record-review` outside the `discuss` phase. |
+| `review` | None | No closing recommendation is produced, even when `--mode discuss` overrides the recipe mode. |
 
-If `--mode full` overrides the recipe mode, record `decide` with `--implementer`/`--reviewer` first. Apply the [session approval policy](#session-approval-policy) before entering implementation. For manual approval, record the user's confirmation as `USER_INPUT` after `decide` and pass its sequence via `phase <ID> implement --user-approved --approval-ref <USER_INPUT_SEQ>`. Once an unapproved full-mode decision is recorded, `step` suppresses `closing_recommendation` and reports the implementation gate. Follow `handoff_hint` to carry a completed read-only result into the next meeting.
+After an unapproved full-mode decision, `step` suppresses `closing_recommendation` and reports the implementation gate. See [Approval modes](workflows.md#approval-modes) and [Read-only endings and handoffs](workflows.md#read-only-endings-and-handoffs).
 
 ---
 
-## 1. Environment & Installation Wrappers
+## 1. Environment & Installation
 
-### `verify_env.sh`
-
-Check local tools, CLI capability flags, state directory validity, write access, auth status, and optional live `--smoke` checks for sub-CLIs. The source diagnostic starts Python 3.10+ from `/usr/bin`, `/usr/local/bin`, or `/opt/homebrew/bin` after resolving its path against the repository boundary. Live smoke checks reuse the Git and CLI executable paths approved for the target repository.
-
-```bash
-./roundtable/scripts/verify_env.sh --host agy --participants agy,codex,claude --repo /path/to/repo
-./roundtable/scripts/verify_env.sh --host codex --no-auth
-./roundtable/scripts/verify_env.sh --host agy --smoke
-```
-
-Sample output:
-
-```text
-=== Roundtable Environment Check ===
-Skill directory : /path/to/roundtable
-State directory : /home/user/.local/state/roundtable
-User config     : /home/user/.config/roundtable/config.toml
-Host / participants: agy / agy codex claude
-Kernel          : Linux 6.12.15 x86_64
-
---- Required Tools ---
-  [OK]   agy        -> /home/user/.local/bin/agy
-  [OK]   codex      -> /home/user/.local/bin/codex
-  [OK]   claude     -> /home/user/.local/bin/claude
-...
---- Auth Status (Non-Secret) ---
-  [OK]   codex login status: logged in
-  [OK]   claude auth status: logged in
-```
+Check the environment with the installed CLI on every platform: [`roundtable verify --self`](#roundtable-verify) for the runtime and skills, and `roundtable verify --host-access` for provider-free host access (repository, state, temp, CLI executables and homes, TCP sockets). Both refuse CLI and Git binaries inside the target repository without running them (INV-1). Confirm login, quota, and provider reachability with the first call of a disposable meeting (see the checklist below).
 
 #### Check access from the host sandbox
 
@@ -122,18 +100,18 @@ Use `"$HOME/.local/bin/roundtable"` when the shell's `PATH` omits the launcher. 
 
 #### Real-host smoke checklist
 
-`verify_env.sh --smoke` sends one schema-checked call to each sub-CLI in a temporary Git repository. Before relying on a new host, sandbox, or CLI version, also run this checklist on a disposable meeting in the real host:
+Before relying on a new host, sandbox, or CLI version, run this checklist on a disposable meeting in the real host:
 
-1. **Environment**: `./roundtable/scripts/verify_env.sh --host <HOST> --participants <LIST> --repo <REPO> --smoke` reports `[OK]` for every tool, auth check, and smoke call.
-2. **First call**: `init` a throwaway `brainstorm` meeting and run `roundtable step <ID>` without `--execute`, then run `roundtable step <ID> --execute` and confirm `executed: true`, `invocation.ok: true`, and that `roundtable status <ID>` shows the recorded statement.
+1. **Environment**: From the host shell, `roundtable verify --self --repo <REPO>` passes and `roundtable verify --host-access --repo <REPO> --participants <LIST> --json` reports no confirmed failures. Treat its `unverified` list (login, quota, provider reachability) as covered only by the next step, and only for participants that pass it.
+2. **First call for every participant**: `init` a throwaway `brainstorm` meeting with the same `--participants <LIST>` and `--blind-rounds 1`. Run `roundtable step <ID>` without `--execute`, then repeat `roundtable step <ID> --execute` until each listed participant has had one turn. For each participant, confirm `executed: true` and `invocation.ok: true` (the reply passed schema validation), and that `roundtable status <ID>` or `roundtable view <ID> --transcript` shows a recorded statement from that participant. Any participant without a recorded first statement has not passed the smoke check.
 3. **Resume**: Keep running `roundtable step <ID> --execute` (handling any host/moderator turns via `suggested_command`) until the same sub-CLI speaks again. Confirm the second call resumes that participant's native CLI session instead of starting a new one, and that no `SESSION_NOT_FOUND` or `needs_recovery` is reported.
 4. **Launch failure**: Wait until `next_turn` names the sub-CLI under test, then point it at a missing binary (for example `ROUNDTABLE_CODEX_BIN=/nonexistent` when Codex is next) and run `step --execute`. Confirm exit 2, `invocation.error_type: CLI_UNAVAILABLE`, a `remediation_hint`, and unchanged call counters. Restore the binary, run `roundtable resume <ID>`, and step again. Confirm the turn is recorded exactly once.
 5. **Interrupted call**: Use a fresh disposable meeting or make sure the current meeting has enough calls left for both checks and any intervening turns.
    - **Clean interrupt**: Press Ctrl-C once during a running `step --execute`. The engine handles the interrupt itself. Confirm `roundtable status <ID>` shows no current call and the next `step` suggests the normal next action, not `recover`.
-   - **Stale call**: Terminate both the host command and the child CLI abruptly (for example `kill -9` both PIDs, or close the terminal) so the `active_call` record is left behind. Confirm `step` reports `executed: false` and suggests `roundtable recover <ID>` only after both the child `pid` and the `host_pid` are gone. Before that, it suggests `roundtable status <ID>`. Run `recover` and confirm `active_call` is cleared without a duplicate transcript entry.
+   - **Stale call**: Interrupt the host and child abruptly in a disposable meeting. Check `step` against the [interrupted-call rules](workflows.md#interrupted-calls), then confirm recovery clears `active_call` without a duplicate transcript entry.
 6. **Multi-turn approval continuity**:
-   - **Active `full` meeting**: Record a `DECISION`, present the approval prompt naming the session ID and next `roundtable phase <ID> implement --user-approved --approval-ref <USER_INPUT_SEQ>` command, then reply with a plain approval (without the skill name) — and on Codex, also test replying with `$roundtable`. Confirm the host records `USER_INPUT`, enters `phase implement`, runs `run-test`, and reaches independent review in the same session rather than editing solo.
-   - **Read-only recipe handoff**: Complete a `plan` or `brainstorm` meeting, then approve proceeding with the proposal. Confirm the host starts a new `full`-mode (or `--recipe plan`) Roundtable meeting seeded with the approved scope rather than bypassing Roundtable.
+   - **Active `full` meeting**: Start with `--approval-mode manual`, record a `DECISION`, and reply to the host prompt with explicit approval. On Codex, also test replies with `$roundtable`. Verify the workflow through independent review in the same session. See [Implementation and completion gates](workflows.md#implementation-and-completion-gates).
+   - **Read-only recipe handoff**: Complete a `plan` or `brainstorm` meeting and verify the [handoff](workflows.md#read-only-endings-and-handoffs) starts a new `full` meeting with the recorded scope. Test explicit approval in manual and an originally requested handoff in auto.
 7. **Cleanup**: `roundtable phase <ID> complete` (or `delete <ID> --user-approved`) the throwaway meeting.
 
 ##### Verified environments
@@ -156,6 +134,16 @@ roundtable verify --self
 ```
 
 Run the same command after updating the source. Installation from an extracted source ZIP works without Git when the source is in a plain folder.
+
+Roundtable requires Python 3.10+ and at least two signed-in official CLIs from `agy`, `codex`, and `claude`. The installer writes a Markdown-only skill for each host:
+
+| Host | Home skill directory | Invoke |
+| --- | --- | --- |
+| Antigravity (`agy`) | `~/.gemini/config/skills/roundtable` | `/roundtable` after `/skills reload` or in a new conversation |
+| Codex CLI | `~/.agents/skills/roundtable` | `$roundtable`. Restart Codex if the skill does not appear |
+| Claude Code | `~/.claude/skills/roundtable` | `/roundtable`. Open a new session and check project trust if the skill does not appear |
+
+Meeting state is project-local by default. See [Project-local state](#project-local-state-default-in-git-repositories) to move it, and [Per-CLI environment settings](#per-cli-environment-settings) to give one participant CLI its own environment, such as a separate `CODEX_HOME`.
 
 ### Install on Windows
 
@@ -183,7 +171,7 @@ roundtable verify --self
 
 ### Platform policy (POSIX and Windows)
 
-These rules are identical on Linux, macOS, or WSL, and on native Windows. The parenthesised notes name the platform mechanism, which is the only difference.
+These rules are identical on Linux, macOS, or WSL, and on native Windows. The parenthesised notes name the platform mechanism, which is the only difference. Trust boundaries, sub-CLI argv, and provider policy sources are in [Security](security.md).
 
 - **Text from files**: every text option of `init`, `record`, `record-review`, `summary`, `decide`, `knowledge`, `unblock`, `moderator-check`, `step`, and `invoke` also has a `--<option>-file PATH` form that reads UTF-8 text (`-` reads stdin, 1 MiB limit, CRLF normalised, one trailing newline dropped). It is mutually exclusive with the inline option. Use it for long, multi-line, or quoted text on any platform. On Windows it is required, because cmd.exe and PowerShell 5.1 corrupt such arguments.
 
@@ -198,9 +186,8 @@ These rules are identical on Linux, macOS, or WSL, and on native Windows. The pa
   | `unblock` | `--reason-file` |
   | `moderator-check` | `--evidence-file`, `--summary-file` |
   | `step`, `invoke` | `--task-file` |
-- **State privacy**: every state root, whether the repository's `.roundtable-tmp`, the default XDG/home location, or a `storage.state_dir` or `ROUNDTABLE_STATE_DIR` override, must be a real directory that is private to you. Its `sessions` and `locks` directories must be private too. (POSIX: owned by you, no group or other permission bits. Windows: owned by you, with a protected DACL that grants access only to you, `SYSTEM`, and `Administrators`, and children that only inherit from it.) `roundtable init` creates a missing root privately. It repairs an existing root and everything inside it only when the root is Roundtable's own (a valid ignore marker, or nothing but `sessions`/`locks`) and owned by you. On Windows, a root owned by `Administrators`, which is what an elevated shell leaves, can also be repaired. Every other command fails closed with `UNSAFE_REPO_STATE_DIR` or `UNSAFE_STATE_DIR`, and ordinary writes never change permissions.
-- **Session access**: every command resolves sessions through one non-mutating check, including read-only `status`, `view`, `list`, and each `status --watch` refresh. The check refuses a configured (unresolved) state root that is a link or not private, and a link or non-private directory at `sessions` or the session directory. It is never cached, so a long-running watch notices changes. Listings classify entries with `lstat` and never follow a linked session directory. A non-private session appears only as `unsafe` and is not read.
-- **Tests (`run-test`)**: the command is split into argv (POSIX `shlex` rules; Windows CreateProcess quoting rules). A bare program name resolves only from absolute `PATH` entries, never the repository or a relative entry. An explicit path resolves relative to the work root and is launched exactly as written. Paths containing `..` are refused (`UNSAFE_RELATIVE_BINARY`), so name an external executable by its direct absolute path. In argv mode the program can never come from inside the repository (`TEST_COMMAND_IN_REPO`), so a repository `pytest.bat`, a repository test script, or a repository `.venv` interpreter is refused. Pass `--shell` to run a repository script through the system shell on purpose. (Windows also rejects drive-relative paths such as `C:tool`.)
+- **Session storage**: See [Session state privacy](security.md#session-state-privacy) for path, access, and repair rules.
+- **Test argv**: POSIX uses `shlex` rules and Windows uses CreateProcess quoting. Windows also rejects drive-relative paths such as `C:tool`. See [Host test execution](security.md#host-test-execution).
 - **Process containment**: a timeout, output limit, or interruption kills the sub-CLI or test process together with all of its descendants. (POSIX: a new session and process-group signals. Windows: a kill-on-close Job Object assigned before the process starts; if containment cannot be set up, the call fails with `CLI_UNAVAILABLE` instead of running uncontained.)
 - **Locks**: a contended blocking lock fails with `LOCK_TIMEOUT` after 30 seconds instead of waiting forever, and callers with shorter budgets keep them (session lock 15 s). (POSIX: `flock`, with shared locks for readers. Windows: `msvcrt` byte-range locks, where every lock is exclusive.)
 - **Links**: symbolic links, and on Windows junctions, are rejected at the state root, `sessions`, sessions, skill install targets, export destinations, and repository files that are read for review.
@@ -259,6 +246,8 @@ Wait for any running calls to finish. For each session that stays open, run one 
 
 If either command reports `RECOVERY_REQUIRED`, run `roundtable recover RT-20261130-101012-a8c4` and retry the command. After all listed blockers are resolved, rerun the installer. Pass `--force` to install immediately without changing session state.
 
+The runtime opens sessions written with its current state schema version. A version mismatch reports `STATE_VERSION_MISMATCH` with the saved and expected versions. `roundtable list` marks the session as incompatible. Finish a session before switching to a runtime with a different state schema, or use the matching runtime to reopen it.
+
 ### `scripts/dev_sync.sh` (Repository Development Only)
 
 Refresh the development install directly from the source checkout. The Bash helper runs the Python installer against the checkout. Use `--check` to compare the installed host skills with the source or `--force` to replace an installation while a session is active.
@@ -282,7 +271,7 @@ Open a new session in your host, or run /skills reload in AGY.
 
 ### `roundtable capabilities`
 
-Report the installed runtime version, `cli_api` contract version, supported `state_schema` range, `speech_act_schema` version, and feature flags. Thin skills run this first and fail closed if `cli_api` major does not match.
+Report the installed runtime version, `cli_api` contract version, required `state_schema` version, `speech_act_schema` version, and feature flags. Thin skills run this first and fail closed if `cli_api` major does not match.
 
 ```bash
 roundtable capabilities --json
@@ -294,9 +283,9 @@ Sample output:
 {
   "runtime_version": "0.3.0",
   "cli_api": 1,
-  "state_schema": { "min": 3, "max": 5 },
+  "state_schema": 6,
   "speech_act_schema": 1,
-  "features": ["thin-skill", "immutable-zipapp", "capabilities-v1", "runtime-driven-step", "state-schema-gate", "self-verify", "self-rollback", "recipes-tier1", "agy-subcli-parity", "per-cli-environment", "session-preapproval"],
+  "features": ["thin-skill", "immutable-zipapp", "capabilities-v1", "runtime-driven-step", "state-schema-gate", "self-verify", "self-rollback", "recipes-tier1", "agy-subcli-parity", "per-cli-environment", "sequential-blind-rounds", "approval-mode"],
   "is_zipapp": true
 }
 ```
@@ -347,9 +336,9 @@ roundtable self status --json
 roundtable self rollback
 ```
 
-### Source Checkout Wrappers (`roundtable/scripts/*.sh`)
+### Source Checkout Entry Point (`roundtable/scripts/roundtable_main.py`)
 
-For source checkout workflows, `meeting.sh`, `config.sh`, `invoke.sh`, `status.sh`, `view.sh`, and `verify_env.sh` remain in `roundtable/scripts/` as isolated `python3 -I -B` shims. They are never copied into installed skill directories, and executing a runtime located inside the target repository is refused unless `ROUNDTABLE_DEV=1` is set.
+From a source checkout, run any command as `python3 -I -B ./roundtable/scripts/roundtable_main.py <command>` (for example `init`, `invoke`, `status`, `config`, `view`, or `verify`). The entry point is never copied into installed skill directories, and executing a runtime located inside the target repository is refused unless `ROUNDTABLE_DEV=1` is set.
 
 ---
 
@@ -359,7 +348,7 @@ For source checkout workflows, `meeting.sh`, `config.sh`, `invoke.sh`, `status.s
 
 ### Project-local state (default in Git repositories)
 
-Inside a Git repository, Roundtable defaults to `<repo>/.roundtable-tmp` for live session state and locks when neither `ROUNDTABLE_STATE_DIR` nor user `storage.state_dir` is set. Outside Git, state falls back to `$XDG_STATE_HOME/roundtable` or `~/.local/state/roundtable`.
+See [Session state privacy](security.md#session-state-privacy) for the default state roots and their requirements.
 
 To override back to global/external storage, configure `storage.state_dir` in `~/.config/roundtable/config.toml` or export `ROUNDTABLE_STATE_DIR`:
 
@@ -369,22 +358,20 @@ roundtable config set storage.state_dir ~/.local/state/roundtable
 export ROUNDTABLE_STATE_DIR="$HOME/.local/state/roundtable"
 ```
 
-Roundtable creates `<repo>/.roundtable-tmp` with private permissions (`0700`) and its own `.gitignore` (`*`) on meeting initialization. Git and Roundtable snapshots ignore the directory. Setup previews leave the filesystem untouched and report `state_dir.writable` in `--setup --json`.
-
-Project-local state supports discussion, planning, review, and full meetings. `.roundtable-tmp` is forbidden in `allowed_paths`, and write turns verify immutable session artifacts before committing. Git cleanup with `git clean -x` can remove ignored state.
+Configuration previews leave the filesystem untouched and report `state_dir.writable` in `config show --setup --json`. Git and Roundtable snapshots ignore the project-local directory.
 
 ### Per-CLI environment settings
 
-Set `cli.agy_env`, `cli.codex_env`, or `cli.claude_env` in the Roundtable user config at `~/.config/roundtable/config.toml`. Each list contains literal `NAME=value` strings (Roundtable passes values as-is without `~` or shell expansion). Roundtable overlays them on the inherited environment for that CLI's subprocess. The interactive host and commands started outside Roundtable keep their own environment.
+Enter literal `NAME=value` strings in the user config. Roundtable uses the values as written, without shell or `~` expansion. See [Invocation direction and existing logins](security.md#invocation-direction-and-existing-logins).
 
 ```toml
 [cli]
-codex_env = ["CODEX_HOME=D:/workspace/codex_auth"]
+codex_env = ["CODEX_HOME=D:/workspace/roundtable-codex"]
 # claude_env = ["CLAUDE_CONFIG_DIR=/path/to/claude-config"]
 # agy_env = ["TZ=UTC"]
 ```
 
-To set a single assignment from the command line, use `roundtable config set cli.codex_env 'CODEX_HOME=D:/workspace/codex_auth'`. Use a TOML string array for multiple assignments. An empty value such as `NAME=` sets an empty environment value. Omit the key or use `roundtable config unset cli.codex_env` to restore inheritance. Roundtable rejects duplicate names, protected runtime variables, and credential-like names or values. These keys are available in the user config only.
+To set a single assignment from the command line, use `roundtable config set cli.codex_env 'CODEX_HOME=D:/workspace/roundtable-codex'`. Use a TOML string array for multiple assignments. Use `NAME=` to set an empty value, or `roundtable config unset cli.codex_env` to restore inheritance.
 
 Create the Codex directory before using it and sign in through the official CLI with the same `CODEX_HOME`. Use an absolute path so direct login and Roundtable runs use the same directory from any project. Start a fresh meeting when moving to a Codex directory that lacks the previous native sessions. [Codex environment variables](https://learn.chatgpt.com/docs/config-file/environment-variables#core-locations) · [Codex credential storage](https://learn.chatgpt.com/docs/auth#credential-storage)
 
@@ -427,11 +414,11 @@ repo: /path/to/repo/.roundtable.toml (missing)
 
 Show explicit overrides or the full resolved effective configuration with source labels (`default`, `profile`, `user`, `repo`, `env`, `recipe`, `flag`).
 
-Use `--setup` for a read-only preview of `defaults.blind_rounds`, `defaults.cross_implement`, `defaults.review_policy`, `defaults.profile`, and `defaults.mode`. It defaults to the current project's root and uses the same repository trust rules as `roundtable init`. Pass `--no-repo-config` to skip the repo layer or `--trust-repo-config` to opt into allowed trusted overrides.
+Use `--setup` for a read-only preview of `defaults.blind_rounds`, `defaults.review_policy`, `defaults.profile`, and `defaults.mode`. It defaults to the current project's root and uses the same repository trust rules as `roundtable init`. Pass `--no-repo-config` to skip the repo layer or `--trust-repo-config` to opt into allowed trusted overrides.
 
-With `--json`, each entry in `settings` has `value`, `source`, `recommended`, `description`, and either `choices` or `min` and `max`. The first four keys are `durable_setup_keys`. Pass `--recipe review|plan|brainstorm` to preview a recipe. `recipe_overrides` lists setup keys changed for that meeting, and `base_settings` shows the recipe-free values and sources for future plain meetings. Check `state_dir.writable` and `repo_skipped` when preparing the meeting.
+With `--json`, each entry in `settings` has `value`, `source`, `recommended`, `description`, and either `choices` or `min` and `max`. The first three keys are `durable_setup_keys`. Pass `--recipe review|plan|brainstorm` to preview a recipe. `recipe_overrides` lists setup keys changed for that meeting, and `base_settings` shows the recipe-free values and sources for future plain meetings. Check `state_dir.writable`, `repo_skipped`, and `warnings` when preparing the meeting.
 
-1. When `first_global_run` is true, there is no user config file. Show the four recommended durable settings and their descriptions. Use `init` flags for this meeting, `config init --user` and `config set <key> <value> --user` for future plain meetings across repositories, or `config init --repo <path>` and `config set <key> <value> --repo <path>` for future plain meetings in this repository. Initialize only missing templates and save only selected settings. `persistence_note` explains the save scopes.
+1. When `first_global_run` is true, there is no user config file. Show the three recommended durable settings and their descriptions. Use `init` flags for this meeting, `config init --user` and `config set <key> <value> --user` for future plain meetings across repositories, or `config init --repo <path>` and `config set <key> <value> --repo <path>` for future plain meetings in this repository. Initialize only missing templates and save only selected settings. `persistence_note` explains the save scopes.
 2. When a user config exists and `first_run` is true, confirm inherited settings in one line. `first_run` indicates the project has no saved meetings under the configured state root.
 3. Otherwise, skip onboarding for a returning project.
 
@@ -522,6 +509,8 @@ Sample output:
 
 Validate user/repo config files or an explicit `--file`. Exits non-zero with `KEY: reason` errors on failure.
 
+Keys this runtime does not know (removed or newer options) never fail loading. `config show`, `config validate`, and `init` ignore them and report `UNKNOWN_CONFIG_KEY: <key> in <file> ...` in `warnings` (`config_warnings` for `init`; stderr in text mode). Repository policy violations, secrets, and invalid values remain errors, and `config set` still rejects unknown keys.
+
 ```bash
 roundtable config validate --repo /path/to/repo
 roundtable config validate --file /path/to/custom.toml --json
@@ -555,11 +544,9 @@ roundtable init \
 
 Select a workflow with `--recipe review|plan|brainstorm` or `--mode full|discuss|plan|review`. Set `--profile fast|balanced|deep` to override the inherited profile. The interactive host acts as the session orchestrator and moderator (`moderator`). All configured `--participants` run as isolated sub-CLIs, and the host can be outside that roster. In review mode, optionally choose `--base HEAD|<REF>|dirty`.
 
-Set `--blind-rounds N` to override `defaults.blind_rounds` for this meeting. The default is one round and the range is 0 to 4. With a positive count, the number of rounds multiplied by the configured roster size must be strictly below `max_discussion_calls`. Review mode disables blind discussion rounds.
+Use `--blind-rounds N` to override `defaults.blind_rounds`. See [Opening rounds](workflows.md#opening-rounds-and-dynamic-turns) for defaults and the call budget constraint.
 
-Use `--cross-implement off|prefer` to override `defaults.cross_implement` for this session. The default is `prefer`. Set it in user or repository configuration for future sessions.
-
-Use `--review-policy single|all` to override `defaults.review_policy` for this session. With `single` (the default), designate an independent reviewer using `--reviewer`. With `all`, a standalone review assigns all configured participants if reviewer flags are omitted. Explicit `--reviewer` and `--reviewers` choices take precedence. The JSON result includes `review_policy` and `reviewers_source` (`cli`, `policy`, or `none`).
+Use `--review-policy single|all` to override `defaults.review_policy` or `--approval-mode manual|auto` to select the meeting's approval mode. In standalone review, use the same reviewer flags as [`decide`](#roundtable-unblock--roundtable-decide). The JSON response reports `review_policy`, `reviewers_source`, `approval_mode`, and `approval_mode_source`.
 
 Use `--host-conversation <ID>` at init or resume to bind the host conversation. Other init options include `--model <CLI>:<MODEL>`, `--effort <CLI>:<LEVEL>`, `--excerpt`, `--excerpt-file`, `--id`, `--max-*`, `--token-budget <cli:max[:strict]>`, `--trust-repo-config`, and `--no-repo-config`. See the configuration commands above for persistent defaults.
 
@@ -576,7 +563,6 @@ Sample output:
   "mode": "full",
   "profile": "balanced",
   "recipe": null,
-  "cross_implement": "prefer",
   "review_policy": "single",
   "reviewers": [],
   "reviewers_source": "none",
@@ -586,7 +572,8 @@ Sample output:
   "phase": "discuss",
   "status": "active",
   "repo_config_applied": [],
-  "repo_config_skipped": []
+  "repo_config_skipped": [],
+  "config_warnings": []
 }
 ```
 
@@ -669,9 +656,7 @@ Sample output:
 
 ## 4. Discussion, Moderation & Sub-CLI Invocation
 
-During a blind opening round, `step` selects active participants who have yet to submit. Participants receive transcript and knowledge only through the round's starting cutoffs. The first round also includes host knowledge saved before the first call is reserved. A safety block or user intervention ends blind discussion immediately, and summary writes are available after blind discussion ends.
-
-The default `.roundtable-tmp/` location is inside the workspace. The prompt prohibits reading it, and the delivery barrier governs runtime prompts. For filesystem isolation, use a `storage.state_dir` or `ROUNDTABLE_STATE_DIR` outside the repository that the participant sandbox cannot read.
+See [Opening rounds and dynamic turns](workflows.md#opening-rounds-and-dynamic-turns) for the turn order and [Session state privacy](security.md#session-state-privacy) for filesystem isolation.
 
 ### `roundtable knowledge`
 
@@ -694,7 +679,7 @@ Sample output:
 
 ### `roundtable next-turn`
 
-Compute the next speaker using the dynamic priority queue (user directives -> blocks -> interrupts -> direct questions/challenges -> tool requests -> follow-up).
+Show the next speaker and their role. See [Dynamic priority queue](workflows.md#dynamic-priority-queue).
 
 ```bash
 roundtable next-turn RT-20261130-101012-a8c4
@@ -768,7 +753,7 @@ Sample output (`--dry-run`):
 
 ### `roundtable step`
 
-Use `step --execute` for one turn of the host's discussion loop. It runs the next sub-CLI turn or suggests an action for the host. Without `--execute` it only inspects the session.
+`step <ID>` inspects the session. Add `--execute` to run one participant turn or apply one eligible automatic action.
 
 ```bash
 roundtable step RT-20261130-101012-a8c4
@@ -783,31 +768,11 @@ A failed invocation returns exit 2 and an `invocation.error_type` in stdout JSON
 
 When a CLI fails before its process starts (missing binary, bad interpreter, sandbox denial), the attempt is refunded. `invocation.error_message` and `halt_reason` keep the raw error, and `invocation.remediation_hint` explains what to check. A child that started and then failed is counted and has `remediation_hint: null`.
 
-While a call is recorded in `active_call`, `step --execute` never starts a second call and reports `executed: false`. If the call's process or owning host is still alive, `suggested_command` is `roundtable status <ID>`. If the child pid is dead and its `host_pid` is missing, dead, or the current process, the call is stale and `suggested_command` is `roundtable recover <ID>`.
+While a call is recorded in `active_call`, `step --execute` returns `executed: false` and suggests how to inspect or recover the call. See [Interrupted calls](workflows.md#interrupted-calls).
 
-When an active `full`-mode meeting has an unapproved `DECISION` (with an active `implementer`, no unresolved `BLOCK`, and no newer priority-1 `USER_DIRECTIVE`), `step` reports `awaiting_user_approval: true`, routes `next_turn` to `user`, skips participant execution on `--execute` (`executed: false`), and sets `suggested_command` to `roundtable phase <ID> implement --user-approved --approval-ref <USER_INPUT_SEQ>`.
+At a pending manual implementation gate, `awaiting_user_approval: true` and `next_turn` identify the user action. An applied automatic gate instead returns `automatic_action` with `executed: true` and `invocation: null`. A held gate can return `automatic_action.action: "blocked"` with a reason. See [Approval modes](workflows.md#approval-modes).
 
 For recipe meetings in `discuss`, `closing_recommendation` reports wrap-up guidance; see [Recipe closing guidance](#recipe-closing-guidance). To check these boundaries on a real host, follow the [real-host smoke checklist](#real-host-smoke-checklist).
-
-#### Parallel discussion rounds (opt-in)
-
-```bash
-roundtable step RT-20261130-101012-a8c4 --execute --parallel-round --briefing-file round1.md
-roundtable step RT-20261130-101012-a8c4 --execute --parallel-round --retry-round
-```
-
-`--parallel-round` runs one read-only discussion round. Every active participant gets the same moderator briefing (`--briefing` or `--briefing-file`, `-` for stdin), and the calls run concurrently. One command runs one round. Between rounds, the host summarizes the committed replies into the next briefing. Sequential `step` stays the default.
-
-- **Gates.** A round starts only in an active `discuss` phase outside `review` mode. There must be no running or stale call, no unresolved `BLOCK`, no queued host or user action, and no pending approval, convergence, or stall turn. The first parallel round replaces a sequential blind opening only if that opening has not started. A rejected round returns `parallel_round.rejected: true` with an `error_type` (exit 1) before anything is reserved or launched. Examples: `BRIEFING_REQUIRED`, `BRIEFING_DOES_NOT_FIT`, `BATCH_EXCEEDS_BUDGET`, `MEETING_GATE`, `PENDING_HOST_ACTION`.
-- **Frozen view.** At reservation, the round freezes the briefing (after secret redaction) and the transcript and knowledge cutoffs. Every prompt must carry the whole briefing within `max_input_bytes`. Replies from the same round stay hidden until the round commits. Each participant keeps its own native session, model, effort, and cursors.
-- **Budget.** The round reserves every member's call and discussion budget at once, or nothing. Members share one per-call timeout bounded by the remaining meeting time.
-- **Commit.** After every member finishes, replies commit in roster order, not arrival order. Any entry recorded after the cutoff, such as `USER_INPUT` or a host action, discards all staged replies. A committed `BLOCK` discards the replies that would commit after it. Every launched call is counted once, discarded replies included, and their native sessions are marked for recovery. A call that never launched is refunded.
-- **Partial rounds.** When a member fails, its cursor stays where it was and the round stays `open`. `--retry-round` reruns only the missing members, using the same briefing and cutoffs. If anything was recorded after the cutoff, the retry is refused with `ROUND_STALE`, which closes the round. Starting a new round with a new briefing closes an open round as `superseded`.
-- **Exit codes.** 0 when every member commits, 2 for a partial or failed round, 1 for a rejected request.
-- **Leaving the round.** A real sequential `invoke` or `step --execute` closes an open round (`sequential_call`), even if that call fails, so `--retry-round` cannot reuse a native session that may have seen newer context. An unanswered user-addressed `QUESTION` blocks new rounds and retries until a `USER_INPUT --reply-to` answers it. A parallel reply consumes a queued request only if the request's full text reached the participant. That means either the reply's own prompt carried it, or an earlier round delivered it to the same native session (later rounds no longer repeat it in the delta). An eligible `reply_to` chooses which request is consumed. A truncated snippet or an omitted entry stays pending. A replaced or recovered native session does not inherit earlier deliveries.
-- **Crashes.** If a host dies mid-round, host commands that add transcript entries (such as `record`, `decide`, `degrade`, and `restore`) refuse with `RECOVERY_REQUIRED` until `roundtable recover <ID>` replays committed effects such as a `BLOCK`. Recovery refunds a slot only if no launch intent was saved. A slot that recorded intent but no PID is charged as an interrupted launch. On POSIX, each member starts as an isolated Python stub, which execs the provider CLI only after its PID is saved and the round deadline is confirmed. If the host dies first, the stub exits without starting the CLI. Recovery also waits while any process in a saved process group is still running, even after the group leader has exited. On Windows, the kill-on-close Job Object provides this containment.
-- **Isolation.** `step` and `next-turn` are host-only, like `status` and `view`, because their output can show same-round replies. The runtime does not sandbox the filesystem. A participant that can read the state directory can still read peer replies, so configure an external `storage.state_dir` that the participant sandbox cannot access.
-- **State.** The first reserved round promotes a v3 session to v4. A v5 pre-approval session keeps v5. While a round runs, `status` shows its slots, and phase changes, `invoke`, and tests are refused. Ctrl-C stops every member, discards their replies, and settles their charges. After a crash, `roundtable recover <ID>` reconciles each slot by invocation ID and never relaunches one.
 
 An inspection can include the following fields.
 
@@ -820,6 +785,7 @@ An inspection can include the following fields.
   "suggested_command": "roundtable invoke RT-20261130-101012-a8c4 --participant claude --role participant --mode read-only",
   "executed": false,
   "executed_turn": null,
+  "automatic_action": null,
   "closing_recommendation": null
 }
 ```
@@ -861,12 +827,7 @@ Resolve an active `BLOCK` and record the moderator's `DECISION` with `implemente
 
 See [Role selection](workflows.md#role-selection) and [Multi-reviewer cycles](workflows.md#multi-reviewer-cycles) for assignment policies and verdict handling.
 
-Pass `--lead-proposer <PARTICIPANT>` when adopting one participant's proposal. The participant must belong to the session roster and may have been degraded since proposing the option. Omit the flag for a synthesized decision. The JSON field `lead_proposer` will be `null` and `decision.md` will display `none`.
-
-- With three or more active participants and `cross_implement=prefer`, prefer an implementer other than the lead proposer. If they are the same participant, `decide` records the decision and returns a string beginning with `CROSS_IMPLEMENT_ADVISORY:` in `warnings`.
-- With two active participants, prioritize independent review for `phase complete`. Assign the lead proposer to implement if active, and the other participant to review. If the lead proposer is degraded, keep the attribution and assign implementation and review to the two active participants.
-
-`warnings` is an empty list whenever the advisory does not apply, including when the policy is `off` or only two participants are active.
+Pass `--lead-proposer <PARTICIPANT>` to record whose proposal was adopted. Omit it for a synthesized decision, which displays `lead_proposer: null` in JSON and `none` in `decision.md`.
 
 ```bash
 roundtable unblock RT-20261130-101012-a8c4 \
@@ -882,39 +843,15 @@ roundtable decide RT-20261130-101012-a8c4 \
   --risk "Burst traffic may need tuning" --criteria "Unit tests pass"
 ```
 
-Repeat `--reviewer`, or pass `--reviewers all` (every active participant except the implementer) or `--reviewers a,b`. Duplicates, the implementer, and degraded participants are rejected. `init --mode review` accepts the same options.
+To select reviewers explicitly, repeat `--reviewer`, pass `--reviewers a,b`, or pass `--reviewers all`. In `decide`, `--reviewers all` requires an implementer and at least one eligible reviewer.
 
-With `review_policy=all` and an implementer set, omit reviewer flags to assign all eligible reviewers automatically. The policy leaves the list empty when no one is eligible. Explicit flags take precedence, and explicit `--reviewers all` requires an implementer and at least one eligible reviewer for `decide`. The returned `decision.reviewers_source` indicates an explicit choice (`cli`), policy assignment (`policy`), or absence of an assignment (`none`).
+The returned `decision.reviewers_source` indicates an explicit choice (`cli`), policy assignment (`policy`), or no assignment (`none`). See [Multi-reviewer cycles](workflows.md#multi-reviewer-cycles) for defaults and precedence.
 
 ```bash
 roundtable decide RT-20261130-101012-a8c4 --decision-id D-1 \
   --chosen "..." --rationale "..." --scope "src/" \
   --implementer codex --reviewer claude --reviewer agy --allowed-path "src/"
 ```
-
-Multi-reviewer review cycles (state schema v3):
-
-- A cycle opens on `implement -> review` (or the first review entry for a decision). It is keyed by
-  `(decision.recorded_seq, snapshot_id, review_cycle)`; history is the single source of truth.
-- Reviewers are scheduled one at a time (sequential blind review). Peer verdicts from the same
-  open cycle are hidden from later reviewers' prompts and knowledge deltas.
-- Aggregate priority is `REDESIGN > REQUEST_CHANGES > PENDING > APPROVE`. REDESIGN closes the
-  cycle early. REQUEST_CHANGES is charged to `revisions_used` once per cycle, after every reviewer
-  has submitted, and the implementer handoff carries every finding of that cycle.
-- `phase complete` requires APPROVE from every designated reviewer on the same snapshot, with the
-  worktree still at that snapshot. Full mode also requires a passing host-observed `run-test` on
-  that snapshot. Standalone `--mode review` sessions with designated reviewers need unanimous
-  approval and an unchanged snapshot, but no `run-test`, because they never edit code. If every
-  designated reviewer of a standalone review was degraded before submitting, `phase complete`
-  fails with `REVIEWERS_DEGRADED` unless `--user-approved` is passed.
-- Only `role=reviewer` invocations may submit a review verdict (`REVIEW_ROLE_REQUIRED`). Blind
-  filtering applies to every reviewer still pending in the open cycle, whatever role they are
-  invoked with. Recovery prompts in that state skip the summary and its watermark.
-- `snapshot --kind review_target`, `phase review` re-entry on a different snapshot, and `decide`
-  fail with `REVIEW_CYCLE_OPEN` while the current cycle holds verdicts (`decide` is allowed after
-  REDESIGN, or with `--user-approved`).
-- Degrading a reviewer keeps any verdict they already submitted and removes them only if they
-  had not submitted. If no reviewer remains, the next turn falls back to the user.
 
 Sample output (`unblock`, excerpt):
 
@@ -952,10 +889,10 @@ Sample output (`decide`, excerpt):
 
 ### `roundtable phase`
 
-Transition between `discuss`, `decide`, `implement`, `review`, `complete`, `paused`, and `aborted` with full safety guards. Initial `implement` entry operates directly in the invoked checkout and requires `--user-approved` or an eligible session grant via `--use-preapproval --decision-ref <DECISION_SEQ>` with a reason. A dirty checkout requires explicit approval and `--allow-dirty`.
+Transition between `discuss`, `decide`, `implement`, `review`, `complete`, `paused`, and `aborted`. Manual implementation uses `--user-approved --approval-ref <USER_INPUT_SEQ>`. Use `--allow-dirty` for an explicitly accepted dirty checkout or `--allow-drift-override` for explicitly accepted drift. See [Implementation and completion gates](workflows.md#implementation-and-completion-gates).
 
 ```bash
-roundtable phase RT-20261130-101012-a8c4 implement --user-approved
+roundtable phase RT-20261130-101012-a8c4 implement --user-approved --approval-ref 8
 roundtable phase RT-20261130-101012-a8c4 review
 roundtable phase RT-20261130-101012-a8c4 complete
 ```
@@ -995,7 +932,7 @@ Sample output:
 
 ### `roundtable run-test` & `roundtable record-test`
 
-`run-test` executes the test command directly on the host (no shell by default), checks for tree mutation, and binds observed `exit_code=0` to the exact `snapshot_id` (required for `full`-mode completion). In argv mode the program resolves from absolute `PATH` entries or an explicit path, and it is refused when it lies inside the repository (`TEST_COMMAND_IN_REPO`). This applies to a repository `.venv` interpreter and to a repository test script. Pass `--shell` to run such a repository command on purpose. The rules are the same on every platform (see [Platform policy](#platform-policy-posix-and-windows)).
+`run-test` takes a required `--command`, an optional `--timeout` in seconds, and an explicit `--shell` opt-in. It records a host-observed test for a snapshot. See [Host test execution](security.md#host-test-execution) and [Implementation and completion gates](workflows.md#implementation-and-completion-gates).
 
 ```bash
 roundtable run-test RT-20261130-101012-a8c4 \
@@ -1017,7 +954,7 @@ Sample output (`run-test`, excerpt):
 }
 ```
 
-In a separate non-`full` or manual verification session (for example, `RT-20261130-110500-plan`), `record-test` records an unobserved attestation. Do not run `record-test` after a passing `run-test` on a `full`-mode session, because it replaces `last_test` with `observed: false` and blocks `full`-mode completion.
+`record-test` records an unobserved attestation. It replaces the last test result, including a previous host-observed result.
 
 ```bash
 roundtable record-test RT-20261130-110500-plan \
@@ -1176,7 +1113,7 @@ Sample output (`restore`, excerpt):
 
 ### `roundtable override-limit`
 
-Adjust one numeric operational limit during a session. Pass `--user-approved` for explicit confirmation. For a meeting with an eligible total-time or total-call grant, pass `--use-preapproval` and the reason for extending the budget. The requested value must exceed current usage and fit within the initial grant. Any other pause reasons remain in effect.
+Adjust one numeric operational limit during a session with `--user-approved`. See [Approval modes](workflows.md#approval-modes) for automatic limits.
 
 ```bash
 roundtable override-limit RT-20261130-101012-a8c4 \
@@ -1199,7 +1136,7 @@ Sample output (`override-limit`, excerpt):
 
 ### `roundtable recover` & `roundtable replace-session`
 
-Repair a torn JSONL tail, reconcile an interrupted call, or cleanly replace a lost native sub-CLI session thread.
+`recover` repairs torn JSONL or reconciles an interrupted call. `replace-session` replaces a lost native session thread. See [Interrupted calls](workflows.md#interrupted-calls) and [Delta delivery](workflows.md#delta-delivery).
 
 If a write pauses with `SESSION_STATE_TAMPERED`, inspect the `session-tampered-*` diagnostics and ask the user how to proceed before resuming writes.
 

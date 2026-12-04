@@ -15,6 +15,7 @@ from tests._support import IS_WINDOWS, assert_private_mode, HermeticUnitTestCase
 from roundtable_rt.constants import (  # noqa: E402
     DEFAULT_LIMITS,
     PROFILE_PRESETS,
+    STATE_SCHEMA_VERSION,
     active_participants,
     redact_secrets,
     redact_secrets_deep,
@@ -105,7 +106,7 @@ class ConstantsUnitTests(HermeticUnitTestCase):
             require_participant("claude", ("agy", "codex"), "reviewer")
 
         st = {
-            "schema_version": 3,
+            "schema_version": STATE_SCHEMA_VERSION,
             "configured_participants": ["agy", "codex", "claude"],
             "participants": {"agy": {"degraded": False}, "codex": {"degraded": True}, "claude": {"degraded": False}},
         }
@@ -333,7 +334,7 @@ class UsageUnitTests(HermeticUnitTestCase):
             "id": "RT-USAGE-1",
             "title": "Usage Test",
             "host": "agy",
-            "schema_version": 3,
+            "schema_version": STATE_SCHEMA_VERSION,
             "configured_participants": ["agy", "codex", "claude"],
             "participants": {
                 p: {"degraded": False} for p in ("agy", "codex", "claude")

@@ -92,7 +92,7 @@ class EngineModuleBoundaryTests(HermeticUnitTestCase):
                 self.assertFalse(loaded & set(forbidden), f"{name} pulled in {sorted(loaded & set(forbidden))}")
 
     def test_submodules_never_import_engine_and_follow_dag(self) -> None:
-        self.assertEqual(_relative_imports("engine_state"), {"constants", "security", "storage"})
+        self.assertEqual(_relative_imports("engine_state"), {"security", "storage"})
         for name in ("engine_views", "engine_step"):
             with self.subTest(module=name):
                 self.assertNotIn("engine", _relative_imports(name))

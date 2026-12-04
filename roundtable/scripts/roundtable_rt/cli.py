@@ -9,7 +9,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from .config import (
     SCHEMA_BY_KEY,
@@ -19,7 +19,6 @@ from .config import (
     get_user_config_path,
     init_config_file,
     load_config_file,
-    resolve_config_key,
     resolve_effective_config,
     scoped_repo_root,
     set_config_value,
@@ -31,15 +30,13 @@ from .config import (
 )
 from .constants import (
     CLI_API_VERSION,
-    CROSS_IMPLEMENT_POLICIES,
     DEFAULT_HOST,
-    MAX_STATE_SCHEMA_VERSION,
-    MIN_STATE_SCHEMA_VERSION,
     PARTICIPANTS,
     RECIPES,
     REVIEW_POLICIES,
     RUNTIME_VERSION,
     SPEECH_ACT_SCHEMA_VERSION,
+    STATE_SCHEMA_VERSION,
     redact_secrets,
     redact_secrets_deep,
 )
@@ -77,6 +74,7 @@ from .engine import (
     resume_session,
     run_test_command,
     sessions_for_repo,
+    set_approval_mode,
     snapshot_action,
     step_session,
     transition_phase,
@@ -91,7 +89,6 @@ from .storage import read_json, read_transcript, state_path
 
 DURABLE_SETUP_KEYS = (
     "defaults.blind_rounds",
-    "defaults.cross_implement",
     "defaults.review_policy",
     "defaults.profile",
 )
@@ -165,8 +162,11 @@ def _parse_token_budgets(specs: list[str] | None) -> dict[str, dict[str, Any]]:
     return out
 
 
-def _print_json(data: Any) -> None:
-    print(json.dumps(data, ensure_ascii=False, indent=2))
+def _print_json(data: Any, *, file: TextIO | None = None, indent: int | None = 2) -> None:
+    try:
+        print(json.dumps(data, ensure_ascii=False, indent=indent), file=file)
+    except UnicodeEncodeError:
+        print(json.dumps(data, indent=indent), file=file)
 
 
 def _print_host_access(res: dict[str, Any]) -> None:
@@ -259,7 +259,6 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--blind-rounds", type=int, default=None, help="Number of blind opening rounds (0–4)")
     p_init.add_argument("--profile", default=None, choices=["fast", "balanced", "deep"])
     p_init.add_argument("--recipe", default=None, choices=RECIPES)
-    p_init.add_argument("--cross-implement", choices=CROSS_IMPLEMENT_POLICIES, help="Override the cross-implementation preference")
     p_init.add_argument("--review-policy", choices=REVIEW_POLICIES, help="Override the default reviewer assignment policy")
     p_init.add_argument("--model", dest="participant_models", action="append", default=[])
     p_init.add_argument("--effort", dest="participant_efforts", action="append", default=[])
@@ -290,20 +289,8 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--trust-repo-config", action="store_true")
     p_init.add_argument("--no-repo-config", action="store_true")
     p_init.add_argument(
-        "--approval-policy", choices=["manual", "auto"], default=None,
-        help="Session approval policy chosen by the user at start (default manual). 'auto' needs explicit grants",
-    )
-    p_init.add_argument(
-        "--auto-implement-path", action="append", default=[],
-        help="Grant: first implementation may proceed when the DECISION paths stay within these (repeatable; full mode)",
-    )
-    p_init.add_argument(
-        "--auto-max-total-calls", type=int, default=None,
-        help="Grant: an exhausted max_total_calls may be extended up to this cap",
-    )
-    p_init.add_argument(
-        "--auto-max-total-seconds", type=int, default=None,
-        help="Grant: an exhausted max_total_seconds may be extended up to this cap",
+        "--approval-mode", choices=["manual", "auto"], default=None,
+        help="Roundtable approval mode for this session (overrides the user default)",
     )
 
     # list
@@ -418,11 +405,11 @@ def main(argv: list[str] | None = None) -> int:
     p_ph.add_argument("--allow-dirty", action="store_true")
     p_ph.add_argument("--allow-drift-override", action="store_true")
     p_ph.add_argument("--approval-ref", type=int, default=None)
-    p_ph.add_argument(
-        "--use-preapproval", action="store_true",
-        help="Host decision: use the session's init-time grant for the first implementation (rechecked under lock)",
-    )
-    p_ph.add_argument("--decision-ref", type=int, default=None, help="Current DECISION seq bound by --use-preapproval")
+
+    p_am = sub.add_parser("approval-mode", help="Change Roundtable approval mode")
+    p_am.add_argument("session_id")
+    p_am.add_argument("mode", choices=["manual", "auto"])
+    p_am.add_argument("--user-input-ref", type=int, help="Sequence of the user's request (required to enable auto)")
 
     # snapshot
     p_snap = sub.add_parser("snapshot", help="Capture/verify Git snapshot and meeting diff")
@@ -461,16 +448,6 @@ def main(argv: list[str] | None = None) -> int:
     p_stp.add_argument("session_id")
     p_stp.add_argument("--execute", action="store_true")
     _add_text_arg(p_stp, "--task", default="")
-    p_stp.add_argument(
-        "--parallel-round", action="store_true",
-        help="Opt in: run one read-only discussion round for every active participant concurrently "
-             "from one shared briefing (requires --execute; promotes the session to state schema v4)",
-    )
-    _add_text_arg(p_stp, "--briefing", default=None)
-    p_stp.add_argument(
-        "--retry-round", action="store_true",
-        help="With --parallel-round: rerun only the missing members of the open round with its frozen briefing",
-    )
 
     # record-review
     p_rev = sub.add_parser("record-review", help="Record independent review verdict bound to snapshot")
@@ -503,10 +480,6 @@ def main(argv: list[str] | None = None) -> int:
     p_ovr.add_argument("--value", type=int, required=True)
     p_ovr.add_argument("--reason", required=True)
     p_ovr.add_argument("--user-approved", action="store_true")
-    p_ovr.add_argument(
-        "--use-preapproval", action="store_true",
-        help="Host decision: extend an exhausted total time/call budget within the init-time cap",
-    )
 
     # recover
     p_rcv = sub.add_parser("recover", help="Repair torn transcript, reconcile interrupted calls, check drift")
@@ -605,7 +578,6 @@ def main(argv: list[str] | None = None) -> int:
     p_inst.add_argument("--sha256-file", default=None, help="Path to a SHA-256 digest file for external verification")
     p_inst.add_argument("--source", default=None, help="Path to Roundtable skill source directory")
     p_inst.add_argument("--skill-only", action="store_true", help="Sync only declarative skill directories without rebuilding runtime")
-    p_inst.add_argument("--prune", action="store_true", help="Unavailable: retained runtimes may be in use by other projects")
     p_inst.add_argument("--json", dest="as_json", action="store_true")
 
     # self (runtime management & rollback)
@@ -620,10 +592,10 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     # `step` and `next-turn` render transcript-derived summaries and queue text that a sub-CLI must not
-    # see outside its frozen prompt (e.g. same-round peers of an open parallel round). Check the
+    # see outside its frozen prompt (e.g. same-round peer replies during a blind opening). Check the
     # guard before any --*-file argument is read.
     host_only_violation = (
-        args.cmd in ("status", "view", "export", "config", "install", "self", "verify", "step", "next-turn")
+        args.cmd in ("status", "view", "export", "config", "install", "self", "verify", "step", "next-turn", "approval-mode")
         and os.environ.get("ROUNDTABLE_SUBCLI") == "1"
     )
     if not host_only_violation:
@@ -674,7 +646,6 @@ def main(argv: list[str] | None = None) -> int:
                 token_budgets=_parse_token_budgets(args.token_budget),
                 profile=args.profile,
                 recipe=args.recipe,
-                cross_implement=args.cross_implement,
                 review_policy=args.review_policy,
                 participant_models=_parse_participant_models(args.participant_models),
                 participant_efforts=_parse_participant_efforts(args.participant_efforts),
@@ -682,10 +653,7 @@ def main(argv: list[str] | None = None) -> int:
                 review_base=args.review_base,
                 trust_repo_config=args.trust_repo_config,
                 use_repo_config=not args.no_repo_config,
-                approval_policy=args.approval_policy,
-                auto_implement_paths=args.auto_implement_path,
-                auto_max_total_calls=args.auto_max_total_calls,
-                auto_max_total_seconds=args.auto_max_total_seconds,
+                approval_mode=args.approval_mode,
             )
             _print_json(res)
             return 0
@@ -845,10 +813,12 @@ def main(argv: list[str] | None = None) -> int:
                     allow_dirty=args.allow_dirty,
                     allow_drift_override=args.allow_drift_override,
                     approval_ref=args.approval_ref,
-                    use_preapproval=args.use_preapproval,
-                    decision_ref=args.decision_ref,
                 )
             )
+            return 0
+
+        if args.cmd == "approval-mode":
+            _print_json(set_approval_mode(args.session_id, args.mode, args.user_input_ref))
             return 0
 
         if args.cmd == "snapshot":
@@ -886,17 +856,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "step":
-            res = step_session(
-                args.session_id, execute=args.execute, task=args.task,
-                parallel_round=args.parallel_round, briefing=args.briefing, retry_round=args.retry_round,
-            )
+            res = step_session(args.session_id, execute=args.execute, task=args.task)
             _print_json(res)
-            if args.parallel_round:
-                round_res = res.get("parallel_round") or {}
-                if round_res.get("rejected"):
-                    return 1
-                return 0 if round_res.get("ok") else 2
-            if res.get("executed") and not (res.get("invocation") or {}).get("ok"):
+            if res.get("invocation") is not None and not res["invocation"].get("ok"):
                 return 2
             return 0
 
@@ -933,7 +895,6 @@ def main(argv: list[str] | None = None) -> int:
                     args.value,
                     args.reason,
                     args.user_approved,
-                    use_preapproval=args.use_preapproval,
                 )
             )
             return 0
@@ -1063,6 +1024,7 @@ def main(argv: list[str] | None = None) -> int:
                                     for key in SETUP_CONFIG_KEYS
                                 },
                                 "repo_skipped": resolved["repo_skipped"],
+                                "warnings": resolved["warnings"],
                             }
                             _print_json(redact_secrets_deep(preview))
                         else:
@@ -1093,17 +1055,23 @@ def main(argv: list[str] | None = None) -> int:
                                     f"({resolved['state_dir']['error']})."
                                 )
                             print("See all settings with config show --effective --sources.")
+                            for warn in resolved["warnings"]:
+                                print(f"Warning: {warn}", file=sys.stderr)
                     elif args.as_json:
                         _print_json(redact_secrets_deep(resolved))
                     else:
                         print(format_effective_config_table(resolved, show_sources=args.sources))
+                        for warn in resolved["warnings"]:
+                            print(f"Warning: {warn}", file=sys.stderr)
                     return 0
-                user_vals = load_config_file(get_user_config_path(), is_repo_config=False)
+                show_warnings: list[str] = []
+                user_vals = load_config_file(get_user_config_path(), is_repo_config=False, warnings=show_warnings)
                 repo_vals = (
                     load_config_file(
                         repo_path,
                         is_repo_config=True,
                         trust_repo_config=args.trust_repo_config,
+                        warnings=show_warnings,
                     )
                     if repo_path is not None
                     else {}
@@ -1111,10 +1079,13 @@ def main(argv: list[str] | None = None) -> int:
                 raw_payload = {
                     "user": redact_secrets_deep(user_vals),
                     "repo": redact_secrets_deep(repo_vals),
+                    "warnings": show_warnings,
                 }
                 if args.as_json:
                     _print_json(raw_payload)
                 else:
+                    for warn in show_warnings:
+                        print(f"Warning: {warn}", file=sys.stderr)
                     lines: list[str] = []
                     for label, vals in (("user", user_vals), ("repo", repo_vals)):
                         if label == "repo" and repo_path is None:
@@ -1129,7 +1100,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
             if args.config_cmd == "get":
-                canonical_key = resolve_config_key(args.key)
+                canonical_key = args.key
                 if canonical_key not in SCHEMA_BY_KEY:
                     raise ValueError(f"Unknown configuration key: {args.key!r}")
                 repo_root = str(Path(args.repo).expanduser().resolve()) if args.repo else None
@@ -1188,6 +1159,8 @@ def main(argv: list[str] | None = None) -> int:
                 if args.as_json:
                     _print_json(res)
                 else:
+                    for warn in res["warnings"]:
+                        print(f"Warning: {warn}", file=sys.stderr)
                     if res["ok"]:
                         print("Configuration valid.")
                     else:
@@ -1199,15 +1172,11 @@ def main(argv: list[str] | None = None) -> int:
             payload = {
                 "runtime_version": RUNTIME_VERSION,
                 "cli_api": CLI_API_VERSION,
-                "state_schema": {
-                    "min": MIN_STATE_SCHEMA_VERSION,
-                    "max": MAX_STATE_SCHEMA_VERSION,
-                },
+                "state_schema": STATE_SCHEMA_VERSION,
                 "speech_act_schema": SPEECH_ACT_SCHEMA_VERSION,
                 "features": [
                     "sequential-blind-rounds",
-                    "parallel-discussion-rounds",
-                    "session-preapproval",
+                    "approval-mode",
                     "thin-skill",
                     "immutable-zipapp",
                     "capabilities-v1",
@@ -1231,7 +1200,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(
                     f"roundtable {payload['runtime_version']} (cli_api={payload['cli_api']}, "
-                    f"state_schema={MIN_STATE_SCHEMA_VERSION}..{MAX_STATE_SCHEMA_VERSION}, "
+                    f"state_schema={STATE_SCHEMA_VERSION}, "
                     f"python={payload['python_version']})"
                 )
             return 0
@@ -1293,7 +1262,6 @@ def main(argv: list[str] | None = None) -> int:
                 force=args.force,
                 check=args.check,
                 skill_only=args.skill_only,
-                prune=args.prune,
             )
             if args.as_json:
                 _print_json(res)
@@ -1334,7 +1302,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        _print_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
         return 1
 
     return 1

@@ -16,10 +16,9 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from roundtable_rt.constants import (  # noqa: E402
     CLI_API_VERSION,
-    MAX_STATE_SCHEMA_VERSION,
-    MIN_STATE_SCHEMA_VERSION,
     RUNTIME_VERSION,
     SPEECH_ACT_SCHEMA_VERSION,
+    STATE_SCHEMA_VERSION,
 )
 from roundtable_rt.packaging import collect_runtime_data_files  # noqa: E402
 
@@ -51,7 +50,7 @@ def build_wheel(wheel_directory: str, config_settings=None, metadata_directory=N
     manifest = {
         "runtime_version": RUNTIME_VERSION,
         "cli_api": CLI_API_VERSION,
-        "state_schema": {"min": MIN_STATE_SCHEMA_VERSION, "max": MAX_STATE_SCHEMA_VERSION},
+        "state_schema": STATE_SCHEMA_VERSION,
         "speech_act_schema": SPEECH_ACT_SCHEMA_VERSION,
         "files": {k: hashlib.sha256(v).hexdigest() for k, v in sorted(files.items())},
     }

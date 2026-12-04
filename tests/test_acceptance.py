@@ -23,7 +23,6 @@ MOCK_CLI_PY = WORKSPACE_ROOT / "tests" / "mock_cli.py"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _support import (  # noqa: E402
     IS_WINDOWS,
-    POSIX_ONLY_REASON,
     TEST_PYTHON,
     entrypoint_argv,
     home_env,
@@ -31,6 +30,7 @@ from _support import (  # noqa: E402
     link_file,
     make_mock_cli,
     make_python_exe,
+    roundtable_argv,
 )
 
 
@@ -83,9 +83,10 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.env["ROUNDTABLE_CODEX_BIN"] = str(self.codex_bin)
         self.env["ROUNDTABLE_CLAUDE_BIN"] = str(self.claude_bin)
 
-        self.meeting_sh = str(SKILL_SRC / "scripts" / "meeting.sh")
-        self.invoke_sh = str(SKILL_SRC / "scripts" / "invoke.sh")
-        self.status_sh = str(SKILL_SRC / "scripts" / "status.sh")
+        # Named source entry points run through `python -I -B roundtable_main.py` (see _support).
+        self.meeting_sh = "meeting"
+        self.invoke_sh = "invoke"
+        self.status_sh = "status"
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -103,7 +104,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             return []
         return json.loads(cfg_path.read_text(encoding="utf-8")).get("calls", [])
 
-    def _run(self, script_path: str, args: list[str], expect_ok: bool = True, env: dict | None = None) -> tuple[int, str, str]:
+    def _run(self, script_path: str | list[str], args: list[str], expect_ok: bool = True, env: dict | None = None) -> tuple[int, str, str]:
         proc = subprocess.run(
             [*entrypoint_argv(script_path), *args],
             env=env or self.env,
@@ -114,7 +115,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             self.fail(f"Command failed ({proc.returncode}): {script_path} {args}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
         return proc.returncode, proc.stdout, proc.stderr
 
-    def _json(self, script_path: str, args: list[str], expect_ok: bool = True) -> dict:
+    def _json(self, script_path: str | list[str], args: list[str], expect_ok: bool = True) -> dict:
         rc, out, err = self._run(script_path, args, expect_ok=expect_ok)
         raw = out.strip() or err.strip()
         return json.loads(raw)
@@ -128,8 +129,9 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         repo1 = _init_git_repo(self.tmp / "repo1")
         repo2 = _init_git_repo(self.tmp / "repo2")
 
-        m_sh = str(global_copy / "scripts" / "meeting.sh")
-        i_sh = str(global_copy / "scripts" / "invoke.sh")
+        copied_main = global_copy / "scripts" / "roundtable_main.py"
+        m_sh = roundtable_argv(main=copied_main)
+        i_sh = roundtable_argv("invoke", main=copied_main)
         self._set_script("codex", [{"session_id": "codex-r1"}, {"session_id": "codex-r2"}])
 
         s1 = self._json(m_sh, ["init", "--repo", str(repo1), "--title", "Repo1 Task", "--agenda", "Fix R1"])
@@ -170,7 +172,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         agy_res = self._json(self.invoke_sh, [sid, "--participant", "agy", "--role", "participant"])
         self.assertTrue(agy_res["ok"])
 
-        # Sub-CLI attempting recursive invoke.sh must be blocked by ROUNDTABLE_SUBCLI=1
+        # Sub-CLI attempting a recursive `roundtable invoke` must be blocked by ROUNDTABLE_SUBCLI=1
         self._set_script(
             "codex",
             [
@@ -1184,10 +1186,10 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 break
 
         t.join(timeout=10)
-        self.assertTrue(saw_inflight, "status.sh should observe active_call mid-flight")
+        self.assertTrue(saw_inflight, "roundtable status should observe active_call mid-flight")
         self.assertTrue(result_holder["res"]["ok"])
 
-        # After completion, status.sh must not mutate state or increment calls
+        # After completion, roundtable status must not mutate state or increment calls
         st_before = (self.state_dir / "sessions" / sid / "state.json").read_text(encoding="utf-8")
         tr_before = (self.state_dir / "sessions" / sid / "transcript.jsonl").read_text(encoding="utf-8")
         _, human_out, _ = self._run(self.status_sh, [sid])
@@ -1309,7 +1311,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
             "--content", f"Visible meeting text {fake_secret}",
         ])
         self._json(self.meeting_sh, ["summary", sid, "--content", "Reviewed summary"])
-        view_sh = str(SKILL_SRC / "scripts" / "view.sh")
+        view_sh = "view"
         selection = subprocess.run([*entrypoint_argv(view_sh), "--all", "--json", "--tail", "1"], cwd=repo / "src", env=self.env, check=True, capture_output=True, text=True)
         view = json.loads(selection.stdout)
         self.assertEqual(view["session_id"], sid)
@@ -2906,143 +2908,6 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 self.assertFalse(home.exists())
                 self.assertEqual(list(project.iterdir()), [])
 
-    @unittest.skipIf(IS_WINDOWS, POSIX_ONLY_REASON)
-    def test_verify_env_checks_only_selected_clis_and_smokes_only_sub_clis(self) -> None:
-        probe_log = self.log_dir / "verify-probes.txt"
-        env = self.env.copy()
-        for cli in ("agy", "codex", "claude"):
-            stub = self.bin_dir / cli
-            key = f"ROUNDTABLE_{cli.upper()}_BIN"
-            wrapped = shlex.quote(env[key])
-            stub.write_text(
-                '#!/usr/bin/env bash\n'
-                f'if [[ "${{ROUNDTABLE_SUBCLI:-0}}" == 1 ]]; then exec {wrapped} "$@"; fi\n'
-                'printf "%s %s | %s\\n" "${0##*/}" "$*" "${CODEX_HOME:-}" >> "$RT_VERIFY_PROBES"\n'
-                'printf "mock %s\\n" "${0##*/}"\n'
-            )
-            stub.chmod(0o755)
-            env[key] = str(stub)
-        verify = str(SKILL_SRC / "scripts/verify_env.sh")
-        env = dict(
-            env,
-            **home_env(str(self.tmp / "verify-home")),
-            PATH=f"{self.bin_dir}{os.pathsep}{self.env.get('PATH', os.defpath)}",
-            RT_VERIFY_PROBES=str(probe_log),
-            CODEX_HOME=str(self.tmp / "codex-state"),
-            CLAUDE_CONFIG_DIR=str(self.tmp / "claude-state"),
-            ROUNDTABLE_CONFIG=str(self.tmp / "verify-user.toml"),
-        )
-        Path(env["HOME"]).mkdir(parents=True, exist_ok=True)
-        codex_home = str(self.tmp / "configured-codex-state")
-        assignment = json.dumps(f"CODEX_HOME={codex_home}")
-        Path(env["ROUNDTABLE_CONFIG"]).write_text(f"[cli]\ncodex_env = [{assignment}]\n", encoding="utf-8")
-        for host, flags, expected in (
-            ("codex", ["--host", "codex"], {"agy", "codex", "claude"}),
-            ("claude", ["--host", "claude", "--participants", "claude,codex"], {"claude", "codex"}),
-            ("claude", ["--host", "claude", "--participants", "agy,claude"], {"agy", "claude"}),
-            ("agy", ["--host", "agy", "--participants", "agy,codex"], {"agy", "codex"}),
-            ("claude", ["--host", "claude", "--participants", "agy,codex"], {"agy", "codex"}),
-        ):
-            with self.subTest(host=host, flags=flags):
-                probe_log.write_text("")
-                self._set_script("agy", [{}])
-                self._set_script("codex", [{}])
-                self._set_script("claude", [{}])
-                _, stdout, _ = self._run(verify, [*flags, "--smoke"], env=env)
-                probes = probe_log.read_text().splitlines()
-                self.assertEqual({line.split()[0] for line in probes}, expected)
-                if "codex" in expected:
-                    self.assertIn(f"codex --version | {codex_home}", probes)
-                self.assertIn(f"Host / participants: {host} /", stdout)
-                self.assertIn("Roundtable state:", stdout)
-                for sub_cli in expected:
-                    self.assertIn(f"{sub_cli} state", stdout)
-                    self.assertIn(f"{sub_cli} smoke passed", stdout)
-                for cli in ("agy", "codex", "claude"):
-                    self.assertEqual(len(self._get_calls(cli)), int(cli in expected))
-                if "agy" not in expected and host != "agy":
-                    self.assertNotIn("agy", stdout)
-
-        probe_log.write_text("")
-        _, stdout, _ = self._run(verify, ["--participants", "codex,claude", "--no-auth"], env=env)
-        probes = probe_log.read_text().splitlines()
-        self.assertEqual({line.split()[0] for line in probes}, {"codex", "claude"})
-        self.assertIn("Host / participants: unspecified / codex claude", stdout)
-        self.assertNotIn("Auth Status", stdout)
-
-        probe_log.write_text("")
-        rc, _, stderr = self._run(
-            verify, ["--host", "claude", "--participants", "agy"], env=env, expect_ok=False,
-        )
-        self.assertNotEqual(rc, 0)
-        self.assertIn("MIN_PARTICIPANTS_REQUIRED", stderr)
-        self.assertEqual(probe_log.read_text(), "")
-        rc, _, stderr = self._run(verify, ["--smoke"], env=dict(env, ROUNDTABLE_SUBCLI="1"), expect_ok=False)
-        self.assertNotEqual(rc, 0)
-        self.assertIn("RECURSIVE_INVOCATION_FORBIDDEN", stderr)
-        self.assertEqual(probe_log.read_text(), "")
-
-    @unittest.skipIf(IS_WINDOWS, POSIX_ONLY_REASON)
-    def test_verify_env_diagnostic_host_markers_claude_history_and_relative_state_dir(self) -> None:
-        probe_log = self.log_dir / "verify-env-guards.txt"
-        env = self.env.copy()
-        for cli in ("agy", "codex", "claude"):
-            stub = self.bin_dir / f"{cli}-guard"
-            stub.write_text(
-                '#!/usr/bin/env bash\n'
-                'printf "%s %s | claudecode=%s | antigravity=%s | subcli=%s\\n" '
-                f'{shlex.quote(cli)} "$*" "${{CLAUDECODE:-}}" "${{ANTIGRAVITY_TEST:-}}" "${{ROUNDTABLE_SUBCLI:-}}" '
-                '>> "$RT_VERIFY_PROBES"\n'
-                f'printf "mock %s\\n" {shlex.quote(cli)}\n'
-            )
-            stub.chmod(0o755)
-            env[f"ROUNDTABLE_{cli.upper()}_BIN"] = str(stub)
-        verify = str(SKILL_SRC / "scripts/verify_env.sh")
-        cfg_path = self.tmp / "verify-guards.toml"
-        base_env = dict(
-            env,
-            **home_env(str(self.tmp / "verify-guards-home")),
-            PATH=f"{self.bin_dir}{os.pathsep}{self.env.get('PATH', os.defpath)}",
-            RT_VERIFY_PROBES=str(probe_log),
-            ROUNDTABLE_CONFIG=str(cfg_path),
-            CLAUDECODE="host-marker",
-            ANTIGRAVITY_TEST="host-agy",
-        )
-        Path(base_env["HOME"]).mkdir(parents=True, exist_ok=True)
-
-        # 1) Sub-CLI diagnostics strip host markers without setting ROUNDTABLE_SUBCLI;
-        #    configured CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 triggers [WARN], and ~ CODEX_HOME warns & skips probe.
-        cfg_path.write_text(
-            '[cli]\n'
-            'codex_env = ["CODEX_HOME=~/codex-alt"]\n'
-            'claude_env = ["CLAUDE_CODE_SKIP_PROMPT_HISTORY=1"]\n',
-            encoding="utf-8",
-        )
-        probe_log.write_text("")
-        _, stdout, _ = self._run(
-            verify, ["--host", "agy", "--participants", "agy,codex,claude", "--no-auth"], env=base_env,
-        )
-        probes = probe_log.read_text().splitlines()
-        self.assertIn("agy --version | claudecode= | antigravity= | subcli=", probes)
-        self.assertIn("codex --version | claudecode= | antigravity= | subcli=", probes)
-        self.assertIn("claude --version | claudecode= | antigravity= | subcli=", probes)
-        self.assertIn("[WARN] CLAUDE_CODE_SKIP_PROMPT_HISTORY is set", stdout)
-        self.assertIn("[WARN] codex state: configured CODEX_HOME='~/codex-alt' is not an absolute path", stdout)
-        self.assertNotIn("[OK]   codex state:", stdout)
-
-        # 2) Inherited CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 cleared via empty override in cli.claude_env reports [OK].
-        cfg_path.write_text(
-            '[cli]\n'
-            'claude_env = ["CLAUDE_CODE_SKIP_PROMPT_HISTORY="]\n',
-            encoding="utf-8",
-        )
-        probe_log.write_text("")
-        _, stdout, _ = self._run(
-            verify,
-            ["--host", "agy", "--participants", "agy,claude", "--no-auth"],
-            env=dict(base_env, CLAUDE_CODE_SKIP_PROMPT_HISTORY="1"),
-        )
-        self.assertIn("[OK]   CLAUDE_CODE_SKIP_PROMPT_HISTORY is unset", stdout)
 
 if __name__ == "__main__":
     unittest.main()

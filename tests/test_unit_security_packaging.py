@@ -18,37 +18,32 @@ from pathlib import Path
 from unittest import mock
 
 from tests._support import (
-    SCRIPTS_DIR,
     SKILL_SRC,
     WORKSPACE_ROOT,
     HermeticUnitTestCase,
     IS_WINDOWS,
-    POSIX_ONLY_REASON,
-    entrypoint_argv,
     home_env,
     init_hermetic_git_repo,
     link_dir,
     link_file,
     make_executable_script,
     make_python_exe,
+    roundtable_argv,
 )
 
 from roundtable_rt.cli_runner import resolve_cli_binary
 from roundtable_rt.config import (
-    CONFIG_KEY_ALIASES,
-    resolve_config_key,
     resolve_effective_config,
     validate_config_dict,
 )
 from roundtable_rt.constants import (
     CLI_API_VERSION,
-    MAX_STATE_SCHEMA_VERSION,
-    MIN_STATE_SCHEMA_VERSION,
     RUNTIME_VERSION,
+    STATE_SCHEMA_VERSION,
     validate_speech_act,
 )
 from roundtable_rt.engine import get_status, init_session, record_entry, step_session
-from roundtable_rt.engine_state import _load_state, migrate_state, migrate_state_if_needed
+from roundtable_rt.engine_state import _load_state
 from roundtable_rt.engine_step import _read_consistent_view
 from roundtable_rt.engine_views import list_sessions, view_session
 from roundtable_rt.git_ops import (
@@ -70,15 +65,10 @@ from roundtable_rt.packaging import (
 from roundtable_rt.security import assert_safe_runtime_location, resolve_safe_executable
 from roundtable_rt.packaging import launcher_path_for
 from roundtable_rt.storage import (
-    STATE_MIGRATIONS,
     atomic_write_json,
     read_json,
-    session_dir,
-    session_lock,
     state_path,
 )
-
-FIXTURES_DIR = WORKSPACE_ROOT / "tests" / "fixtures"
 
 
 class Phase0And1SecurityTests(HermeticUnitTestCase):
@@ -103,12 +93,12 @@ class Phase0And1SecurityTests(HermeticUnitTestCase):
         inst = install_runtime(skill_source=SKILL_SRC, bin_dir=bin_dir)
 
         commands = [
-            ([*entrypoint_argv(SCRIPTS_DIR / "meeting.sh"), "capabilities", "--json"], 0, "runtime_version"),
-            ([*entrypoint_argv(SCRIPTS_DIR / "config.sh"), "path", "--json"], 0, "user"),
-            ([*entrypoint_argv(SCRIPTS_DIR / "invoke.sh"), "--help"], 0, "usage:"),
-            ([*entrypoint_argv(SCRIPTS_DIR / "status.sh"), "--help"], 0, "usage:"),
-            ([*entrypoint_argv(SCRIPTS_DIR / "view.sh"), "--help"], 0, "usage:"),
-            ([sys.executable, "-I", "-B", str(SCRIPTS_DIR / "roundtable_main.py"), "install", "--check"], 1, ""),
+            (roundtable_argv("capabilities", "--json"), 0, "runtime_version"),
+            (roundtable_argv("config", "path", "--json"), 0, "user"),
+            (roundtable_argv("invoke", "--help"), 0, "usage:"),
+            (roundtable_argv("status", "--help"), 0, "usage:"),
+            (roundtable_argv("view", "--help"), 0, "usage:"),
+            (roundtable_argv("install", "--check"), 1, ""),
             ([inst["launcher"], "capabilities", "--json"], 0, "runtime_version"),
         ]
         if IS_WINDOWS:
@@ -123,11 +113,6 @@ class Phase0And1SecurityTests(HermeticUnitTestCase):
             if bash:
                 companion = Path(inst["launcher"]).with_name("roundtable")
                 commands.append(([bash, str(companion).replace("\\", "/"), "capabilities", "--json"], 0, "runtime_version"))
-        else:
-            commands.append(
-                ([str(SCRIPTS_DIR / "verify_env.sh"), "--host", "agy", "--participants", "agy,codex", "--no-auth"], 0,
-                 "Roundtable Environment Check"),
-            )
         for cmd, expected_rc, expected_out in commands:
             with self.subTest(cmd=cmd[0]):
                 proc = subprocess.run(cmd, cwd=hostile, env=env, capture_output=True, text=True, timeout=30)
@@ -136,7 +121,7 @@ class Phase0And1SecurityTests(HermeticUnitTestCase):
                 if expected_out:
                     self.assertIn(expected_out, proc.stdout)
 
-    def test_verify_env_and_git_root_reject_repo_local_binaries_from_subdir(self) -> None:
+    def test_host_access_and_git_root_reject_repo_local_binaries_from_subdir(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "sub-hostile-repo")
         sub = repo / "nested" / "deep"
         sub.mkdir(parents=True)
@@ -156,28 +141,21 @@ class Phase0And1SecurityTests(HermeticUnitTestCase):
                 resolve_repo_root(str(sub))
         self.assertFalse(marker.exists(), "Repo-local git must never execute from subdirectory")
 
-        if IS_WINDOWS:
-            return  # verify_env.sh below is a bash-only source diagnostic.
-        # verify_env.sh must reject repo-local codex (and never run it for --version or auth)
-        env_codex_only = os.environ.copy()
-        env_codex_only["PATH"] = f"{evil_dir}:{os.environ['PATH']}"
-        (evil_dir / "git").unlink()
-        make_executable_script(evil_dir / "python3", "#!/bin/sh\nexit 99\n")
-        proc = subprocess.run(
-            [
-                str(SCRIPTS_DIR / "verify_env.sh"), "--host", "agy", "--participants", "agy,codex",
-                "--repo", str(repo), "--no-auth", "--smoke",
-            ],
-            cwd=sub,
-            env=env_codex_only,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertFalse(marker.exists(), "verify_env.sh must never execute repo-local codex")
-        self.assertIn("rejected unsafe binary", proc.stdout)
-        self.assertIn("codex did not pass the target repository's tool checks", proc.stdout)
-        self.assertEqual(proc.returncode, 1, proc.stderr)
+        # `roundtable verify --host-access` from a nested subdirectory must report a repo-local
+        # codex as a confirmed failure and never execute it (INV-1), on every platform.
+        from roundtable_rt.preflight import verify_host_access
+
+        codex_only = repo / "codexbin"
+        make_executable_script(codex_only / "codex", f"#!/bin/sh\necho pwn > {marker}\nexit 0\n", windows_python=pwn)
+        with mock.patch.dict(os.environ, {"PATH": f"{codex_only}{os.pathsep}{os.environ['PATH']}"}):
+            report = verify_host_access(str(sub), participants=["codex"])
+        self.assertFalse(marker.exists(), "verify --host-access must never execute repo-local codex")
+        executable = [c for c in report["checks"] if c.get("participant") == "codex" and c["check"] == "executable"]
+        self.assertEqual(len(executable), 1, report["checks"])
+        self.assertEqual(executable[0]["status"], "denied")
+        self.assertEqual(executable[0]["confidence"], "confirmed")
+        self.assertIn("UNSAFE_BINARY_IN_REPO", executable[0]["detail"])
+        self.assertFalse(report["ok"])
 
     def test_self_location_guard_fails_closed_unless_roundtable_dev(self) -> None:
         os.environ.pop("ROUNDTABLE_DEV", None)
@@ -270,21 +248,6 @@ class RuntimeCompatibilityTests(HermeticUnitTestCase):
         self.assertIsInstance(payload, dict)
         return payload
 
-    def _stage_golden_v3_session(self) -> tuple[str, Path]:
-        repo = init_hermetic_git_repo(self.tmp / "v3-repo")
-        sid = "RT-20261130-000000-v300"
-        src = FIXTURES_DIR / "state_v3" / "sessions" / sid
-        dst = self.state_dir / "sessions" / sid
-        shutil.copytree(src, dst)
-        st_file = dst / "state.json"
-        st_text = st_file.read_text(encoding="utf-8").replace("__REPO_ROOT__", json.dumps(str(repo))[1:-1])  # JSON-escape Windows backslashes
-        st_file.write_text(st_text, encoding="utf-8")
-        # Fixture copies keep the repository's 0755 modes; a real session tree is private.
-        from roundtable_rt.platform_compat import harden_private_tree
-
-        harden_private_tree(self.state_dir)
-        return sid, repo
-
     def test_installed_launcher_preserves_v1_capabilities_and_setup(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "contract-repo")
         installed = install_runtime(skill_source=SKILL_SRC, bin_dir=self.tmp / "bin")
@@ -296,16 +259,15 @@ class RuntimeCompatibilityTests(HermeticUnitTestCase):
         self.assertEqual(caps["runtime_version"], RUNTIME_VERSION)
         self.assertIs(caps["is_zipapp"], True)
         self.assertEqual(Path(caps["runtime_path"]), Path(installed["archive"]))
-        bounds = caps["state_schema"]
-        self.assertIs(type(bounds["min"]), int)
-        self.assertIs(type(bounds["max"]), int)
-        self.assertEqual(bounds["min"], 3)
-        # v4 supports parallel rounds and v5 requires explicit session pre-approval.
-        self.assertEqual(bounds["max"], 5)
+        self.assertIs(type(caps["state_schema"]), int)
+        self.assertEqual(caps["state_schema"], STATE_SCHEMA_VERSION)
+        with zipfile.ZipFile(installed["archive"]) as archive:
+            manifest = json.loads(archive.read("roundtable_rt/_data/manifest.json"))
+        self.assertEqual(manifest["state_schema"], STATE_SCHEMA_VERSION)
         self.assertIsInstance(caps["features"], list)
         self.assertLessEqual(
             {"capabilities-v1", "runtime-driven-step", "state-schema-gate", "self-rollback", "recipes-tier1",
-             "parallel-discussion-rounds", "session-preapproval"},
+             "sequential-blind-rounds", "approval-mode"},
             set(caps["features"]),
         )
 
@@ -367,111 +329,9 @@ class RuntimeCompatibilityTests(HermeticUnitTestCase):
         self.assertEqual(step["status"], "paused")
         self.assertEqual(step["suggested_command"], f"roundtable status {sid}")
 
-    def test_golden_v3_session_survives_installed_runtime_upgrade_and_rollback(self) -> None:
-        """Use two builds of the current source to test switching, with a saved v3 session."""
-        sid, repo = self._stage_golden_v3_session()
-        bin_dir = self.tmp / "bin"
-        original = install_runtime(skill_source=SKILL_SRC, bin_dir=bin_dir)
-        launcher = original["launcher"]
-
-        def transcript() -> list[dict]:
-            return self._launcher_json(launcher, repo, "view", sid, "--transcript", "--json")["transcript"]
-
-        def record(summary: str) -> int:
-            return self._launcher_json(
-                launcher, repo, "record", sid, "--speaker", "agy", "--role", "participant",
-                "--type", "PROPOSE", "--summary", summary, "--content", "Check v3 continuity",
-            )["entry"]["seq"]
-
-        original_entries = transcript()
-        self.assertEqual([entry["seq"] for entry in original_entries], [1, 2])
-        self.assertEqual(original_entries[1]["summary"], "Golden v3 proposal")
-
-        # Pause through an availability failure so resume must reactivate the saved meeting.
-        env = dict(os.environ, ROUNDTABLE_CLAUDE_BIN=str(self.tmp / "no-claude"))
-        failed = self._run_launcher(launcher, repo, "step", sid, "--execute", env=env)
-        self.assertEqual(failed.returncode, 2, failed.stderr)
-        self.assertEqual(self._launcher_json(launcher, repo, "status", sid, "--json")["status"], "paused")
-        original_state = state_path(sid).read_bytes()
-
-        # A synthetic version exercises a different executable and manifest without a release download.
-        candidate_source = self.tmp / "candidate"
-        shutil.copytree(SKILL_SRC, candidate_source)
-        candidate_version = "99.0.0-compat-test"
-        constants = candidate_source / "scripts" / "roundtable_rt" / "constants.py"
-        version_line = f'RUNTIME_VERSION = "{RUNTIME_VERSION}"'
-        source = constants.read_text(encoding="utf-8")
-        self.assertIn(version_line, source)
-        constants.write_text(
-            source.replace(version_line, f'RUNTIME_VERSION = "{candidate_version}"', 1), encoding="utf-8",
-        )
-        with mock.patch("roundtable_rt.packaging.RUNTIME_VERSION", candidate_version):
-            candidate = install_runtime(skill_source=candidate_source, bin_dir=bin_dir)
-
-        self.assertNotEqual(candidate["archive"], original["archive"])
-        caps = self._launcher_json(launcher, repo, "capabilities", "--json")
-        self.assertEqual((caps["runtime_version"], caps["runtime_path"]), (candidate_version, candidate["archive"]))
-        verified = self._launcher_json(launcher, repo, "verify", "--self", "--bin-dir", str(bin_dir), "--json")
-        self.assertIs(verified["ok"], True)
-        self.assertEqual(state_path(sid).read_bytes(), original_state)
-
-        resumed = self._launcher_json(launcher, repo, "resume", sid, "--host-conversation", "golden-host")
-        self.assertEqual((resumed["session_id"], resumed["phase"], resumed["status"]), (sid, "discuss", "active"))
-        self.assertEqual(resumed["last_seq"], 2)
-        self.assertEqual(record("Written after upgrade"), 3)
-        upgraded_state = state_path(sid).read_bytes()
-
-        rolled_back = self._launcher_json(launcher, repo, "self", "rollback", "--bin-dir", str(bin_dir), "--json")
-        self.assertEqual(rolled_back["current"], Path(original["archive"]).name)
-        self.assertEqual(rolled_back["rolled_back_from"], Path(candidate["archive"]).name)
-        caps = self._launcher_json(launcher, repo, "capabilities", "--json")
-        self.assertEqual((caps["runtime_version"], caps["runtime_path"]), (RUNTIME_VERSION, original["archive"]))
-        self.assertEqual(state_path(sid).read_bytes(), upgraded_state)
-
-        resumed = self._launcher_json(launcher, repo, "resume", sid, "--host-conversation", "golden-host")
-        self.assertEqual((resumed["status"], resumed["last_seq"]), ("active", 3))
-        self.assertEqual(record("Written after rollback"), 4)
-        entries = transcript()
-        self.assertEqual(entries[:2], original_entries)
-        self.assertEqual(
-            [(entry["seq"], entry["summary"]) for entry in entries[2:]],
-            [(3, "Written after upgrade"), (4, "Written after rollback")],
-        )
-        state = read_json(state_path(sid))
-        self.assertEqual((state["schema_version"], state["last_seq"], state["recipe"]), (3, 4, "brainstorm"))
-        self.assertEqual(list(session_dir(sid).glob("state.v*.bak.json")), [])
-        self.assertEqual(state["host_conversation_id"], "golden-host")
-        self.assertEqual(state["created_by_runtime"], json.loads(original_state)["created_by_runtime"])
-
-    def test_golden_v3_fixture_loads_lists_views_and_steps_cleanly(self) -> None:
-        sid, repo = self._stage_golden_v3_session()
-        sessions = list_sessions(str(repo))
-        self.assertEqual(len(sessions), 1)
-        self.assertEqual(sessions[0]["id"], sid)
-        self.assertNotIn("incompatible", sessions[0])
-
-        on_disk_before = state_path(sid).read_bytes()
-        st = _load_state(sid)
-        self.assertEqual(st["schema_version"], 3)
-        self.assertEqual(st["reviewers"], [])
-        self.assertEqual(st["cross_implement"], "prefer")
-        self.assertFalse(st["blind_rounds"]["active"])
-        self.assertEqual(state_path(sid).read_bytes(), on_disk_before)
-
-        view = view_session(sid, "all")
-        self.assertEqual(view["session_id"], sid)
-        self.assertIn("Golden v3 proposal", view["formatted"])
-
-        step_res = step_session(sid, execute=False)
-        self.assertEqual(step_res["session_id"], sid)
-        self.assertTrue(step_res["suggested_command"].startswith("roundtable "))
-        self.assertNotIn("./scripts/", step_res["suggested_command"])
-
-        status = get_status(sid)
-        self.assertEqual(status["status"], "active")
-
     def test_unsupported_schema_versions_fail_closed_across_read_and_cli_paths(self) -> None:
-        sid, repo = self._stage_golden_v3_session()
+        repo = init_hermetic_git_repo(self.tmp / "schema-repo")
+        sid = init_session(repo=str(repo), title="Schema", agenda="Check version gate")["session_id"]
         session_state = state_path(sid)
         state = read_json(session_state)
         transcript = session_state.with_name("transcript.jsonl")
@@ -479,8 +339,10 @@ class RuntimeCompatibilityTests(HermeticUnitTestCase):
         installed = install_runtime(skill_source=SKILL_SRC, bin_dir=self.tmp / "schema-cli-bin")
 
         for version, error in (
-            (2, "UNSUPPORTED_STATE_SCHEMA"),
-            (MAX_STATE_SCHEMA_VERSION + 10, "UNSUPPORTED_STATE_SCHEMA"),
+            (3, "STATE_VERSION_MISMATCH"),
+            (4, "STATE_VERSION_MISMATCH"),
+            (5, "STATE_VERSION_MISMATCH"),
+            (STATE_SCHEMA_VERSION + 1, "STATE_VERSION_MISMATCH"),
             ("not-an-int", "INVALID_STATE_SCHEMA"),
         ):
             with self.subTest(schema_version=version):
@@ -490,8 +352,10 @@ class RuntimeCompatibilityTests(HermeticUnitTestCase):
 
                 with self.assertRaisesRegex(ValueError, error):
                     _load_state(sid)
-                with self.assertRaisesRegex(ValueError, error):
-                    _read_consistent_view(sid)
+                with mock.patch("roundtable_rt.engine_step.read_transcript") as read_entries:
+                    with self.assertRaisesRegex(ValueError, error):
+                        _read_consistent_view(sid)
+                    read_entries.assert_not_called()
                 with self.assertRaisesRegex(ValueError, error):
                     view_session(sid, "transcript")
                 with self.assertRaisesRegex(ValueError, error):
@@ -501,12 +365,20 @@ class RuntimeCompatibilityTests(HermeticUnitTestCase):
                 self.assertEqual(len(rows), 1)
                 self.assertIs(rows[0]["incompatible"], True)
                 self.assertEqual(rows[0]["schema_version"], version)
-                self.assertIn(error, rows[0]["error"])
+                diagnostic = rows[0]["error"]
+                self.assertIn(error, diagnostic)
+                self.assertIn(sid, diagnostic)
+                if type(version) is int:
+                    self.assertIn(f"uses schema_version={version}", diagnostic)
+                    self.assertIn(f"runtime expects schema_version={STATE_SCHEMA_VERSION}", diagnostic)
+                    self.assertIn("Cannot open the session because the state schema versions do not match.", diagnostic)
+                listed = self._launcher_json(installed["launcher"], repo, "list", "--repo", str(repo))
+                self.assertEqual(listed["sessions"][0]["error"], diagnostic)
 
-                for command in ("next-turn", "status", "step"):
+                for command in ("next-turn", "status", "step", "recover"):
                     result = self._run_launcher(installed["launcher"], repo, command, sid)
                     self.assertNotEqual(result.returncode, 0, command)
-                    self.assertIn(error, result.stderr)
+                    self.assertEqual(json.loads(result.stderr)["error"], diagnostic)
 
                 self.assertEqual(session_state.read_bytes(), before)
                 self.assertEqual(transcript.read_bytes(), transcript_before)
@@ -528,43 +400,7 @@ class RuntimeCompatibilityTests(HermeticUnitTestCase):
             f"roundtable invoke {session_id} --participant codex --role reviewer --mode read-only",
         )
 
-    def test_migration_chain_and_backup_before_write(self) -> None:
-        sid, _ = self._stage_golden_v3_session()
-        state_file = state_path(sid)
-        state = read_json(state_file)
-        original = read_json(state_file)
-        backup = session_dir(sid) / "state.v3.bak.json"
-        # Parallel rounds and pre-approval are opt-in; default loads never promote v3 states.
-        self.assertEqual((MIN_STATE_SCHEMA_VERSION, MAX_STATE_SCHEMA_VERSION), (3, 5))
-        self.assertEqual(STATE_MIGRATIONS, {})
-        self.assertEqual(migrate_state(state), (state, False))
-
-        def upgrade_to_v4(data: dict) -> dict:
-            data["schema_version"] = 4
-            data["review"]["migrated_flag"] = True
-            return data
-
-        migrations = {3: upgrade_to_v4}
-        migrated, changed = migrate_state(state, target_version=4, migrations=migrations)
-        self.assertTrue(changed)
-        self.assertEqual(migrated["schema_version"], 4)
-        self.assertIs(migrated["review"]["migrated_flag"], True)
-        self.assertEqual(state, original)
-
-        with (
-            mock.patch("roundtable_rt.engine_state.MAX_STATE_SCHEMA_VERSION", 4),
-            mock.patch("roundtable_rt.engine_state.atomic_write_json", wraps=atomic_write_json) as write,
-            session_lock(sid),
-        ):
-            upgraded = migrate_state_if_needed(sid, state, target_version=4, migrations=migrations)
-
-        self.assertEqual([call.args[0] for call in write.call_args_list], [backup, state_file])
-        self.assertEqual(read_json(backup), original)
-        self.assertEqual(read_json(state_file), upgraded)
-        self.assertEqual(upgraded["schema_version"], 4)
-        self.assertIs(upgraded["review"]["migrated_flag"], True)
-
-    def test_speech_act_v1_and_toml_strictness_with_config_aliases(self) -> None:
+    def test_speech_act_v1_strictness_and_config_unknown_key_warnings(self) -> None:
         # speech_act v1 rejects unknown fields
         ok, errs = validate_speech_act(
             {
@@ -585,18 +421,24 @@ class RuntimeCompatibilityTests(HermeticUnitTestCase):
         self.assertFalse(ok)
         self.assertTrue(any("unexpected_future_field" in e for e in errs))
 
-        # TOML config rejects unknown keys and forbidden repo keys
-        _, cfg_errs = validate_config_dict({"defaults.unknown_future": "x"}, is_repo_config=False)
-        self.assertTrue(any("unknown configuration key" in e for e in cfg_errs))
+        # TOML config ignores unknown keys with a warning but still rejects forbidden repo keys,
+        # secrets, and type errors.
+        cfg_warnings: list[str] = []
+        norm, cfg_errs = validate_config_dict(
+            {"defaults.unknown_future": "x", "defaults.profile": "fast"},
+            is_repo_config=False,
+            warnings=cfg_warnings,
+        )
+        self.assertEqual(cfg_errs, [])
+        self.assertEqual(norm, {"defaults.profile": "fast"})
+        self.assertEqual(len(cfg_warnings), 1)
+        self.assertIn("UNKNOWN_CONFIG_KEY: defaults.unknown_future", cfg_warnings[0])
         _, repo_errs = validate_config_dict({"cli.codex_bin": "/bin/sh"}, is_repo_config=True)
         self.assertTrue(any("forbidden in repository config" in e for e in repo_errs))
-
-        # Deprecated config key aliases resolve cleanly with deprecation warning
-        with mock.patch.dict(CONFIG_KEY_ALIASES, {"defaults.old_profile": ("defaults.profile", "0.5.0")}):
-            self.assertEqual(resolve_config_key("defaults.old_profile", warn=False), "defaults.profile")
-            norm, errs = validate_config_dict({"defaults.old_profile": "fast"}, is_repo_config=False)
-            self.assertEqual(errs, [])
-            self.assertEqual(norm["defaults.profile"], "fast")
+        _, type_errs = validate_config_dict({"defaults.profile": "turbo"}, is_repo_config=False)
+        self.assertTrue(type_errs)
+        _, untrusted_errs = validate_config_dict({"defaults.host": "codex"}, is_repo_config=True)
+        self.assertTrue(any("untrusted repository config" in e for e in untrusted_errs))
 
 
 class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):
@@ -923,12 +765,6 @@ class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):
         self.assertIsNone(status["previous"])
         self.assertTrue(verify_self(bin_dir=bin_dir)["ok"])
 
-    def test_prune_cannot_remove_archives_used_by_unrelated_projects(self) -> None:
-        bin_dir = self.tmp / "no-prune"
-        with self.assertRaisesRegex(ValueError, "PRUNE_UNAVAILABLE"):
-            run_sync_or_install(skill_source=SKILL_SRC, bin_dir=bin_dir, prune=True)
-        self.assertFalse(bin_dir.exists())
-
     def test_verify_self_fails_closed_on_missing_launcher_meta_or_mismatch(self) -> None:
         empty_bin = self.tmp / "empty-bin"
         empty_bin.mkdir()
@@ -1047,8 +883,9 @@ class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):
                 self.assertIn("roundtable_rt/_data/rules/authentication.md", names)
                 self.assertIn("roundtable_rt/_data/prompts/reviewer.md", names)
                 self.assertIn("roundtable_rt/_data/schemas/speech_act.schema.json", names)
-                self.assertIn("roundtable_rt/_data/templates/config.toml", names)
-                self.assertIn("roundtable_rt/_data/manifest.json", names)
+                self.assertFalse(any(name.startswith("roundtable_rt/_data/templates/") for name in names))
+                manifest = json.loads(zf.read("roundtable_rt/_data/manifest.json"))
+                self.assertEqual(manifest["state_schema"], STATE_SCHEMA_VERSION)
                 wheel_site = self.tmp / "wheel-site"
                 zf.extractall(wheel_site)
 

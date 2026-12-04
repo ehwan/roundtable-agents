@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from _support import SCRIPTS_DIR  # noqa: F401  (adds runtime package to sys.path)
 
@@ -148,6 +149,32 @@ class PlatformCompatTests(unittest.TestCase):
         found = resolve_safe_executable("fakecli", env_path=str(bin_dir))
         self.assertEqual(Path(found).name.lower(), "fakecli.exe")
         self.assertIsNone(resolve_safe_executable("missingcli", env_path=str(bin_dir)))
+
+    def test_windows_suffix_policy_keeps_pathext_order_and_explicit_paths(self) -> None:
+        with mock.patch.object(platform_compat, "IS_WINDOWS", True):
+            with mock.patch.dict(os.environ, {"PATHEXT": ".CMD;.JS;.EXE;.PS1;.BAT"}):
+                self.assertEqual(platform_compat.executable_suffixes(), [".cmd", ".exe", ".bat"])
+                base = Path("tools") / "cli"
+                self.assertEqual(
+                    platform_compat.candidate_executables(base),
+                    [Path("tools") / "cli.cmd", Path("tools") / "cli.exe", Path("tools") / "cli.bat"],
+                )
+                # An explicit launchable suffix is never PATHEXT-expanded; other suffixes are.
+                self.assertEqual(platform_compat.candidate_executables(Path("tools") / "cli.EXE"), [Path("tools") / "cli.EXE"])
+                self.assertEqual(
+                    platform_compat.candidate_executables(Path("tools") / "cli.js"),
+                    [Path("tools") / "cli.js.cmd", Path("tools") / "cli.js.exe", Path("tools") / "cli.js.bat"],
+                )
+            env = {k: v for k, v in os.environ.items() if k != "PATHEXT"}
+            with mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(platform_compat.executable_suffixes(), [".com", ".exe", ".bat", ".cmd"])
+            for name, expected in (("tool.bat", True), ("tool.COM", True), ("tool.ps1", False), ("tool", False)):
+                target = self.tmp / name
+                target.write_bytes(b"x")
+                with self.subTest(name=name):
+                    self.assertIs(platform_compat.is_executable_file(target), expected)
+                target.unlink()
+            self.assertFalse(platform_compat.is_executable_file(self.tmp / "missing.exe"))
 
     @unittest.skipIf(IS_WINDOWS, "POSIX executable-bit semantics")
     def test_resolve_safe_executable_requires_exec_bit_on_posix(self) -> None:

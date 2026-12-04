@@ -109,7 +109,7 @@ def main() -> int:
         import subprocess
 
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from _support import entrypoint_argv  # bash wrapper on POSIX, its Python target on Windows
+        from _support import entrypoint_argv  # isolated `python -I -B roundtable_main.py invoke`
 
         invoke_sh = behavior["try_recursive_invoke"]
         p = subprocess.run([*entrypoint_argv(invoke_sh), "RT-TEST", "--participant", "claude"], capture_output=True, text=True)

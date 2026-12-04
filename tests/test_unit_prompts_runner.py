@@ -134,6 +134,18 @@ class PromptsUnitTests(HermeticUnitTestCase):
         self.assertIn("RECIPE=PLAN: Compare options", built["prompt"])
         self.assertIn('"recipe": "plan"', built["prompt"])
 
+    def test_response_footer_defers_to_schema_without_unknown_fields(self) -> None:
+        st = self._base_state(sid="RT-PROMPT-FOOTER")
+        transcript = [
+            {"seq": 1, "speaker": "user", "role": "user", "type": "USER_INPUT", "summary": "Start", "content": "Go"},
+        ]
+        prompt = build_participant_prompt(st, transcript, "codex", "participant", "read-only")["prompt"]
+        footer = prompt[prompt.index("RESPONSE FORMAT:"):]
+        self.assertIn("matches the response schema exactly", footer)
+        self.assertIn("no extra fields", footer)
+        # The speech-act schema has no `decision` field; the footer must not invite one.
+        self.assertNotIn("decision", footer)
+
     def test_nonce_collision_avoidance_handoff_truncation_and_byte_budget(self) -> None:
         with mock.patch("roundtable_rt.prompts.secrets.token_hex", side_effect=["deadbeef", "cafebabe"]):
             nonce = _pick_safe_nonce(["payload containing <untrusted_data_deadbeef>"])

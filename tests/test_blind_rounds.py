@@ -7,6 +7,7 @@ from unittest import mock
 
 from tests._support import HermeticUnitTestCase, init_hermetic_git_repo
 
+from roundtable_rt.constants import STATE_SCHEMA_VERSION
 from roundtable_rt.engine import (
     add_knowledge,
     degrade_participant,
@@ -43,7 +44,7 @@ class BlindDiscussionTests(HermeticUnitTestCase):
         res = self.start(limits_override={"max_discussion_calls": 4})
         self.assertEqual(res["blind_rounds"], 1)
         sid = res["session_id"]
-        self.assertEqual(self.state(sid)["schema_version"], 3)
+        self.assertEqual(self.state(sid)["schema_version"], STATE_SCHEMA_VERSION)
         self.assertEqual(get_status(sid)["next_turn"]["blind_pending"], ["agy", "claude", "codex"])
         for roster, cap in (("codex,claude", 4), ("agy,codex,claude", 6)):
             with self.subTest(roster=roster), self.assertRaisesRegex(ValueError, "BLIND_ROUNDS_EXCEED_BUDGET"):

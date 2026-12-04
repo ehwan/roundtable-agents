@@ -6,6 +6,7 @@ import unittest
 
 from tests._support import TEST_PYTHON, HermeticUnitTestCase, init_hermetic_git_repo
 
+from roundtable_rt.constants import STATE_SCHEMA_VERSION
 from roundtable_rt.engine import (
     _build_handoff_for_invocation,
     add_knowledge,
@@ -57,12 +58,10 @@ class MultiReviewerFlowTests(HermeticUnitTestCase):
     def test_default_single_reviewer_state_shape(self) -> None:
         sid, _, snap = self._session("single", ["claude"])
         st = _load_state(sid)
-        self.assertEqual((st["reviewers"], st["schema_version"]), (["claude"], 3))
+        self.assertEqual((st["reviewers"], st["schema_version"]), (["claude"], STATE_SCHEMA_VERSION))
         raw = read_json(state_path(sid))
         for section in (raw, raw["decision"], raw["review"]):
             self.assertNotIn("reviewer", section)
-            section["reviewer"] = "codex"
-        atomic_write_json(state_path(sid), raw)
         result = record_review(sid, "claude", "REQUEST_CHANGES", snap, "high", "fix", "fix it")
         self.assertNotIn("reviewer", result["review"])
         st = read_json(state_path(sid))

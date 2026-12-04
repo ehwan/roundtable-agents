@@ -23,7 +23,6 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from _support import (  # noqa: E402
     IS_WINDOWS,
-    POSIX_ONLY_REASON,
     HermeticUnitTestCase,
     entrypoint_argv,
     home_env,
@@ -46,6 +45,7 @@ from roundtable_rt.config import (  # noqa: E402
     validate_config_entry,
     validate_state_root,
 )
+from roundtable_rt.constants import STATE_SCHEMA_VERSION  # noqa: E402
 from roundtable_rt.git_ops import capture_git_snapshot  # noqa: E402
 
 
@@ -111,10 +111,11 @@ class RoundtableConfigTests(unittest.TestCase):
         self.env["ROUNDTABLE_CODEX_BIN"] = str(self.codex_bin)
         self.env["ROUNDTABLE_CLAUDE_BIN"] = str(self.claude_bin)
 
-        self.meeting_sh = str(SCRIPTS_DIR / "meeting.sh")
-        self.config_sh = str(SCRIPTS_DIR / "config.sh")
-        self.invoke_sh = str(SCRIPTS_DIR / "invoke.sh")
-        self.status_sh = str(SCRIPTS_DIR / "status.sh")
+        # Named source entry points run through `python -I -B roundtable_main.py` (see _support).
+        self.meeting_sh = "meeting"
+        self.config_sh = "config"
+        self.invoke_sh = "invoke"
+        self.status_sh = "status"
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -126,19 +127,17 @@ class RoundtableConfigTests(unittest.TestCase):
         return proc.returncode, proc.stdout, proc.stderr
 
     def test_template_matches_schema_and_contributes_zero_overrides(self) -> None:
-        template_path = SKILL_SRC / "templates" / "config.toml"
-        self.assertTrue(template_path.exists(), "roundtable/templates/config.toml must exist")
-        on_disk = template_path.read_text(encoding="utf-8")
+        # `config init` renders the template from CONFIG_SCHEMA; there is no checked-in copy to drift.
+        self.assertFalse((SKILL_SRC / "templates").exists(), "static config template was retired")
         generated = render_config_template("user")
-        self.assertEqual(on_disk, generated, "Checked-in template drifted from CONFIG_SCHEMA")
 
         # Untouched template parses cleanly and pins zero overrides
-        self.assertEqual(parse_toml_subset(on_disk), {})
+        self.assertEqual(parse_toml_subset(generated), {})
 
         # Every schema option must appear documented in the template
         for opt in CONFIG_SCHEMA:
-            self.assertIn(f"[{opt.section}]", on_disk)
-            self.assertIn(f"# {opt.name} = ", on_disk)
+            self.assertIn(f"[{opt.section}]", generated)
+            self.assertIn(f"# {opt.name} = ", generated)
 
         # Repo template excludes forbidden keys
         repo_tpl = render_config_template("repo")
@@ -148,6 +147,8 @@ class RoundtableConfigTests(unittest.TestCase):
         self.assertIn("[defaults]", repo_tpl)
         self.assertIn("[models]", repo_tpl)
         self.assertIn("[effort]", repo_tpl)
+        self.assertIn("[approval]", repo_tpl)
+        self.assertIn("allowed: manual; default: \"manual\"; repo: may require manual approval", repo_tpl)
 
         # Optional tomllib parity check on Python 3.11+
         if sys.version_info >= (3, 11):
@@ -156,7 +157,7 @@ class RoundtableConfigTests(unittest.TestCase):
             sample = (
                 '[defaults]\nprofile = "fast"\nreview_policy = "all"\ntest_timeout = 120\n'
                 'status_interval = 0.5\nparticipants = ["agy", "codex"]\n'
-                '[export]\nauto_to_repo = true\n'
+                '[token_budgets.codex]\nstrict = true\n'
             )
             ours = parse_toml_subset(sample)
             stdlib = tomllib.loads(sample)
@@ -164,7 +165,7 @@ class RoundtableConfigTests(unittest.TestCase):
             self.assertEqual(ours["defaults.test_timeout"], stdlib["defaults"]["test_timeout"])
             self.assertEqual(ours["defaults.status_interval"], stdlib["defaults"]["status_interval"])
             self.assertEqual(ours["defaults.participants"], stdlib["defaults"]["participants"])
-            self.assertEqual(ours["export.auto_to_repo"], stdlib["export"]["auto_to_repo"])
+            self.assertEqual(ours["token_budgets.codex.strict"], stdlib["token_budgets"]["codex"]["strict"])
 
     def test_strict_toml_parser_accepts_subset_and_rejects_unsupported_constructs(self) -> None:
         valid = (
@@ -175,15 +176,15 @@ class RoundtableConfigTests(unittest.TestCase):
             '[defaults]\n'
             'participants = ["agy", "codex"]\n'
             'status_interval = 2.5\n'
-            '[export]\n'
-            'auto_to_repo = true\n'
+            '[token_budgets.codex]\n'
+            'strict = true\n'
         )
         parsed = parse_toml_subset(valid)
         self.assertEqual(parsed["models.codex"], "gpt-5.4")
         self.assertEqual(parsed["models.claude"], "claude-sonnet-4-6")
         self.assertEqual(parsed["defaults.participants"], ["agy", "codex"])
         self.assertEqual(parsed["defaults.status_interval"], 2.5)
-        self.assertTrue(parsed["export.auto_to_repo"])
+        self.assertTrue(parsed["token_budgets.codex.strict"])
 
         # Strings containing `#` must not truncate
         with_hash = '[defaults]\nreview_base = "feat#123"\n'
@@ -301,18 +302,7 @@ class RoundtableConfigTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("STATE_DIR_INSIDE_REPO", err)
 
-        # Environment verification and the source installer enforce storage scope.
-        if not IS_WINDOWS:  # verify_env.sh is a bash-only source diagnostic.
-            verify_sh = str(SCRIPTS_DIR / "verify_env.sh")
-            rc, _, err = self._run(
-                verify_sh,
-                ["--host", "agy", "--repo", str(repo), "--no-auth"],
-                expect_ok=False,
-                env=bad_env,
-            )
-            self.assertNotEqual(rc, 0)
-            self.assertIn("STATE_DIR_INSIDE_REPO", err)
-
+        # The source installer enforces storage scope too.
         shutil.copytree(SCRIPTS_DIR.parent, repo / "roundtable")
         rc, _, err = self._run(
             sys.executable,
@@ -468,11 +458,12 @@ class RoundtableConfigTests(unittest.TestCase):
         self.assertIn("model_reasoning_effort=low", calls[0]["args"])
         self.assertIn("model_reasoning_effort=high", calls[1]["args"])
 
-    def test_auto_export_to_repo_on_complete_and_user_state_dir(self) -> None:
+    def test_removed_auto_export_key_warns_and_manual_export_uses_dir(self) -> None:
         repo = _init_git_repo(self.tmp / "export-repo")
         custom_state = self.tmp / "cfg-custom-state"
 
-        # Configure storage.state_dir and export.auto_to_repo in user config (unset ROUNDTABLE_STATE_DIR)
+        # A legacy export.auto_to_repo key is ignored with a warning; storage.state_dir and
+        # export.dir still apply (unset ROUNDTABLE_STATE_DIR).
         self.user_cfg.parent.mkdir(parents=True, exist_ok=True)
         self.user_cfg.write_text(
             f"[storage]\nstate_dir = '{custom_state}'\n"
@@ -496,12 +487,20 @@ class RoundtableConfigTests(unittest.TestCase):
         init_res = json.loads(out)
         sid = init_res["session_id"]
         self.assertTrue(init_res["state_dir"].startswith(str(custom_state.resolve())))
+        self.assertTrue(
+            any("UNKNOWN_CONFIG_KEY: export.auto_to_repo" in w for w in init_res["config_warnings"]),
+            init_res["config_warnings"],
+        )
 
-        # Completing session triggers redacted auto-export under .roundtable/archive/<sid>
+        # Completing the session never exports automatically.
         _, comp_out, _ = self._run(self.meeting_sh, ["phase", sid, "complete"], env=env_no_state)
         comp_res = json.loads(comp_out)
-        self.assertTrue(comp_res["auto_export"]["ok"])
+        self.assertNotIn("auto_export", comp_res)
         exported_dir = repo / ".roundtable" / "archive" / sid
+        self.assertFalse(exported_dir.exists())
+
+        # Explicit export writes redacted copies under the configured export.dir.
+        self._run(self.meeting_sh, ["export", sid, "--to-repo"], env=env_no_state)
         self.assertTrue((exported_dir / "transcript.md").is_file())
         self.assertEqual((repo / ".roundtable" / ".gitignore").read_text(encoding="utf-8"), "*\n")
 
@@ -530,7 +529,6 @@ class RoundtableConfigTests(unittest.TestCase):
         for key, val in (
             ("defaults.host", "codex"),
             ("defaults.participants", ["codex", "claude"]),
-            ("export.auto_to_repo", True),
             ("export.dir", ".roundtable/custom"),
             ("token_budgets.codex.strict", True),
         ):
@@ -539,18 +537,22 @@ class RoundtableConfigTests(unittest.TestCase):
             _, errs_trusted = validate_config_dict({key: val}, is_repo_config=True, trust_repo_config=True)
             self.assertEqual(errs_trusted, [], f"{key} should pass in trusted repo config: {errs_trusted}")
 
-        # 3) Host does not need to be in participants; invalid participants and removed defaults.moderator fail validation
+        # 3) Host does not need to be in participants; invalid participants fail validation while
+        #    removed keys such as defaults.moderator are ignored with a warning.
         _, errs_decoupled = validate_config_dict(
             {"defaults.host": "codex", "defaults.participants": ["agy", "claude"]},
             is_repo_config=False,
         )
         self.assertEqual(errs_decoupled, [])
+        cross_warnings: list[str] = []
         _, errs_cross = validate_config_dict(
             {"defaults.host": "codex", "defaults.participants": ["agy"], "defaults.moderator": "claude"},
             is_repo_config=False,
+            warnings=cross_warnings,
         )
         self.assertTrue(any("MIN_PARTICIPANTS_REQUIRED" in e for e in errs_cross))
-        self.assertTrue(any("defaults.moderator" in e for e in errs_cross))
+        self.assertFalse(any("defaults.moderator" in e for e in errs_cross))
+        self.assertTrue(any("UNKNOWN_CONFIG_KEY: defaults.moderator" in w for w in cross_warnings))
 
         # 5) Escape sequences, export.dir traversal rejection, symlink config rejection, unset on missing file
         escaped = parse_toml_subset('[defaults]\nreview_base = "line1\\nline2\\t\\"q\\"\\\\"\n')
@@ -612,7 +614,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
 
     def _run_config(self, repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [*entrypoint_argv(SCRIPTS_DIR / "config.sh"), *args],
+            [*entrypoint_argv("config"), *args],
             cwd=repo,
             text=True,
             capture_output=True,
@@ -620,7 +622,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
 
     def _run_meeting(self, repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [*entrypoint_argv(SCRIPTS_DIR / "meeting.sh"), *args],
+            [*entrypoint_argv("meeting"), *args],
             cwd=repo,
             text=True,
             capture_output=True,
@@ -634,25 +636,29 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         )
         return json.loads(result.stdout)
 
-    def test_cross_implement_configuration_and_decide_flags(self) -> None:
+    def test_removed_cross_implement_key_is_ignored_and_decide_keeps_lead_proposer(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "project")
         key = "defaults.cross_implement"
-        self.assertEqual(resolve_effective_config()["values"][key], "prefer")
-        with self.assertRaisesRegex(ValueError, r"defaults\.cross_implement"):
-            validate_config_entry(key, "always")
+        self.assertNotIn(key, SCHEMA_BY_KEY)
+        self.assertNotIn(key, resolve_effective_config()["values"])
 
+        # A legacy repository key no longer breaks init; it is reported as a warning.
         (repo / ".roundtable.toml").write_text('[defaults]\ncross_implement = "off"\n', encoding="utf-8")
-        inherited = self._start_meeting(repo)
-        self.assertEqual(inherited["cross_implement"], "off")
-        self.assertIn(key, inherited["repo_config_applied"])
-
-        meeting = self._start_meeting(repo, "--cross-implement", "prefer")
+        meeting = self._start_meeting(repo)
+        self.assertNotIn("cross_implement", meeting)
+        self.assertNotIn(key, meeting["repo_config_applied"])
+        self.assertTrue(any(f"UNKNOWN_CONFIG_KEY: {key}" in w for w in meeting["config_warnings"]))
         session = Path(meeting["state_dir"])
         state = json.loads((session / "state.json").read_text(encoding="utf-8"))
-        self.assertEqual(meeting["cross_implement"], "prefer")
-        self.assertEqual(state["cross_implement"], "prefer")
-        self.assertEqual(state["schema_version"], 3)
-        self.assertEqual(state["config_snapshot"]["sources"][key], "flag")
+        self.assertNotIn("cross_implement", state)
+        self.assertEqual(state["schema_version"], STATE_SCHEMA_VERSION)
+
+        # The init flag is gone.
+        removed_flag = self._run_meeting(
+            repo, "init", "--repo", str(repo), "--title", "x", "--agenda", "y", "--host", "codex",
+            "--cross-implement", "prefer", check=False,
+        )
+        self.assertNotEqual(removed_flag.returncode, 0)
 
         result = self._run_meeting(
             repo, "decide", meeting["session_id"], "--decision-id", "D-1",
@@ -661,9 +667,29 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         )
         decision = json.loads(result.stdout)
         self.assertEqual(decision["decision"]["lead_proposer"], "codex")
-        self.assertEqual(len(decision["warnings"]), 1)
-        self.assertTrue(decision["warnings"][0].startswith("CROSS_IMPLEMENT_ADVISORY:"))
+        self.assertEqual(decision["warnings"], [])
         self.assertIn("- **Lead Proposer**: codex", (session / "decision.md").read_text(encoding="utf-8"))
+
+    def test_unknown_key_warnings_redact_credential_shaped_names(self) -> None:
+        # A bare TOML key may itself look like a credential; hosts relay these warnings verbatim.
+        repo = init_hermetic_git_repo(self.tmp / "project")
+        synthetic = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1"
+        (repo / ".roundtable.toml").write_text(f"[defaults]\n{synthetic} = 1\n", encoding="utf-8")
+
+        meeting = self._start_meeting(repo)
+        self.assertTrue(meeting["config_warnings"])
+        self.assertNotIn(synthetic, json.dumps(meeting))
+        self.assertTrue(any("UNKNOWN_CONFIG_KEY" in w and "[REDACTED_SECRET]" in w for w in meeting["config_warnings"]))
+
+        repo_flag = ("--repo", str(repo))
+        for args in (("show", *repo_flag), ("show", *repo_flag, "--json"), ("validate", *repo_flag, "--json")):
+            with self.subTest(command=args):
+                shown = self._run_config(repo, *args)
+                self.assertEqual(shown.returncode, 0, shown.stderr)
+                output = shown.stdout + shown.stderr
+                self.assertNotIn(synthetic, output)
+                self.assertIn("UNKNOWN_CONFIG_KEY", output)
+                self.assertIn("[REDACTED_SECRET]", output)
 
     def test_setup_preview_uses_sources_and_detects_first_project_meeting(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "project")
@@ -893,7 +919,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         setup = json.loads(preview.stdout)
         self.assertEqual(setup["recipe"], "brainstorm")
         self.assertEqual(setup["recipe_overrides"], ["defaults.profile", "defaults.mode"])
-        durable_keys = ["defaults.blind_rounds", "defaults.cross_implement", "defaults.review_policy", "defaults.profile"]
+        durable_keys = ["defaults.blind_rounds", "defaults.review_policy", "defaults.profile"]
         self.assertEqual(setup["durable_setup_keys"], durable_keys)
         self.assertEqual(set(setup["settings"]), {*durable_keys, "defaults.mode"})
         self.assertIn("apply to this meeting only", setup["persistence_note"])
@@ -957,6 +983,25 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self.assertNotEqual(bad_set.returncode, 0)
         self.assertIn("Unknown configuration key", bad_set.stderr)
 
+        # Unknown keys already present in a config file are ignored with a warning, never fatal.
+        repo_config.write_text(
+            '[defaults]\nmode = "full"\nreview_policy = "all"\nhost = "codex"\nfuture_option = 1\n',
+            encoding="utf-8",
+        )
+        warn_preview = self._run_config(repo, "show", "--setup", "--json")
+        self.assertEqual(warn_preview.returncode, 0, warn_preview.stderr)
+        warn_setup = json.loads(warn_preview.stdout)
+        self.assertTrue(any("UNKNOWN_CONFIG_KEY: defaults.future_option" in w for w in warn_setup["warnings"]))
+        validated = self._run_config(repo, "validate", "--repo", str(repo), "--trust-repo-config", "--json")
+        self.assertEqual(validated.returncode, 0, validated.stderr)
+        validated_json = json.loads(validated.stdout)
+        self.assertTrue(validated_json["ok"])
+        self.assertTrue(any("defaults.future_option" in w for w in validated_json["warnings"]))
+        repo_config.write_text(
+            '[defaults]\nmode = "full"\nreview_policy = "all"\nhost = "codex"\n',
+            encoding="utf-8",
+        )
+
         # Explicit CLI flags beat --recipe in resolve_effective_config and meeting init
         resolved = resolve_effective_config(
             repo_root=repo,
@@ -974,7 +1019,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         with self.assertRaises(ValueError):
             resolve_effective_config(repo_root=repo, recipe="unknown")
 
-        # meeting.sh init --recipe brainstorm matches setup preview and surfaces recipe in status/view/list
+        # `roundtable init --recipe brainstorm` matches setup preview and surfaces recipe in status/view/list
         brainstorm = self._start_meeting(repo, "--recipe", "brainstorm")
         self.assertEqual(brainstorm["recipe"], "brainstorm")
         self.assertEqual(brainstorm["mode"], "discuss")
@@ -1135,78 +1180,6 @@ class RoundtableSetupTests(HermeticUnitTestCase):
             self.assertIn("not writable", text_preview.stdout)
         finally:
             readonly_parent.chmod(0o700)
-
-    @unittest.skipIf(IS_WINDOWS, POSIX_ONLY_REASON)
-    def test_verify_env_rejects_old_python_before_loading_config(self) -> None:
-        old_python = make_executable_script(
-            self.fake_bin / "python3",
-            "#!/bin/sh\n"
-            f"exec {shlex.quote(sys.executable)} -IB - \"$@\" <<'PY'\n"
-            "import sys\n"
-            "args = sys.argv[1:]\n"
-            "if '-c' not in args:\n"
-            "    sys.exit('configuration ran before the version check')\n"
-            "sys.version_info = (3, 9, 99)\n"
-            "exec(args[args.index('-c') + 1])\n"
-            "PY\n",
-        )
-        original = (SCRIPTS_DIR / "verify_env.sh").read_text(encoding="utf-8")
-        system_candidates = "/usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3"
-        self.assertIn(system_candidates, original)
-        # Substitute the trusted install candidates in a disposable copy.
-        verify = make_executable_script(
-            self.tmp / "verify-with-old-system-python.sh",
-            original.replace(system_candidates, shlex.quote(str(old_python)), 1),
-        )
-        cwd = self.tmp / "target"
-        cwd.mkdir()
-        result = subprocess.run(
-            [str(verify), "--no-auth"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("[MISS] Python 3.10+ is required.", result.stderr)
-        self.assertNotIn("configuration ran before", result.stderr)
-        self.assertEqual(result.stdout, "")
-
-    @unittest.skipIf(IS_WINDOWS, POSIX_ONLY_REASON)
-    def test_verify_env_detects_broken_symlinks_and_emits_agy_sandbox_hints(self) -> None:
-        repo = init_hermetic_git_repo(self.tmp / "verify-agy-repo")
-        os.environ.pop("ROUNDTABLE_STATE_DIR", None)
-        broken_bin = self.tmp / "broken-bin"
-        broken_bin.mkdir()
-        (broken_bin / "python3").symlink_to(sys.executable)
-        (broken_bin / "agy").symlink_to(self.fake_bin / "agy")
-        (broken_bin / "codex").symlink_to(self.tmp / "unmounted-codex" / "bin" / "codex")
-        (broken_bin / "claude").symlink_to(self.tmp / "unmounted-claude" / "claude")
-
-        env = os.environ.copy()
-        env["PATH"] = f"{broken_bin}:/usr/bin:/bin"
-        result = subprocess.run(
-            [
-                str(SCRIPTS_DIR / "verify_env.sh"),
-                "--host",
-                "agy",
-                "--repo",
-                str(repo),
-                "--no-auth",
-            ],
-            cwd=repo,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Host / participants: agy / agy codex claude", result.stdout)
-        self.assertIn(f"State directory : {(repo / '.roundtable-tmp').resolve()}", result.stdout)
-        self.assertIn("broken symlink", result.stdout)
-        self.assertIn("host sandbox may hide it", result.stdout)
-        self.assertIn("AGY terminal sandbox hides home paths", result.stdout)
-        self.assertIn("Request Review", result.stdout)
 
 
 if __name__ == "__main__":

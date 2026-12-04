@@ -32,7 +32,7 @@ from .constants import PARTICIPANTS, redact_secrets
 from .platform_compat import IS_WINDOWS, is_link_like, private_dir_problem
 
 # Per-CLI login/cache home: env override name and default relative to the child's home directory.
-# Mirrors verify_env.sh. Only path metadata is inspected; nothing below these directories is opened.
+# Only path metadata is inspected; nothing below these directories is opened.
 CLI_HOME_HINTS: dict[str, tuple[str | None, str]] = {
     "agy": (None, ".gemini/antigravity-cli"),
     "claude": ("CLAUDE_CONFIG_DIR", ".claude"),
@@ -461,8 +461,11 @@ def check_participant(participant: str, work_root: Path, *, explicit: bool) -> l
     try:
         binary = resolve_cli_binary(participant, repo_root=work_root)
     except (OSError, ValueError) as exc:
+        # Policy refusals (e.g. UNSAFE_BINARY_IN_REPO, INV-1) carry no errno; keep their reason.
+        reason = None if getattr(exc, "errno", None) else str(exc)
         out.append(_check("executable", "resolve executable", participant=participant,
-                          status=_status_for_error(exc) if isinstance(exc, OSError) else "error", exc=exc))
+                          status=_status_for_error(exc) if isinstance(exc, OSError) else "error", exc=exc,
+                          detail=reason))
     else:
         if not binary:
             out.append(_check(

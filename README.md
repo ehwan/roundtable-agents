@@ -75,16 +75,16 @@ Use `$roundtable` in Codex and `/roundtable` in Claude Code and Antigravity.
 
 | Command | What it does |
 | --- | --- |
-| `$roundtable <task>` | Run the default full workflow. After a read-only discussion and decision, you approve implementation. One participant implements in the active checkout, the host runs tests, and another participant reviews the exact tested snapshot. |
+| `$roundtable <task>` | Run the default full workflow. After a read-only discussion and decision, implementation follows the meeting's approval mode. One participant implements in the active checkout, the host runs tests, and another participant reviews the exact tested snapshot. |
 | `$roundtable review [focus]` | Get an independent review against `HEAD` by default, including uncommitted changes and untracked files. Use `--base <ref>` for a committed branch diff. |
 | `$roundtable plan <task>` | Discuss the design in read-only mode and record a `DECISION` with proposed paths and acceptance criteria. |
 | `$roundtable brainstorm <topic>` | Explore options and trade-offs in a fast, read-only discussion with an eight-call budget. |
 
 For `plan` and `brainstorm`, `step` reports `closing_recommendation` to help you decide when to wrap up. [Recipe closing guidance](docs/commands.md#recipe-closing-guidance)
 
-To shorten discussion, the host can opt in to parallel rounds with `step --execute --parallel-round`. In each round, every participant answers one shared briefing at the same time. The host then summarizes the replies into the next briefing, and `--retry-round` reruns only the participants who failed. Discussion stays sequential by default. Implementation and review always stay serial. [Parallel discussion rounds](docs/commands.md#parallel-discussion-rounds-opt-in)
+During blind opening rounds, participants submit one at a time without seeing replies from the same round. [Opening rounds and dynamic turns](docs/workflows.md#opening-rounds-and-dynamic-turns)
 
-The first-run setup previews blind rounds, cross-implementation, reviewer assignment, and profile. Apply preferences to one meeting, the current repository, or all repositories. [First-meeting setup](roundtable/SKILL.md#0-capability-check--first-meeting-setup) · [Workflow recipes](roundtable/SKILL.md#workflow-recipes) · [Install and invoke](roundtable/SKILL.md#install-and-invoke)
+The first-run setup previews blind rounds, reviewer assignment, and profile. Apply preferences to one meeting, the current repository, or all repositories. [First-meeting setup](roundtable/SKILL.md#0-capability-check--first-meeting-setup) · [Workflow recipes](roundtable/SKILL.md#workflow-recipes) · [Install and invoke](docs/commands.md#install-from-source)
 
 Use the Roundtable user config to pass environment variables to individual CLI participants, such as a separate `CODEX_HOME` for Codex. [Per-CLI environment settings](docs/commands.md#per-cli-environment-settings)
 
@@ -102,6 +102,8 @@ The host moderates the meeting, mediates tools/tests, and records decisions. Any
 
 ## How It Works
 
+Manual approval is the default. Set `approval.mode = "auto"` to advance routine gates within the recorded decision. [Approval modes](docs/workflows.md#approval-modes)
+
 ### Full workflow and meeting modes
 
 ```mermaid
@@ -110,7 +112,7 @@ flowchart TD
         Blind["Blind opening rounds"] --> Dynamic["Dynamic discussion"]
     end
     subgraph S2["Stage 2 · Plan & Decide"]
-        Decide["Record DECISION and roles"] --> Approval["User approves implementation"]
+        Decide["Record DECISION and roles"] --> Approval["Authorize implementation"]
     end
     subgraph S3["Stage 3 · Implement & Test"]
         Write["Single-writer implementation"] --> Test["Host runs tests"]
@@ -133,7 +135,7 @@ flowchart TD
 | `plan` | 1 → 2 (up to `DECISION`) | Recorded decision, no implementation |
 | `review` | 4 (diff against `HEAD` by default, or `--base`) | `APPROVE`, or reported findings for `REQUEST_CHANGES` / `REDESIGN`. Host testing is optional. |
 
-To act on a read-only result, start a new `full` meeting with the user-approved scope. [Workflow details](docs/workflows.md)
+Start a new `full` meeting to act on a read-only result. In auto, the host can carry forward implementation already included in the original request. [Read-only endings and handoffs](docs/workflows.md#read-only-endings-and-handoffs)
 
 ### Discussion and planning
 
@@ -170,7 +172,7 @@ sequenceDiagram
 ```mermaid
 flowchart TD
     Decide["Moderator assigns writer and reviewer(s)"]
-    Decide --> Approval["User approves"]
+    Decide --> Approval["Authorize implementation"]
     Approval --> Write["Writer implements"]
     Write --> Test["Host runs tests"]
     Test -->|Fail| Write
@@ -192,10 +194,12 @@ One reviewer runs by default. To opt in to multiple reviewers, set `review_polic
 
 ## Reference
 
-- [Skill guide and installation](roundtable/SKILL.md)
+- [Skill guide](roundtable/SKILL.md)
+- [Installation, host skill directories, and the real-host smoke checklist](docs/commands.md#1-environment--installation)
 - [Workflow details and policy options](docs/workflows.md)
 - [Commands, sample output, and profiles](docs/commands.md)
-- [Commented configuration template](roundtable/templates/config.toml)
+- [Security boundaries, CLI argv, and provider policy sources](docs/security.md)
+- [Configuration commands](docs/commands.md#2-configuration-commands-roundtable-config) (`roundtable config init` writes a commented template)
 - [Contributor guidelines and test command](AGENT.md)
 
-*Note: Following Google's December 1, 2026 Antigravity policy update explicitly permitting unmodified `agy` headless/subagent invocation from another harness, Antigravity participates on equal footing with Codex and Claude Code. [Google Antigravity Terms, Section 6](https://antigravity.google/terms) · [Provider policy rules](roundtable/rules/authentication.md#provider-policy-sources)*
+*Note: Following Google's December 1, 2026 Antigravity policy update explicitly permitting unmodified `agy` headless/subagent invocation from another harness, Antigravity participates on equal footing with Codex and Claude Code. [Google Antigravity Terms, Section 6](https://antigravity.google/terms) · [Provider policy sources](docs/security.md#provider-policy-sources)*

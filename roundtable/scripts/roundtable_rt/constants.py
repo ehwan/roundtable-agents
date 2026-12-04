@@ -22,11 +22,8 @@ from .adapters import (
 RUNTIME_VERSION = "0.3.0"
 SKILL_VERSION = RUNTIME_VERSION
 CLI_API_VERSION = 1
-MIN_STATE_SCHEMA_VERSION = 3
-MAX_STATE_SCHEMA_VERSION = 5
-# Ordinary sessions persist v3. Older runtimes must fail closed on sessions using newer gates.
-PARALLEL_ROUND_SCHEMA_VERSION = 4
-PREAPPROVAL_STATE_SCHEMA_VERSION = 5
+STATE_SCHEMA_VERSION = 6
+AUTO_AUTHORIZATION_SOURCE = "approval.mode:auto"
 SPEECH_ACT_SCHEMA_VERSION = 1
 
 PARTICIPANTS = registered_participant_ids()
@@ -87,8 +84,6 @@ ROLES = ("host", "moderator", "participant", "implementer", "reviewer", "user", 
 MODES = ("full", "discuss", "plan", "review")
 PROFILES = ("fast", "balanced", "deep")
 RECIPES = ("review", "plan", "brainstorm")
-CROSS_IMPLEMENT_POLICIES = ("off", "prefer")
-DEFAULT_CROSS_IMPLEMENT_POLICY = "prefer"
 REVIEW_POLICIES = ("single", "all")
 DEFAULT_REVIEW_POLICY = "single"
 PHASES = ("discuss", "decide", "implement", "review", "complete", "paused", "aborted")
@@ -203,14 +198,8 @@ RECIPE_DEFINITIONS: dict[str, dict[str, Any]] = {
             "RECIPE=REVIEW: Inspect the target diff and surrounding repository files read-only, "
             "report concrete severity-ranked findings bound to snapshot_id, and note any unverified scope."
         ),
-        "closing": {
-            "template_sections": ["verdict", "snapshot_id", "findings", "unverified_scope"],
-            "close_actions": ["record-review", "complete"],
-            # Metadata only: record-review cannot run in discuss, so no closing recommendation is surfaced
-            # even when --mode discuss overrides the recipe mode.
-            "recommend_in_discuss": False,
-            "handoff_hint": "Start a full-mode meeting with the findings as agenda to implement the requested changes.",
-        },
+        # No "closing": review sessions close through record-review outside discuss, so step never
+        # surfaces a closing recommendation for them, even when --mode discuss overrides the recipe mode.
     },
     "plan": {
         "overrides": {

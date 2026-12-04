@@ -26,28 +26,32 @@ if str(SCRIPTS_DIR) not in sys.path:
 # Microsoft Store alias, so use the (quoted) interpreter running the suite.
 TEST_PYTHON = f'"{sys.executable}"' if IS_WINDOWS else "python3"
 
-# Thin bash entry points that only exec ``python3 -I -B roundtable_main.py "$@"``.
-PYTHON_ENTRYPOINT_SCRIPTS = frozenset({"meeting.sh", "invoke.sh", "status.sh", "config.sh", "view.sh"})
-POSIX_ONLY_REASON = "bash-only source diagnostic (verify_env.sh); native Windows uses 'roundtable verify --self'"
+ROUNDTABLE_MAIN = SCRIPTS_DIR / "roundtable_main.py"
+
+# Named source entry points: the subcommand prefix each one runs through the isolated
+# ``python -I -B roundtable_main.py`` command (the same on POSIX and Windows).
+ENTRY_POINTS: dict[str, tuple[str, ...]] = {
+    "meeting": (),
+    "invoke": ("invoke",),
+    "status": ("status",),
+    "config": ("config",),
+    "view": ("view",),
+}
 
 
-def entrypoint_argv(script_path: str | Path) -> list[str]:
-    """Argv that runs a source entry point: the bash wrapper on POSIX, its Python target on Windows.
+def roundtable_argv(*subcommand: str, main: str | Path = ROUNDTABLE_MAIN) -> list[str]:
+    """Argv that runs the source checkout CLI in an isolated interpreter (``-I -B``)."""
+    return [sys.executable, "-I", "-B", str(main), *subcommand]
 
-    The ``*.sh`` wrappers are a one-line ``exec python3 -I -B roundtable_main.py``; Windows cannot
-    exec them, so tests call the identical isolated-Python command instead.
-    """
-    path = Path(script_path)
-    if IS_WINDOWS and path.name in PYTHON_ENTRYPOINT_SCRIPTS:
-        # Mirror the wrapper's own exec line (e.g. ``roundtable_main.py invoke "$@"``) instead of guessing.
-        import re
 
-        text = path.read_text(encoding="utf-8")
-        match = re.search(r'^exec python3 -I -B "\$\{SCRIPT_DIR\}/roundtable_main\.py"((?: [a-z-]+)*) "\$@"$', text, re.M)
-        if match is None:
-            raise RuntimeError(f"Unrecognised entry-point wrapper {path}")
-        return [sys.executable, "-I", "-B", str(path.with_name("roundtable_main.py")), *match.group(1).split()]
-    return [str(path)]
+def entrypoint_argv(entry: str | Path | list[str]) -> list[str]:
+    """Argv for a named entry point (``"meeting"``, ``"invoke"``, ...), an explicit argv list, or
+    any other program path (run as-is)."""
+    if isinstance(entry, list):
+        return list(entry)
+    if isinstance(entry, str) and entry in ENTRY_POINTS:
+        return roundtable_argv(*ENTRY_POINTS[entry])
+    return [str(entry)]
 
 
 def home_env(home: str | Path) -> dict[str, str]:

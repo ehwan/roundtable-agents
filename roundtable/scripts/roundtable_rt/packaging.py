@@ -26,10 +26,9 @@ from .adapters import local_skill_dirs as _adapter_local_skill_dirs
 from .config import get_external_fallback_state_root, validate_configured_state_root
 from .constants import (
     CLI_API_VERSION,
-    MAX_STATE_SCHEMA_VERSION,
-    MIN_STATE_SCHEMA_VERSION,
     RUNTIME_VERSION,
     SPEECH_ACT_SCHEMA_VERSION,
+    STATE_SCHEMA_VERSION,
     get_skill_dir,
     get_state_root,
 )
@@ -211,14 +210,14 @@ def select_python_interpreter(preferred: str | None = None) -> tuple[str, str, l
 
 
 def collect_runtime_data_files(skill_source: Path) -> dict[str, bytes]:
-    """Collect SKILL.md, rules/, prompts/, schemas/, and templates/ bytes keyed by relative path."""
+    """Collect SKILL.md, rules/, prompts/, and schemas/ bytes keyed by relative path."""
     data: dict[str, bytes] = {}
     skill_md = skill_source / "SKILL.md"
     if not skill_md.is_file():
         raise FileNotFoundError(f"Required skill file missing: {skill_md}")
     data["SKILL.md"] = skill_md.read_bytes()
 
-    for folder in ("rules", "prompts", "schemas", "templates"):
+    for folder in ("rules", "prompts", "schemas"):
         src_folder = skill_source / folder
         if not src_folder.is_dir():
             continue
@@ -233,7 +232,7 @@ def collect_runtime_data_files(skill_source: Path) -> dict[str, bytes]:
 
 
 def build_zipapp_bytes(skill_source: Path | None = None) -> tuple[bytes, str, dict[str, Any]]:
-    """Build a deterministic, stdlib-only Python zipapp (.pyz) embedding code, thin skill docs, schema, template, and manifest."""
+    """Build a deterministic, stdlib-only Python zipapp (.pyz) embedding code, thin skill docs, schema, and manifest."""
     source = (skill_source or get_skill_dir()).resolve()
     bundled_pkg = get_runtime_path().parent
     if skill_source is None and (bundled_pkg / "_data" / "SKILL.md").is_file():
@@ -267,10 +266,7 @@ def build_zipapp_bytes(skill_source: Path | None = None) -> tuple[bytes, str, di
     manifest: dict[str, Any] = {
         "runtime_version": RUNTIME_VERSION,
         "cli_api": CLI_API_VERSION,
-        "state_schema": {
-            "min": MIN_STATE_SCHEMA_VERSION,
-            "max": MAX_STATE_SCHEMA_VERSION,
-        },
+        "state_schema": STATE_SCHEMA_VERSION,
         "speech_act_schema": SPEECH_ACT_SCHEMA_VERSION,
         "files": file_hashes,
     }
@@ -681,7 +677,6 @@ def install_runtime(
         "python": py_bin,
         "python_version": py_ver,
         "previous": new_meta.get("previous"),
-        "pruned": [],
         "warnings": warnings,
     }
 
@@ -1313,11 +1308,8 @@ def run_sync_or_install(
     force: bool = False,
     check: bool = False,
     skill_only: bool = False,
-    prune: bool = False,
 ) -> dict[str, Any]:
     """Install or check the current user’s runtime and three thin skills."""
-    if prune:
-        raise ValueError("PRUNE_UNAVAILABLE: active archives cannot be determined across all projects")
     source = _resolve_skill_source(skill_source)
 
     target_bin = (bin_dir or default_bin_dir()).expanduser().resolve()

@@ -7,7 +7,7 @@ import os
 import time
 from typing import Any
 
-from .approval_policy import preapproved_write_hold
+from .approval_mode import approval_mode, pending_auto_input
 from .constants import (
     CLOSING_WRAP_UP_RATIO,
     HOST_SPEAKER,
@@ -25,7 +25,6 @@ from .storage import (
     blind_round_pending_participants,
     has_review_for_current_decision,
     implementation_decision_approved,
-    load_and_migrate_state_dict,
     read_json,
     read_transcript,
     review_cycle_is_current,
@@ -62,11 +61,11 @@ def _has_unapproved_full_decision(state: dict[str, Any]) -> bool:
 
 
 def _awaiting_implementation_approval(state: dict[str, Any]) -> bool:
-    """Return True when an active full-mode meeting has a recorded DECISION awaiting user approval."""
+    """Return True when a recorded DECISION is ready for implementation authorization."""
     if state.get("status") != "active" or state.get("active_call"):
         return False
     phase = state.get("phase")
-    if phase not in ("discuss", "decide") and not (phase == "implement" and state.get("approval_policy")):
+    if phase not in ("discuss", "decide", "implement"):
         return False
     if not _has_unapproved_full_decision(state):
         return False
@@ -109,6 +108,8 @@ def _awaiting_implementation_approval(state: dict[str, Any]) -> bool:
 def _decision_suggested_command(session_id: str, state: dict[str, Any]) -> str | None:
     """Return the suggested follow-up command immediately after recording a DECISION."""
     if _awaiting_implementation_approval(state):
+        if approval_mode(state) == "auto":
+            return f"roundtable step {session_id} --execute"
         return f"roundtable phase {session_id} implement --user-approved --approval-ref <USER_INPUT_SEQ>"
     if (
         state.get("status") == "active"
@@ -117,6 +118,23 @@ def _decision_suggested_command(session_id: str, state: dict[str, Any]) -> str |
         and not any(not b.get("resolved") for b in (state.get("blocks") or []))
     ):
         return f"roundtable phase {session_id} complete --reason '<REASON>'"
+    return None
+
+
+def _automatic_input_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -> dict[str, Any] | None:
+    pending = pending_auto_input(state, transcript)
+    directive = _pending_user_directive(state, active_participants(state))
+    if pending is not None or directive is not None:
+        ref_seq = pending if pending is not None else directive["ref_seq"]
+        return {"next_speaker": HOST_SPEAKER, "role": "host", "ref_seq": ref_seq,
+                "reason": f"Address user input #{ref_seq} before automatic implementation"}
+    questions = _unresolved_questions(state, transcript)
+    if questions:
+        question = next(entry for entry in transcript if entry["seq"] == questions[0])
+        target = question["target"]
+        role = "user" if target == "user" else "moderator" if target == MODERATOR_SPEAKER else "participant"
+        return {"next_speaker": target, "role": role, "ref_seq": question["seq"], "priority": 4,
+                "reason": f"Answer question #{question['seq']} before automatic implementation"}
     return None
 
 
@@ -200,19 +218,17 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
                 "role": "moderator",
                 "reason": f"Unresolved BLOCK #{active_blocks[0]['seq']} must be resolved",
             }
-        if state.get("approval_policy") and not implementation_decision_approved(state):
+        auto = approval_mode(state) == "auto"
+        if auto:
+            input_turn = _automatic_input_turn(state, transcript)
+            if input_turn:
+                return input_turn
+        if state.get("decision") and not implementation_decision_approved(state):
             return {
-                "next_speaker": "user",
-                "role": "user",
-                "reason": "The current implementation decision needs explicit approval",
-            }
-        pending_input = preapproved_write_hold(state, transcript)
-        if pending_input is not None:
-            return {
-                "next_speaker": "user",
-                "role": "user",
-                "reason": f"PENDING_USER_INPUT: consider user input #{pending_input} before re-approving implementation",
-                "awaiting_user_approval": True,
+                "next_speaker": HOST_SPEAKER if auto else "user",
+                "role": "host" if auto else "user",
+                "reason": "The current implementation decision needs authorization",
+                "automatic_phase": "implement" if auto else None,
             }
         impl = state.get("implementer")
         if impl:
@@ -224,6 +240,12 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
 
     if phase in ("discuss", "decide") and _awaiting_implementation_approval(state):
         dec_id = (state.get("decision") or {}).get("decision_id", "")
+        if approval_mode(state) == "auto":
+            input_turn = _automatic_input_turn(state, transcript)
+            if input_turn:
+                return input_turn
+            return {"next_speaker": HOST_SPEAKER, "role": "host", "automatic_phase": "implement",
+                    "reason": f"Automatic implementation gate for decision {dec_id}"}
         return {
             "next_speaker": "user",
             "role": "user",
@@ -389,6 +411,8 @@ def _suggest_command(session_id: str, status: dict[str, Any]) -> str | None:
         if _active_call_is_stale(status["active_call"]):
             return f"roundtable recover {session_id}"
         return status_command
+    if status.get("automatic_budget"):
+        return f"roundtable step {session_id} --execute"
     if status["status"] == "paused":
         return status_command
     if status["status"] != "active":
@@ -397,6 +421,8 @@ def _suggest_command(session_id: str, status: dict[str, Any]) -> str | None:
         return f"roundtable phase {session_id} implement --user-approved --approval-ref <USER_INPUT_SEQ>"
 
     turn = status["next_turn"] or {}
+    if turn.get("automatic_phase"):
+        return f"roundtable step {session_id} --execute"
     speaker = turn.get("next_speaker")
     role = turn.get("role") or "participant"
     phase = status["phase"]
@@ -441,14 +467,6 @@ def _suggest_command(session_id: str, status: dict[str, Any]) -> str | None:
             "--chosen '<CHOSEN_OPTION>' --rationale '<RATIONALE>' --scope '<SCOPE>' "
             "--implementer <IMPLEMENTER> --reviewer <REVIEWER> --allowed-path <PATH>"
         )
-
-    # An incomplete parallel round is advertised for retry only after every host, user, approval,
-    # BLOCK, and moderator gate above has passed, and only while nothing was recorded after its cutoff.
-    pr = status.get("parallel_round") or {}
-    if phase == "discuss" and pr.get("status") == "open" and pr.get("missing") and not pr.get("batch"):
-        cutoff = int(pr.get("cutoff_seq") or 0)
-        if int(status.get("last_seq") or 0) - cutoff == len(pr.get("submitted") or {}):
-            return f"roundtable step {session_id} --execute --parallel-round --retry-round"
 
     sub_cli_turn = _step_sub_cli_turn(status)
     if sub_cli_turn:
@@ -530,15 +548,13 @@ def _read_consistent_view(
     transcript: list[dict[str, Any]] = []
     for _ in range(max(1, attempts)):
         before = sp.read_bytes()
-        transcript = read_transcript(session_id, ignore_corrupt_tail=True)
-        after = sp.read_bytes()
-        state = load_and_migrate_state_dict(json.loads(after.decode("utf-8")), session_id=session_id)
+        state = json.loads(before.decode("utf-8"))
+        validate_state_schema(state, session_id=session_id)
         assert_safe_runtime_location(state.get("repo_root"))
+        transcript = read_transcript(session_id, ignore_corrupt_tail=True)
         last_tr_seq = int(transcript[-1].get("seq", 0)) if transcript else 0
-        if before == after and last_tr_seq <= int(state.get("last_seq", 0)):
+        if before == sp.read_bytes() and last_tr_seq <= int(state.get("last_seq", 0)):
             return state, transcript, True
-    validate_state_schema(state, session_id=session_id)
-    assert_safe_runtime_location(state.get("repo_root"))
     return state, transcript, False
 
 
@@ -557,7 +573,6 @@ def _build_closing_recommendation(
     closing = (RECIPE_DEFINITIONS.get(recipe or "", {}) or {}).get("closing")
     if (
         not closing
-        or closing.get("recommend_in_discuss") is False
         or state.get("status") != "active"
         or state.get("phase") != "discuss"
         or _has_unapproved_full_decision(state)

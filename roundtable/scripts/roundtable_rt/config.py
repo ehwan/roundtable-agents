@@ -11,7 +11,6 @@ import math
 import os
 import re
 import stat
-import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,9 +36,7 @@ from .security import assert_safe_runtime_location
 
 from .adapters import all_host_env_names, all_host_env_prefixes, list_adapters
 from .constants import (
-    CROSS_IMPLEMENT_POLICIES,
     DEFAULT_BLIND_ROUNDS,
-    DEFAULT_CROSS_IMPLEMENT_POLICY,
     DEFAULT_HOST,
     DEFAULT_LIMITS,
     DEFAULT_REVIEW_POLICY,
@@ -88,7 +85,7 @@ class ConfigOption:
     value_type: str  # "str" | "int" | "float" | "bool" | "str_list"
     default: Any
     description: str
-    repo_policy: str  # "safe" | "lower_only" | "trusted_only" | "forbidden"
+    repo_policy: str  # "safe" | "lower_only" | "manual_only" | "trusted_only" | "forbidden"
     choices: tuple[str, ...] | None = None
     min_value: int | float | None = None
     example: Any = None
@@ -98,6 +95,17 @@ class ConfigOption:
 
 
 CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
+    ConfigOption(
+        key="approval.mode",
+        section="approval",
+        name="mode",
+        value_type="str",
+        default="manual",
+        choices=("manual", "auto"),
+        nullable=False,
+        description="Roundtable approval mode. Only the user or init flag can enable auto.",
+        repo_policy="manual_only",
+    ),
     # [storage]
     ConfigOption(
         key="storage.state_dir",
@@ -117,27 +125,13 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
     ),
     # [export]
     ConfigOption(
-        key="export.auto_to_repo",
-        section="export",
-        name="auto_to_repo",
-        value_type="bool",
-        default=False,
-        description=(
-            "Automatically export redacted Markdown copies (transcript, summary, decision, review) "
-            "to <repo>/.roundtable/ when a session reaches phase complete."
-        ),
-        repo_policy="trusted_only",
-        example=False,
-        nullable=False,
-    ),
-    ConfigOption(
         key="export.dir",
         section="export",
         name="dir",
         value_type="str",
         default=None,
         description=(
-            "Optional subdirectory under <repo>/.roundtable/ used by auto-export or default export "
+            "Optional default destination under <repo>/.roundtable/ for `roundtable export --to-repo` "
             "(for example: .roundtable/archive). Must remain strictly inside .roundtable/."
         ),
         repo_policy="trusted_only",
@@ -208,17 +202,6 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         nullable=False,
     ),
     ConfigOption(
-        key="defaults.cross_implement",
-        section="defaults",
-        name="cross_implement",
-        value_type="str",
-        default=DEFAULT_CROSS_IMPLEMENT_POLICY,
-        description="Default preference for assigning implementation to someone other than the lead proposer (off or prefer).",
-        repo_policy="safe",
-        choices=CROSS_IMPLEMENT_POLICIES,
-        nullable=False,
-    ),
-    ConfigOption(
         key="defaults.review_policy",
         section="defaults",
         name="review_policy",
@@ -257,7 +240,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         name="status_interval",
         value_type="float",
         default=1.0,
-        description="Default polling interval in seconds for `status.sh --watch`.",
+        description="Default polling interval in seconds for `roundtable status --watch`.",
         repo_policy="safe",
         min_value=0.1,
         example=1.0,
@@ -488,6 +471,7 @@ SCHEMA_BY_KEY: dict[str, ConfigOption] = {opt.key: opt for opt in CONFIG_SCHEMA}
 SECTION_ORDER: tuple[str, ...] = (
     "storage",
     "export",
+    "approval",
     "defaults",
     "models",
     "effort",
@@ -499,6 +483,7 @@ SECTION_ORDER: tuple[str, ...] = (
 SECTION_HEADERS: dict[str, str] = {
     "storage": "Live session storage (trusted user config only)",
     "export": "Redacted Markdown export to <repo>/.roundtable/",
+    "approval": "Roundtable approval mode",
     "defaults": "Default session options (overridden by CLI flags on `roundtable init`)",
     "models": "Default sub-CLI models",
     "effort": "Default sub-CLI thinking / reasoning effort levels",
@@ -1365,24 +1350,14 @@ def validate_config_entry(key: str, value: Any) -> Any:
     raise ValueError(f"{key}: unsupported type {opt.value_type}")
 
 
-# Deprecated key alias registry: old_key -> (canonical_key, removal_version).
-# Empty in cli_api=1; future key renames register here so older configs keep working with a warning.
-CONFIG_KEY_ALIASES: dict[str, tuple[str, str]] = {}
+def unknown_config_key_warning(key: str, path: Path | str | None = None) -> str:
+    """Warning text for a key this runtime does not know (ignored, never fatal).
 
-
-def resolve_config_key(key: str, *, warn: bool = True) -> str:
-    """Resolve deprecated config key aliases to canonical keys, emitting a deprecation warning."""
-    alias = CONFIG_KEY_ALIASES.get(key)
-    if alias is None:
-        return key
-    canonical, removal_version = alias
-    if warn:
-        print(
-            f"Warning: config key {key!r} is deprecated and will be removed in {removal_version}; "
-            f"use {canonical!r} instead.",
-            file=sys.stderr,
-        )
-    return canonical
+    Key names and paths come from config files and are shown to hosts verbatim, so the whole
+    message is redacted: a credential-shaped identifier never reaches init/config output.
+    """
+    where = f" in {path}" if path is not None else ""
+    return redact_secrets(f"UNKNOWN_CONFIG_KEY: {key}{where} is not a known configuration key and was ignored")
 
 
 def validate_config_dict(
@@ -1390,16 +1365,22 @@ def validate_config_dict(
     *,
     is_repo_config: bool = False,
     trust_repo_config: bool = False,
+    warnings: list[str] | None = None,
+    source_path: Path | str | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Validate all parsed entries and return (normalized_dict, error_messages)."""
+    """Validate all parsed entries and return (normalized_dict, error_messages).
+
+    Unknown keys are ignored with a warning (appended to ``warnings`` when given) so removed or
+    newer keys never break config loading. Policy, secret, type, and range violations stay errors.
+    """
     normalized: dict[str, Any] = {}
     errors: list[str] = []
 
-    for raw_key, raw_val in data.items():
-        key = resolve_config_key(raw_key)
+    for key, raw_val in data.items():
         opt = SCHEMA_BY_KEY.get(key)
         if opt is None:
-            errors.append(f"{key}: unknown configuration key")
+            if warnings is not None:
+                warnings.append(unknown_config_key_warning(key, source_path))
             continue
         if is_repo_config:
             if opt.repo_policy == "forbidden":
@@ -1415,6 +1396,8 @@ def validate_config_dict(
                 continue
         try:
             val = validate_config_entry(key, raw_val)
+            if is_repo_config and opt.repo_policy == "manual_only" and val != "manual":
+                raise ValueError(f"REPO_CONFIG_FORBIDDEN_VALUE: {key} can only be manual in repository config")
         except ValueError as exc:
             errors.append(str(exc))
             continue
@@ -1436,6 +1419,7 @@ def load_config_file(
     *,
     is_repo_config: bool = False,
     trust_repo_config: bool = False,
+    warnings: list[str] | None = None,
 ) -> dict[str, Any]:
     """Read, parse, and validate one config file. Returns {} when missing."""
     if not path.exists():
@@ -1450,6 +1434,8 @@ def load_config_file(
         parsed,
         is_repo_config=is_repo_config,
         trust_repo_config=trust_repo_config,
+        warnings=warnings,
+        source_path=path,
     )
     if errors:
         raise ValueError(f"Invalid config in {path}:\n" + "\n".join(f"  - {e}" for e in errors))
@@ -1516,7 +1502,17 @@ def resolve_effective_config(
     validated_recipe = validate_recipe_name(recipe)
     assert_safe_runtime_location(repo_root)
     user_path = get_user_config_path()
-    user_cfg = load_config_file(user_path, is_repo_config=False) if user_path.exists() else {}
+    config_warnings: list[str] = []
+    user_cfg = (
+        load_config_file(user_path, is_repo_config=False, warnings=config_warnings)
+        if user_path.exists()
+        else {}
+    )
+    if (
+        user_cfg.get("approval.mode") == "auto" and repo_root is not None
+        and user_path.resolve().is_relative_to(Path(repo_root).resolve())
+    ):
+        raise ValueError("REPO_CONFIG_FORBIDDEN_VALUE: repository files cannot enable auto through the user config path")
 
     repo_path = get_repo_config_path(repo_root) if (repo_root and use_repo_config) else None
     repo_cfg: dict[str, Any] = {}
@@ -1527,16 +1523,18 @@ def resolve_effective_config(
         if not repo_path.is_file():
             raise ValueError(f"CONFIG_NOT_A_FILE: {repo_path} is not a regular file")
         raw_repo = parse_toml_subset(repo_path.read_text(encoding="utf-8"))
-        for raw_key, raw_val in raw_repo.items():
-            key = resolve_config_key(raw_key)
+        for key, raw_val in raw_repo.items():
             opt = SCHEMA_BY_KEY.get(key)
             if opt is None:
-                raise ValueError(f"Invalid config in {repo_path}: unknown configuration key {key!r}")
+                config_warnings.append(unknown_config_key_warning(key, repo_path))
+                continue
             if opt.repo_policy == "forbidden":
                 raise ValueError(
                     f"REPO_CONFIG_FORBIDDEN_KEY: {key} is never allowed in {REPO_CONFIG_FILENAME}"
                 )
             val = validate_config_entry(key, raw_val)
+            if opt.repo_policy == "manual_only" and val != "manual":
+                raise ValueError(f"REPO_CONFIG_FORBIDDEN_VALUE: {key} can only be manual in repository config")
             if opt.repo_policy == "trusted_only" and not trust_repo_config:
                 repo_skipped.append({"key": key, "reason": "requires --trust-repo-config"})
                 continue
@@ -1611,6 +1609,8 @@ def resolve_effective_config(
     recipe_overrides: list[str] = []
     if validated_recipe is not None:
         for key, val in RECIPE_DEFINITIONS[validated_recipe]["overrides"].items():
+            if key == "approval.mode":
+                continue
             values[key] = validate_config_entry(key, val)
             sources[key] = "recipe"
             recipe_overrides.append(key)
@@ -1620,6 +1620,11 @@ def resolve_effective_config(
             continue
         values[key] = validate_config_entry(key, val)
         sources[key] = "flag"
+
+    # A repository may require a human decision for work on that repository.
+    if repo_cfg.get("approval.mode") == "manual":
+        values["approval.mode"] = "manual"
+        sources["approval.mode"] = "repo"
 
     resolved_profile = str(values["defaults.profile"])
     preset_limits = dict(PROFILE_PRESETS[resolved_profile]["limits"])
@@ -1700,6 +1705,7 @@ def resolve_effective_config(
         },
         "repo_applied": sorted(repo_applied),
         "repo_skipped": repo_skipped,
+        "warnings": config_warnings,
     }
 
 
@@ -1735,7 +1741,8 @@ def render_config_template(scope: str = "user") -> str:
         for opt in opts:
             meta_parts: list[str] = [f"type: {opt.value_type}"]
             if opt.choices:
-                meta_parts.append("allowed: " + " | ".join(opt.choices))
+                choices = ("manual",) if scope == "repo" and opt.repo_policy == "manual_only" else opt.choices
+                meta_parts.append("allowed: " + " | ".join(choices))
             if opt.min_value is not None:
                 meta_parts.append(f"min: {opt.min_value}")
             if opt.max_value is not None:
@@ -1748,6 +1755,7 @@ def render_config_template(scope: str = "user") -> str:
                 policy_note = {
                     "safe": "repo: auto-allowed",
                     "lower_only": "repo: may lower only (raising needs --trust-repo-config)",
+                    "manual_only": "repo: may require manual approval",
                     "trusted_only": "repo: requires --trust-repo-config",
                 }[opt.repo_policy]
                 meta_parts.append(policy_note)
@@ -1841,7 +1849,6 @@ def set_config_value(
     is_repo_config: bool = False,
 ) -> dict[str, Any]:
     """Validate and update one key in place while preserving comments and formatting."""
-    key = resolve_config_key(key)
     opt = SCHEMA_BY_KEY.get(key)
     if opt is None:
         raise ValueError(f"Unknown configuration key: {key!r}")
@@ -1905,7 +1912,14 @@ def set_config_value(
 
     new_text = "\n".join(lines).rstrip() + "\n"
     reparsed = parse_toml_subset(new_text)
-    _, errs = validate_config_dict(reparsed, is_repo_config=is_repo_config, trust_repo_config=True)
+    set_warnings: list[str] = []
+    _, errs = validate_config_dict(
+        reparsed,
+        is_repo_config=is_repo_config,
+        trust_repo_config=True,
+        warnings=set_warnings,
+        source_path=target,
+    )
     if errs:
         raise ValueError("Validation failed after edit:\n" + "\n".join(f"  - {e}" for e in errs))
 
@@ -1916,6 +1930,7 @@ def set_config_value(
         "path": str(target),
         "key": key,
         "value": redact_secrets_deep(validated_val),
+        "warnings": set_warnings,
     }
 
 
@@ -1973,12 +1988,14 @@ def validate_config_files(
     """Validate explicit file or default user (+ optional repo) config files."""
     checked: list[dict[str, Any]] = []
     all_errors: list[str] = []
+    all_warnings: list[str] = []
 
     def _check_one(path: Path, is_repo: bool) -> None:
         if not path.exists():
-            checked.append({"path": str(path), "exists": False, "ok": True, "errors": []})
+            checked.append({"path": str(path), "exists": False, "ok": True, "errors": [], "warnings": []})
             return
         errs: list[str] = []
+        warns: list[str] = []
         if lstat_is_link_like(path):
             errs.append(f"{path}: symlink config files are forbidden")
         elif not path.is_file():
@@ -1990,6 +2007,8 @@ def validate_config_files(
                     parsed,
                     is_repo_config=is_repo,
                     trust_repo_config=trust_repo_config,
+                    warnings=warns,
+                    source_path=path,
                 )
                 errs.extend(val_errs)
                 if not is_repo and repo_root and parsed.get("storage.state_dir"):
@@ -1999,8 +2018,11 @@ def validate_config_files(
                         errs.append(f"storage.state_dir: {exc}")
             except Exception as exc:
                 errs.append(str(exc))
-        checked.append({"path": str(path), "exists": True, "ok": len(errs) == 0, "errors": errs})
+        checked.append(
+            {"path": str(path), "exists": True, "ok": len(errs) == 0, "errors": errs, "warnings": warns}
+        )
         all_errors.extend(errs)
+        all_warnings.extend(warns)
 
     if file_path is not None:
         target = Path(file_path).expanduser()
@@ -2015,6 +2037,7 @@ def validate_config_files(
         "ok": len(all_errors) == 0,
         "checked": checked,
         "errors": all_errors,
+        "warnings": all_warnings,
     }
 
 

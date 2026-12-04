@@ -15,18 +15,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .approval_policy import (
-    AUTHORIZATION_SOURCE,
-    apply_extension_status,
-    approval_candidates,
-    build_approval_policy,
-    checkout_preapproval_reasons,
-    describe_policy,
-    extension_preapproval,
-    implementation_preapproval,
-    policy_summary,
-    preapproved_write_hold,
-    require_host_process,
+from .approval_mode import (
+    AUTO_LIMIT_CODES,
+    approval_mode as effective_approval_mode,
+    automatic_limit_plan,
+    automatic_metadata,
+    pending_auto_input,
+    require_approval_host,
 )
 from .cli_runner import run_sub_cli
 from .config import (
@@ -39,7 +34,7 @@ from .config import (
 )
 from .constants import (
     ALL_TRANSCRIPT_TYPES,
-    DEFAULT_CROSS_IMPLEMENT_POLICY,
+    AUTO_AUTHORIZATION_SOURCE,
     DEFAULT_HOST,
     DEFAULT_LIMITS,
     DEFAULT_REVIEW_POLICY,
@@ -47,7 +42,6 @@ from .constants import (
     MODERATOR_SPEAKER,
     MODES,
     PHASES,
-    PREAPPROVAL_STATE_SCHEMA_VERSION,
     PROFILE_PRESETS,
     PROFILES,
     RECIPE_DEFINITIONS,
@@ -56,6 +50,7 @@ from .constants import (
     RUNTIME_VERSION,
     SEVERITIES,
     SPEECH_ACT_TYPES,
+    STATE_SCHEMA_VERSION,
     SUB_CLIS,
     active_participants,
     is_moderator_speaker,
@@ -68,7 +63,6 @@ from .constants import (
 )
 from .engine_state import _load_state, _save_state, work_root  # noqa: F401  (re-export)
 from .engine_state import (
-    CURRENT_STATE_SCHEMA_VERSION,
     aggregate_review_cycle,
     current_cycle_records,
     current_decision_seq,
@@ -89,6 +83,7 @@ from .engine_step import (  # noqa: F401  (re-export)
     _closing_commands,
     _decision_suggested_command,
     _discussion_convergence,
+    _pending_user_directive,
     _read_consistent_view,
     _step_sub_cli_turn,
     _suggest_command,
@@ -464,9 +459,9 @@ def _validate_approval_ref(
     transcript = read_transcript(session_id)
     for entry in transcript:
         if int(entry.get("seq", 0)) == int(approval_ref):
-            if entry.get("type") != "USER_INPUT":
+            if entry.get("type") != "USER_INPUT" or entry.get("speaker") != "user":
                 raise RuntimeError(
-                    f"INVALID_APPROVAL_REF: #{approval_ref} is {entry.get('type')!r}, expected USER_INPUT"
+                    f"INVALID_APPROVAL_REF: #{approval_ref} is {entry.get('type')!r}, expected USER_INPUT from the user"
                 )
             if int(entry["seq"]) < eff_min:
                 raise RuntimeError(
@@ -512,29 +507,6 @@ def _enqueue_item(state: dict[str, Any], item: dict[str, Any]) -> None:
     queue.sort(key=lambda x: (int(x.get("priority", 99)), int(x.get("ref_seq", 0))))
 
 
-def _pop_queue_for_speaker_refs(
-    state: dict[str, Any], speaker: str, refs: set[int], prefer_ref: Any = None
-) -> None:
-    """Pop one queue item for ``speaker`` whose ref_seq is in ``refs``.
-
-    An explicit ``prefer_ref`` (the reply's ``reply_to``) wins when it is eligible and queued;
-    otherwise the first eligible item in queue order is consumed.
-    """
-    queue = state.get("queue") or []
-    candidates = [
-        idx for idx, item in enumerate(queue)
-        if item.get("speaker") == speaker and int(item.get("ref_seq") or 0) in refs
-    ]
-    if not candidates:
-        return
-    if isinstance(prefer_ref, int) and not isinstance(prefer_ref, bool) and prefer_ref in refs:
-        for idx in candidates:
-            if int(queue[idx].get("ref_seq") or 0) == prefer_ref:
-                queue.pop(idx)
-                return
-    queue.pop(candidates[0])
-
-
 def _pop_queue_for_speaker(state: dict[str, Any], speaker: str, max_ref_seq: int | None = None) -> None:
     queue = state.get("queue") or []
     for idx, item in enumerate(queue):
@@ -560,7 +532,6 @@ def init_session(
     token_budgets: dict[str, dict[str, Any]] | None = None,
     profile: str | None = None,
     recipe: str | None = None,
-    cross_implement: str | None = None,
     review_policy: str | None = None,
     participant_models: dict[str, str] | None = None,
     participant_efforts: dict[str, str] | None = None,
@@ -572,10 +543,7 @@ def init_session(
     host_conversation_id: str | None = None,
     trust_repo_config: bool = False,
     use_repo_config: bool = True,
-    approval_policy: str | None = None,
-    auto_implement_paths: list[str] | None = None,
-    auto_max_total_calls: int | None = None,
-    auto_max_total_seconds: int | None = None,
+    approval_mode: str | None = None,
 ) -> dict[str, Any]:
     repo_root = resolve_repo_root(repo)
     # Read-only preflight; a Windows permission problem that init can repair is fixed below.
@@ -583,6 +551,8 @@ def init_session(
 
     # Validate explicit CLI overrides up front for clear errors
     cli_overrides: dict[str, Any] = {}
+    if approval_mode is not None:
+        cli_overrides["approval.mode"] = approval_mode
     if host is not None:
         cli_overrides["defaults.host"] = host
     if participants is not None:
@@ -593,8 +563,6 @@ def init_session(
         cli_overrides["defaults.blind_rounds"] = blind_rounds
     if profile is not None:
         cli_overrides["defaults.profile"] = profile
-    if cross_implement is not None:
-        cli_overrides["defaults.cross_implement"] = cross_implement
     if review_policy is not None:
         cli_overrides["defaults.review_policy"] = review_policy
     if review_base is not None:
@@ -656,24 +624,14 @@ def init_session(
             f"max_discussion_calls ({limits['max_discussion_calls']})"
         )
     eff_profile = str(cfg_vals["defaults.profile"])
-    eff_cross_implement = cfg_vals["defaults.cross_implement"]
     eff_review_base_cfg = cfg_vals["defaults.review_base"]
 
     if eff_mode not in MODES:
         raise ValueError(f"Invalid mode: {eff_mode}. Must be one of {MODES}")
     if eff_profile not in PROFILES:
         raise ValueError(f"Invalid profile: {eff_profile}. Must be one of {PROFILES}")
-    # Explicit per-session opt-in from init flags only (never from config or host tool permissions).
-    preapproval_policy = build_approval_policy(
-        approval_policy,
-        auto_implement_paths,
-        auto_max_total_calls,
-        auto_max_total_seconds,
-        mode=eff_mode,
-        limits=limits,
-    )
-    if preapproval_policy is not None:
-        require_host_process()
+    if cfg_vals["approval.mode"] == "auto":
+        require_approval_host()
 
     git_available = is_git_repo(repo_root)
 
@@ -717,13 +675,12 @@ def init_session(
             "limit_sources": resolved_cfg["limit_sources"],
             "repo_applied": resolved_cfg["repo_applied"],
             "repo_skipped": resolved_cfg["repo_skipped"],
-            "auto_export_to_repo": bool(cfg_vals["export.auto_to_repo"]),
             "export_dir": cfg_vals["export.dir"],
             "test_timeout": int(cfg_vals["defaults.test_timeout"]),
         }
 
         state: dict[str, Any] = {
-            "schema_version": CURRENT_STATE_SCHEMA_VERSION,
+            "schema_version": STATE_SCHEMA_VERSION,
             "created_by_runtime": RUNTIME_VERSION,
             "id": sid,
             "title": title,
@@ -735,7 +692,6 @@ def init_session(
             "recipe": validated_recipe,
             "recipe_guidance": RECIPE_DEFINITIONS[validated_recipe]["guidance"] if validated_recipe else None,
             "exploration_guidance": preset["exploration_guidance"],
-            "cross_implement": eff_cross_implement,
             "review_policy": eff_review_policy,
             "participant_models": eff_models,
             "participant_efforts": eff_efforts,
@@ -805,14 +761,16 @@ def init_session(
             },
             "active_call": None,
             "limits": limits,
+            "approval": {
+                "mode": cfg_vals["approval.mode"],
+                "source": resolved_cfg["sources"]["approval.mode"],
+                "repo_requires_manual": resolved_cfg["sources"]["approval.mode"] == "repo",
+                "initial_limits": {name: limits[name] for name in AUTO_LIMIT_CODES},
+            },
             "limit_overrides": [],
             "token_budgets": merged_token_budgets,
             "usage": usage,
         }
-        if preapproval_policy is not None:
-            state["schema_version"] = PREAPPROVAL_STATE_SCHEMA_VERSION
-            preapproval_policy["init_snapshot_id"] = baseline["snapshot_id"]
-            state["approval_policy"] = preapproval_policy
 
         with session_lock(sid):
             transcript_path(sid).touch(mode=0o600, exist_ok=True)
@@ -823,8 +781,6 @@ def init_session(
                 seed_content += "\n\nAcceptance Criteria:\n" + "\n".join(f"- {c}" for c in acceptance_criteria)
             if excerpt:
                 seed_content += "\n\nExplicit User Excerpt:\n" + excerpt
-            if preapproval_policy is not None:
-                seed_content += "\n\n" + describe_policy(preapproval_policy)
 
             committed = append_transcript_entry(
                 sid,
@@ -842,8 +798,6 @@ def init_session(
             )
             state["last_seq"] = committed["seq"]
             state["effects_applied_seq"] = committed["seq"]
-            if preapproval_policy is not None:
-                state["approval_policy"]["consent_ref"] = committed["seq"]
             state["blind_rounds"] = {
                 "total_rounds": effective_blind_rounds,
                 "current_round": 1 if effective_blind_rounds else 0,
@@ -872,7 +826,6 @@ def init_session(
         "blind_rounds": effective_blind_rounds,
         "profile": eff_profile,
         "recipe": validated_recipe,
-        "cross_implement": eff_cross_implement,
         "review_policy": eff_review_policy,
         "participant_models": eff_models,
         "participant_efforts": eff_efforts,
@@ -885,7 +838,9 @@ def init_session(
         "status": state["status"],
         "repo_config_applied": resolved_cfg["repo_applied"],
         "repo_config_skipped": resolved_cfg["repo_skipped"],
-        "approval_policy": policy_summary(state),
+        "config_warnings": resolved_cfg["warnings"],
+        "approval_mode": state["approval"]["mode"],
+        "approval_mode_source": state["approval"]["source"],
     }
 
 
@@ -956,14 +911,6 @@ def _validate_decision_and_review(
             )
 
 
-def _require_settled_parallel_batch(state: dict[str, Any]) -> None:
-    """Refuse host appends while an interrupted parallel batch still awaits `recover` (see parallel_rounds)."""
-    if (state.get("active_call") or {}).get("kind") == "parallel_round":
-        from .parallel_rounds import require_settled_batch
-
-        require_settled_batch(state)
-
-
 def _require_no_active_write_call(state: dict[str, Any]) -> None:
     """Protect write-turn integrity from host mutations until finalization."""
     call = state.get("active_call") or {}
@@ -1025,6 +972,28 @@ def _apply_speech_act_effects(
 
     rounds = blind_discussion_state(state)
     meta = entry.get("meta") or {}
+    if speaker == "system" and etype == "APPROVAL" and meta.get("approval_mode"):
+        mode = meta["approval_mode"]
+        setting = state["approval"]
+        setting.update(
+            mode=mode, source=meta["approval_mode_source"], user_input_ref=entry.get("reply_to"), changed_seq=seq,
+        )
+        if mode == "manual":
+            setting["revoked_through_seq"] = seq
+        state["effects_applied_seq"] = seq
+        return
+    if speaker == "system" and etype == "BUDGET_OVERRIDE" and meta.get("authorization_source") == AUTO_AUTHORIZATION_SOURCE:
+        adjustments = meta["limits"]
+        provenance = {key: value for key, value in meta.items() if key not in ("limits", "resumed")}
+        for adjustment in adjustments:
+            state["limits"][adjustment["limit"]] = adjustment["new_value"]
+            state["limit_overrides"].append({**provenance, **adjustment, "reason": entry["content"], "ts": entry["ts"]})
+        if meta["resumed"] and state["status"] == "paused":
+            state["status"] = "active"
+            state["halt_reason"] = None
+            resume_clock(state)
+        state["effects_applied_seq"] = seq
+        return
     if etype == "DEGRADE" and meta.get("degraded_participant") in state["participants"]:
         _apply_degrade(session_id, state, meta["degraded_participant"])
         if rounds is not None:
@@ -1068,18 +1037,17 @@ def _apply_speech_act_effects(
             else:
                 state["participants"][p]["consecutive_turns"] = 0
         max_ref_seq = int(rounds["round_barrier_seq"]) if rounds is not None else None
-        visible_seqs = meta.get("visible_seqs")
         visible_upper = meta.get("visible_upper_seq")
-        if isinstance(visible_seqs, list):
-            # Parallel-round reply: it can only answer a request whose full text its prompt carried
-            # (a cursor watermark is not enough: an oversized entry advances it with only a snippet).
-            _pop_queue_for_speaker_refs(state, speaker, {int(s) for s in visible_seqs}, entry.get("reply_to"))
-        else:
-            if visible_upper is not None:
-                max_ref_seq = int(visible_upper) if max_ref_seq is None else min(max_ref_seq, int(visible_upper))
-            _pop_queue_for_speaker(state, speaker, max_ref_seq)
+        if visible_upper is not None:
+            max_ref_seq = int(visible_upper) if max_ref_seq is None else min(max_ref_seq, int(visible_upper))
+        _pop_queue_for_speaker(state, speaker, max_ref_seq)
     elif speaker in (MODERATOR_SPEAKER, HOST_SPEAKER):
         if rounds is None:
+            if etype in ("PROPOSE", "AGREE") and entry.get("reply_to") is not None:
+                state["queue"] = [
+                    item for item in state["queue"]
+                    if not (item.get("kind") == "USER_DIRECTIVE" and item.get("ref_seq") == entry["reply_to"])
+                ]
             _pop_queue_for_speaker(state, MODERATOR_SPEAKER)
             _pop_queue_for_speaker(state, HOST_SPEAKER)
 
@@ -1208,10 +1176,7 @@ def _apply_speech_act_effects(
             set_state_reviewers(state, dec_revs)
             if reviewers_source is not None:
                 state["reviewers_source"] = reviewers_source
-        if dec.get("allowed_paths"):
-            state["implementation"]["allowed_paths"] = list(dec["allowed_paths"])
-        elif state.get("approval_policy"):
-            state["implementation"]["allowed_paths"] = []
+        state["implementation"]["allowed_paths"] = list(dec.get("allowed_paths") or [])
         _write_decision_md(session_id, dec_record, seq)
 
     # Embedded review record (idempotent against replay!); history is the single source of truth.
@@ -1280,10 +1245,14 @@ def record_entry(
         raise ValueError(f"Invalid transcript type: {entry_type}")
     if role not in ROLES:
         raise ValueError(f"Invalid role: {role}")
+    if (
+        speaker in ("user", "system", HOST_SPEAKER, MODERATOR_SPEAKER)
+        or role in ("user", "system", "host", "moderator") or entry_type == "USER_INPUT"
+    ):
+        require_approval_host()
 
     with session_lock(session_id):
         state = _load_state(session_id)
-        _require_settled_parallel_batch(state)
         _require_no_active_write_call(state)
         active = active_participants(state)
         if speaker not in ("user", "system", MODERATOR_SPEAKER, HOST_SPEAKER):
@@ -1320,9 +1289,9 @@ def record_entry(
 
 
 def unblock_issue(session_id: str, block_seq: int, by: str = MODERATOR_SPEAKER, reason: str = "") -> dict[str, Any]:
+    require_approval_host()
     with session_lock(session_id):
         state = _load_state(session_id)
-        _require_settled_parallel_batch(state)
         _require_no_active_write_call(state)
         if by != "user" and not is_moderator_speaker(by):
             require_participant(by, active_participants(state), "unblock actor")
@@ -1369,7 +1338,6 @@ def moderator_check(
     """Record a moderator stall-detection checkpoint (Section 7.1 & A13)."""
     with session_lock(session_id):
         state = _load_state(session_id)
-        _require_settled_parallel_batch(state)
         _require_no_active_write_call(state)
         usage = state["usage"]
         limits = state["limits"]
@@ -1442,9 +1410,9 @@ def record_decision(
     reviewers: list[str] | str | None = None,
     user_approved: bool = False,
 ) -> dict[str, Any]:
+    require_approval_host()
     with session_lock(session_id):
         state = _load_state(session_id)
-        _require_settled_parallel_batch(state)
         _require_no_active_write_call(state)
         # A new DECISION abandons the current review cycle; only allow it once that cycle ended in
         # REDESIGN (or had no submissions), unless the user explicitly approves the override.
@@ -1493,18 +1461,6 @@ def record_decision(
         )
         _validate_decision_and_review(state, MODERATOR_SPEAKER, "DECISION", dec, None)
         warnings: list[str] = []
-        active = active_participants(state)
-        if (
-            state.get("cross_implement", DEFAULT_CROSS_IMPLEMENT_POLICY) == "prefer"
-            and len(active) >= 3
-            and lead_proposer is not None
-            and lead_proposer == implementer
-        ):
-            candidates = ", ".join(participant for participant in active if participant != lead_proposer)
-            warnings.append(
-                f"CROSS_IMPLEMENT_ADVISORY: lead_proposer {lead_proposer!r} is also implementer. "
-                f"Prefer assigning a different active participant ({candidates})."
-            )
         committed = append_transcript_entry(
             session_id,
             {
@@ -1525,11 +1481,10 @@ def record_decision(
             "entry": committed,
             "decision": state["decision"],
             "warnings": warnings,
-            "awaiting_user_approval": _awaiting_implementation_approval(state),
-            "approval_candidates": (
-                approval_candidates(session_id, state, read_transcript(session_id))
-                if state.get("approval_policy") else []
+            "awaiting_user_approval": (
+                effective_approval_mode(state) == "manual" and _awaiting_implementation_approval(state)
             ),
+            "approval_mode": effective_approval_mode(state),
             "suggested_command": _decision_suggested_command(session_id, state),
         }
 
@@ -1604,13 +1559,13 @@ def run_test_command(
     use_shell: bool = False,
 ) -> dict[str, Any]:
     """Execute a host-provided test command directly in active work_root and bind exit_code to snapshot."""
+    require_approval_host()
     if not command or not command.strip():
         raise ValueError("Test command must be non-empty")
     cmd_sha256 = hashlib.sha256(command.encode("utf-8")).hexdigest()[:16]
 
     with session_lock(session_id):
         state = _load_state(session_id)
-        _require_settled_parallel_batch(state)
         _require_no_active_write_call(state)
         ac = state.get("active_call")
         if ac and (is_pid_alive(ac.get("pid")) or is_pid_alive(ac.get("host_pid"))):
@@ -1721,7 +1676,6 @@ def record_test_result(
         raise ValueError("Test status must be one of: pass, fail, not_run")
     with session_lock(session_id):
         state = _load_state(session_id)
-        _require_settled_parallel_batch(state)
         _require_no_active_write_call(state)
         snap = capture_git_snapshot(work_root(state))
         test_rec = {
@@ -1763,6 +1717,7 @@ def record_review(
     unverified_scope: list[str] | None = None,
     findings: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    require_approval_host()
     if verdict not in REVIEW_VERDICTS:
         raise ValueError(f"Invalid verdict: {verdict}")
     if severity not in SEVERITIES:
@@ -1770,7 +1725,6 @@ def record_review(
 
     with session_lock(session_id):
         state = _load_state(session_id)
-        _require_settled_parallel_batch(state)
         _require_no_active_write_call(state)
         require_participant(reviewer, active_participants(state), "reviewer")
         current_snap = capture_git_snapshot(work_root(state))
@@ -1828,430 +1782,474 @@ def transition_phase(
     allow_dirty: bool = False,
     allow_drift_override: bool = False,
     approval_ref: int | None = None,
-    use_preapproval: bool = False,
-    decision_ref: int | None = None,
 ) -> dict[str, Any]:
+    require_approval_host()
     if new_phase not in PHASES:
         raise ValueError(f"Invalid phase: {new_phase}")
-    if decision_ref is not None and not use_preapproval:
-        raise ValueError("DECISION_REF_REQUIRES_PREAPPROVAL: --decision-ref is used only with --use-preapproval")
-    if use_preapproval:
-        if new_phase != "implement":
-            raise ValueError("PREAPPROVAL_PHASE_INVALID: --use-preapproval applies only to phase implement")
-        if user_approved or approval_ref is not None or allow_dirty or allow_drift_override:
-            raise ValueError(
-                "PREAPPROVAL_FLAG_CONFLICT: --use-preapproval cannot be combined with --user-approved, "
-                "--approval-ref, --allow-dirty, or --allow-drift-override"
-            )
-        if decision_ref is None:
-            raise ValueError("DECISION_REF_REQUIRED: pass --decision-ref <current DECISION seq> with --use-preapproval")
-        if not (reason or "").strip():
-            raise ValueError("PREAPPROVAL_REASON_REQUIRED: explain why the plan matches the user's intent")
-        require_host_process()
-
     with session_lock(session_id):
-        state = _load_state(session_id)
-        old_phase = state["phase"]
-        active_root = work_root(state)
+        return _transition_phase_locked(
+            session_id, _load_state(session_id), new_phase, reason, user_approved,
+            allow_dirty, allow_drift_override, approval_ref,
+        )
 
-        if state.get("active_call"):
-            ac = state["active_call"]
-            if is_pid_alive(ac.get("pid")) or is_pid_alive(ac.get("host_pid")):
+
+def _transition_phase_locked(
+    session_id: str,
+    state: dict[str, Any],
+    new_phase: str,
+    reason: str,
+    user_approved: bool = False,
+    allow_dirty: bool = False,
+    allow_drift_override: bool = False,
+    approval_ref: int | None = None,
+    *,
+    automatic: bool = False,
+) -> dict[str, Any]:
+    old_phase = state["phase"]
+    active_root = work_root(state)
+    if effective_approval_mode(state) == "auto" and (allow_dirty or allow_drift_override) and not user_approved:
+        raise RuntimeError("USER_APPROVAL_REQUIRED: confirm dirty checkout or drift overrides explicitly")
+
+    if state.get("active_call"):
+        ac = state["active_call"]
+        if is_pid_alive(ac.get("pid")) or is_pid_alive(ac.get("host_pid")):
+            raise RuntimeError(
+                f"CALL_IN_PROGRESS: cannot change phase while {ac.get('participant')} (pid={ac.get('pid')}) is running"
+            )
+        raise RuntimeError("RECOVERY_REQUIRED: stale active_call exists; run recover first")
+
+    active_blocks = [b for b in state.get("blocks", []) if not b.get("resolved")]
+
+    if new_phase == "implement":
+        if state["mode"] in ("discuss", "plan", "review"):
+            raise RuntimeError(f"MODE_FORBIDS_IMPLEMENTATION: session mode is {state['mode']}")
+        dec = state.get("decision")
+        if not dec:
+            raise RuntimeError("DECISION_REQUIRED: record a moderator DECISION before entering implement phase")
+        if active_blocks and not user_approved:
+            raise RuntimeError(
+                f"UNRESOLVED_BLOCK: resolve BLOCK #{active_blocks[0]['seq']} (or pass --user-approved) before implementation"
+            )
+        impl = state.get("implementer")
+        if not impl:
+            raise RuntimeError("IMPLEMENTER_REQUIRED: assign an implementer in decision first")
+        if state.get("participants", {}).get(impl, {}).get("degraded"):
+            raise RuntimeError(f"DEGRADED_PARTICIPANT_ASSIGNED: implementer {impl!r} is degraded; reassign first")
+        assigned_revs = state_reviewers(state)
+        usable_revs = [r for r in assigned_revs if r != impl and r in active_participants(state)]
+        if assigned_revs and not usable_revs:
+            raise RuntimeError(
+                f"DEGRADED_PARTICIPANT_ASSIGNED: reviewer(s) {', '.join(assigned_revs)!r} are degraded; reassign first"
+            )
+
+        dec_id = dec.get("decision_id")
+        dec_seq = current_decision_seq(state)
+        impl_meta = state["implementation"]
+        already_approved_for_dec = implementation_decision_approved(state)
+        if automatic:
+            decision_paths = list(dec.get("allowed_paths") or [])
+            if not decision_paths or set(validate_allowed_paths(decision_paths)) & {".", "*"}:
+                raise RuntimeError("AUTO_SCOPE_REQUIRED: the decision must name restricted allowed_paths")
+            if not usable_revs or not any(
+                not state["participants"][reviewer].get("needs_recovery") for reviewer in usable_revs
+            ):
+                raise RuntimeError("INDEPENDENT_REVIEW_MISSING: automatic implementation needs an available independent reviewer")
+            if state["participants"][impl].get("needs_recovery"):
+                raise RuntimeError("IMPLEMENTER_NEEDS_RECOVERY: replace or recover the implementer session first")
+            previous_scope = impl_meta.get("approved_allowed_paths") or []
+            widened = is_allowed_paths_subset(decision_paths, previous_scope)
+            if widened:
+                raise RuntimeError(f"AUTO_SCOPE_EXPANSION: user approval is required for {', '.join(widened)}")
+            budget = check_preflight_budgets(state, impl, "implement")
+            if not budget["allowed"]:
+                raise RuntimeError("; ".join(budget["reasons"]))
+        elif not already_approved_for_dec:
+            if not user_approved:
                 raise RuntimeError(
-                    f"CALL_IN_PROGRESS: cannot change phase while {ac.get('participant')} (pid={ac.get('pid')}) is running"
+                    "IMPLEMENTATION_APPROVAL_REQUIRED: initial transition from decide to implement requires --user-approved"
                 )
-            raise RuntimeError("RECOVERY_REQUIRED: stale active_call exists; run recover first")
+        if not automatic and user_approved:
+            _validate_approval_ref(session_id, approval_ref, min_seq=dec_seq + 1)
 
-        active_blocks = [b for b in state.get("blocks", []) if not b.get("resolved")]
-
-        preapproval: dict[str, Any] | None = None
-        if use_preapproval:
-            # Recheck every policy condition under the session lock; the host decided, the runtime verifies.
-            preapproval = implementation_preapproval(state, read_transcript(session_id), decision_ref=decision_ref)
-            if not preapproval["eligible"]:
+        rev_state = state.get("review") or {}
+        # Scope the rework gate to the current decision so REDESIGN -> new DECISION is not blocked.
+        has_prior_review = has_review_for_current_decision(state)
+        pass_active = bool((state.get("implementation") or {}).get("pass_active", False))
+        if has_prior_review and not pass_active:
+            if state["usage"]["revisions_used"] > state["limits"]["max_revisions"]:
                 raise RuntimeError(
-                    "PREAPPROVAL_INELIGIBLE: " + "; ".join(preapproval["reasons"])
-                    + " (ask the user through the native chooser)"
+                    f"MAX_REVISIONS_EXCEEDED ({state['usage']['revisions_used']}/{state['limits']['max_revisions']})"
                 )
-
-        if new_phase == "implement":
-            if state["mode"] in ("discuss", "plan", "review"):
-                raise RuntimeError(f"MODE_FORBIDS_IMPLEMENTATION: session mode is {state['mode']}")
-            dec = state.get("decision")
-            if not dec:
-                raise RuntimeError("DECISION_REQUIRED: record a moderator DECISION before entering implement phase")
-            if active_blocks and not user_approved:
+            if not rev_state.get("rework_pending"):
+                if state["usage"]["revisions_used"] >= state["limits"]["max_revisions"]:
+                    raise RuntimeError(
+                        f"MAX_REVISIONS_EXCEEDED ({state['usage']['revisions_used']}/{state['limits']['max_revisions']}; final rework pass already consumed)"
+                    )
                 raise RuntimeError(
-                    f"UNRESOLVED_BLOCK: resolve BLOCK #{active_blocks[0]['seq']} (or pass --user-approved) before implementation"
+                    "REWORK_NOT_AUTHORIZED: re-entering implement after review requires an unconsumed REQUEST_CHANGES verdict"
                 )
-            impl = state.get("implementer")
-            if not impl:
-                raise RuntimeError("IMPLEMENTER_REQUIRED: assign an implementer in decision first")
-            if state.get("participants", {}).get(impl, {}).get("degraded"):
-                raise RuntimeError(f"DEGRADED_PARTICIPANT_ASSIGNED: implementer {impl!r} is degraded; reassign first")
-            assigned_revs = state_reviewers(state)
-            if assigned_revs:
-                usable_revs = [
-                    r for r in assigned_revs
-                    if r != impl and not state.get("participants", {}).get(r, {}).get("degraded")
-                ]
-                if not usable_revs:
-                    raise RuntimeError(
-                        f"DEGRADED_PARTICIPANT_ASSIGNED: reviewer(s) {', '.join(assigned_revs)!r} are degraded; reassign first"
-                    )
 
-            dec_id = dec.get("decision_id")
-            dec_seq = current_decision_seq(state)
-            impl_meta = state["implementation"]
-            already_approved_for_dec = implementation_decision_approved(state)
-            pending_input = None
-            if already_approved_for_dec and impl_meta.get("impl_approval_source") == AUTHORIZATION_SOURCE:
-                pending_input = preapproved_write_hold(state, read_transcript(session_id))
-            if pending_input is not None:
-                if not user_approved or approval_ref is None:
-                    raise RuntimeError(
-                        f"PENDING_USER_INPUT: approve implementation again after user input #{pending_input} "
-                        "with --user-approved --approval-ref <USER_INPUT_SEQ>"
-                    )
-                approval_input = _validate_approval_ref(session_id, approval_ref, min_seq=pending_input)
-                if approval_input.get("speaker") != "user":
-                    raise RuntimeError(f"INVALID_APPROVAL_REF: #{approval_ref} must be a USER_INPUT from the user")
-            elif not already_approved_for_dec and preapproval is None:
-                if not user_approved:
-                    raise RuntimeError(
-                        "IMPLEMENTATION_APPROVAL_REQUIRED: initial transition from decide to implement requires --user-approved"
-                    )
-                _validate_approval_ref(session_id, approval_ref, min_seq=int(dec.get("recorded_seq", 0)))
-
-            rev_state = state.get("review") or {}
-            # Scope the rework gate to the current decision so REDESIGN -> new DECISION is not blocked.
-            has_prior_review = has_review_for_current_decision(state)
-            pass_active = bool((state.get("implementation") or {}).get("pass_active", False))
-            if has_prior_review and not pass_active:
-                if state["usage"]["revisions_used"] > state["limits"]["max_revisions"]:
-                    raise RuntimeError(
-                        f"MAX_REVISIONS_EXCEEDED ({state['usage']['revisions_used']}/{state['limits']['max_revisions']})"
-                    )
-                if not rev_state.get("rework_pending"):
-                    if state["usage"]["revisions_used"] >= state["limits"]["max_revisions"]:
-                        raise RuntimeError(
-                            f"MAX_REVISIONS_EXCEEDED ({state['usage']['revisions_used']}/{state['limits']['max_revisions']}; final rework pass already consumed)"
-                        )
-                    raise RuntimeError(
-                        "REWORK_NOT_AUTHORIZED: re-entering implement after review requires an unconsumed REQUEST_CHANGES verdict"
-                    )
-
-            # Enforce cross-session single writer lock on the active checkout (A05)
-            acquire_worktree_write_lock(active_root, session_id, impl)
-            try:
-                snap = capture_git_snapshot(active_root)
-                if preapproval is not None:
-                    checkout_reasons = checkout_preapproval_reasons(state, snap)
-                    if checkout_reasons:
-                        raise RuntimeError(
-                            "PREAPPROVAL_INELIGIBLE: " + "; ".join(checkout_reasons)
-                            + " (ask the user through the native chooser)"
-                        )
-                if state["implementation"].get("pre_impl_snapshot") is None:
-                    if is_working_tree_dirty(snap) and not allow_dirty:
-                        dirty_count = len(snap.get("files") or {})
-                        raise RuntimeError(
-                            f"DIRTY_WORKING_TREE: checkout {active_root} has {dirty_count} uncommitted or untracked path(s); "
-                            "commit/stash, run in an external git worktree or branch, or pass --allow-dirty"
-                        )
-                    state["implementation"]["pre_impl_snapshot"] = snap
-                    save_pre_impl_file_copies(session_id, active_root, snap)
-                else:
-                    # Re-entering implement after review/pause: check external drift
-                    # Drift override is intentionally separate from routine --user-approved!
-                    drift = detect_drift(state["implementation"]["last_known_snapshot"], snap)
-                    if drift["drifted"] and not allow_drift_override:
-                        state["status"] = "paused"
-                        state["halt_reason"] = "EXTERNAL_DRIFT_DETECTED: " + "; ".join(drift["reasons"])
-                        pause_clock(state)
-                        _save_state(session_id, state)
-                        raise RuntimeError(state["halt_reason"])
-            except BaseException:
-                try:
-                    release_worktree_write_lock(active_root, session_id, force=False)
-                except Exception:
-                    pass
-                raise
-
-            if not already_approved_for_dec or pending_input is not None:
-                impl_meta["impl_approved_decision_id"] = dec_id
-                impl_meta["impl_approved_decision_seq"] = dec_seq
-                if preapproval is not None:
-                    app_sp, app_role = session_host(state), "host"
-                    app_meta = {
-                        "attested_by": AUTHORIZATION_SOURCE,
-                        "authorization_source": AUTHORIZATION_SOURCE,
-                        "consent_ref": preapproval.get("consent_ref"),
-                        "decision_id": dec_id,
-                        "decision_recorded_seq": dec_seq,
-                        "decision_paths": list(preapproval.get("decision_paths") or []),
-                        "granted_paths": list(preapproval.get("policy_paths") or []),
-                    }
-                    app_summary = (
-                        f"Implementation pre-approved (decision {dec_id}, session grant #{preapproval.get('consent_ref')})"
-                    )
-                    app_reply = dec_seq
-                    impl_meta["impl_approval_source"] = AUTHORIZATION_SOURCE
-                else:
-                    app_sp, app_role, app_meta = _approval_attribution(state, approval_ref)
-                    app_summary = f"Implementation approved (decision {dec_id})"
-                    app_reply = approval_ref
-                    if pending_input is not None:
-                        app_meta["authorization_source"] = "user_approved"
-                    impl_meta["impl_approval_source"] = app_meta.get("authorization_source", app_meta.get("attested_by"))
-                app_entry = append_transcript_entry(
-                    session_id,
-                    {
-                        "speaker": app_sp,
-                        "role": app_role,
-                        "type": "APPROVAL",
-                        "summary": app_summary,
-                        "content": redact_secrets(reason or f"Approved entering implement for decision {dec_id}"),
-                        "reply_to": app_reply,
-                        "evidence": [f"decision:{dec_id}"],
-                        "meta": app_meta,
-                        "effects": False,
-                    },
-                )
-                impl_meta["impl_approval_seq"] = app_entry["seq"]
-                state["last_seq"] = app_entry["seq"]
-                state["effects_applied_seq"] = max(int(state.get("effects_applied_seq", 0)), app_entry["seq"])
-
-            if rev_state.get("rework_pending"):
-                state["review"]["rework_pending"] = False
-            state["implementation"]["pass_active"] = True
-            state["implementation"]["last_known_snapshot"] = snap
-            state["writer"] = impl
-            state["status"] = "active"
-            state["halt_reason"] = None
-            resume_clock(state)
-
-        elif new_phase == "review":
+        # Enforce cross-session single writer lock on the active checkout (A05)
+        acquire_worktree_write_lock(active_root, session_id, impl)
+        try:
             snap = capture_git_snapshot(active_root)
-            # Review cycle boundary: a completed implement pass (or the first entry for this decision)
-            # opens a new cycle. Re-entering with submitted verdicts must not reset them.
-            pass_was_active = bool((state.get("implementation") or {}).get("pass_active", False))
-            cycle_current = review_cycle_is_current(state)
-            open_new_cycle = pass_was_active or not cycle_current
-            if not open_new_cycle and _cycle_has_submissions(state):
-                cur_target = (state.get("review") or {}).get("cycle_snapshot_id") or (state.get("review") or {}).get("target_snapshot_id")
-                if cur_target != snap["snapshot_id"]:
-                    raise RuntimeError(
-                        f"REVIEW_CYCLE_OPEN: review cycle {(state.get('review') or {}).get('review_cycle')} already has "
-                        f"submitted verdicts on snapshot {cur_target}; rework must go through phase implement"
+            if automatic:
+                if not snap.get("is_git"):
+                    raise RuntimeError("AUTO_GIT_REQUIRED: automatic implementation needs a Git checkout")
+                if impl_meta.get("pre_impl_snapshot") is None and not is_working_tree_dirty(snap):
+                    drift = detect_drift(read_json(baseline_path(session_id)), snap)
+                    if drift["drifted"]:
+                        raise RuntimeError("EXTERNAL_DRIFT_DETECTED: " + "; ".join(drift["reasons"]))
+                if impl_meta.get("pre_impl_snapshot") is not None:
+                    violations = check_allowed_paths(
+                        scope_changed_files(impl_meta["pre_impl_snapshot"], snap), decision_paths,
                     )
-            pre_impl = state["implementation"].get("pre_impl_snapshot")
+                    if violations:
+                        raise RuntimeError(f"ALLOWED_PATHS_VIOLATION: {', '.join(violations)}")
+            if state["implementation"].get("pre_impl_snapshot") is None:
+                if is_working_tree_dirty(snap) and not allow_dirty:
+                    dirty_count = len(snap.get("files") or {})
+                    raise RuntimeError(
+                        f"DIRTY_WORKING_TREE: checkout {active_root} has {dirty_count} uncommitted or untracked path(s); "
+                        "commit/stash, run in an external git worktree or branch, or pass --allow-dirty"
+                    )
+                state["implementation"]["pre_impl_snapshot"] = snap
+                save_pre_impl_file_copies(session_id, active_root, snap)
+            else:
+                # Re-entering implement after review/pause: check external drift
+                # Drift override is intentionally separate from routine --user-approved!
+                drift = detect_drift(state["implementation"]["last_known_snapshot"], snap)
+                if drift["drifted"] and not allow_drift_override:
+                    state["status"] = "paused"
+                    state["halt_reason"] = "EXTERNAL_DRIFT_DETECTED: " + "; ".join(drift["reasons"])
+                    pause_clock(state)
+                    _save_state(session_id, state)
+                    raise RuntimeError(state["halt_reason"])
+        except BaseException:
+            try:
+                release_worktree_write_lock(active_root, session_id, force=False)
+            except Exception:
+                pass
+            raise
+
+        if not already_approved_for_dec or (user_approved and approval_ref is not None):
+            impl_meta["impl_approved_decision_id"] = dec_id
+            impl_meta["impl_approved_decision_seq"] = dec_seq
+            impl_meta["approved_allowed_paths"] = list(dec.get("allowed_paths") or [])
+            if automatic:
+                app_sp, app_role = "system", "system"
+                app_meta = automatic_metadata(state)
+                app_summary = f"Implementation authorized by auto mode (decision {dec_id})"
+                app_reply = dec_seq
+                impl_meta["impl_approval_source"] = AUTO_AUTHORIZATION_SOURCE
+                impl_meta["impl_user_approval_ref"] = None
+            else:
+                app_sp, app_role, app_meta = _approval_attribution(state, approval_ref)
+                app_summary = f"Implementation approved (decision {dec_id})"
+                app_reply = approval_ref
+                impl_meta["impl_approval_source"] = app_meta["attested_by"]
+                impl_meta["impl_user_approval_ref"] = approval_ref
+            app_entry = append_transcript_entry(
+                session_id,
+                {
+                    "speaker": app_sp,
+                    "role": app_role,
+                    "type": "APPROVAL",
+                    "summary": app_summary,
+                    "content": redact_secrets(reason or f"Approved entering implement for decision {dec_id}"),
+                    "reply_to": app_reply,
+                    "evidence": [f"decision:{dec_id}"],
+                    "meta": app_meta,
+                    "effects": False,
+                },
+            )
+            impl_meta["impl_approval_seq"] = app_entry["seq"]
+            state["last_seq"] = app_entry["seq"]
+            state["effects_applied_seq"] = max(int(state.get("effects_applied_seq", 0)), app_entry["seq"])
+
+        if rev_state.get("rework_pending"):
+            state["review"]["rework_pending"] = False
+        state["implementation"]["pass_active"] = True
+        state["implementation"]["last_known_snapshot"] = snap
+        state["writer"] = impl
+        state["status"] = "active"
+        state["halt_reason"] = None
+        resume_clock(state)
+
+    elif new_phase == "review":
+        snap = capture_git_snapshot(active_root)
+        if effective_approval_mode(state) == "auto" and not allow_drift_override:
+            last_known = state["implementation"]["last_known_snapshot"]
+            if old_phase == "implement":
+                drift = detect_drift(last_known, snap)
+                if drift["drifted"]:
+                    state["status"] = "paused"
+                    state["halt_reason"] = "EXTERNAL_DRIFT_DETECTED: " + "; ".join(drift["reasons"])
+                    pause_clock(state)
+                    _save_state(session_id, state)
+                    raise RuntimeError(state["halt_reason"])
+        # Review cycle boundary: a completed implement pass (or the first entry for this decision)
+        # opens a new cycle. Re-entering with submitted verdicts must not reset them.
+        pass_was_active = bool((state.get("implementation") or {}).get("pass_active", False))
+        cycle_current = review_cycle_is_current(state)
+        open_new_cycle = pass_was_active or not cycle_current
+        if not open_new_cycle and _cycle_has_submissions(state):
+            cur_target = (state.get("review") or {}).get("cycle_snapshot_id") or (state.get("review") or {}).get("target_snapshot_id")
+            if cur_target != snap["snapshot_id"]:
+                raise RuntimeError(
+                    f"REVIEW_CYCLE_OPEN: review cycle {(state.get('review') or {}).get('review_cycle')} already has "
+                    f"submitted verdicts on snapshot {cur_target}; rework must go through phase implement"
+                )
+        pre_impl = state["implementation"].get("pre_impl_snapshot")
+        allowed = (state.get("implementation") or {}).get("allowed_paths") or []
+        if pre_impl and allowed and not allow_drift_override:
+            violations = check_allowed_paths(scope_changed_files(pre_impl, snap), allowed)
+            if violations:
+                if state.get("writer"):
+                    release_worktree_write_lock(active_root, session_id)
+                    state["writer"] = None
+                state["status"] = "paused"
+                state["halt_reason"] = (
+                    f"ALLOWED_PATHS_VIOLATION: implementation modified out-of-scope file(s): {', '.join(violations)}"
+                )
+                pause_clock(state)
+                _save_state(session_id, state)
+                raise RuntimeError(state["halt_reason"])
+
+        # Release write lock before independent review (Section 6.2)
+        if state.get("writer"):
+            release_worktree_write_lock(active_root, session_id)
+            state["writer"] = None
+        state["implementation"]["pass_active"] = False
+        state["implementation"]["last_known_snapshot"] = snap
+        if open_new_cycle:
+            _open_review_cycle(state, snap["snapshot_id"])
+        elif not _cycle_has_submissions(state):
+            state["review"]["target_snapshot_id"] = snap["snapshot_id"]
+            state["review"]["cycle_snapshot_id"] = snap["snapshot_id"]
+        if pre_impl:
+            diff_info = compute_meeting_diff(session_id, active_root, pre_impl, snap)
+            _write_implementation_report_md(session_id, state, diff_info)
+        state["status"] = "active"
+        resume_clock(state)
+
+    elif new_phase == "complete":
+        if state.get("writer"):
+            release_worktree_write_lock(active_root, session_id)
+            state["writer"] = None
+
+        # Full mode always gates on review; standalone review mode gates whenever reviewers are designated.
+        # Host-observed run-test is required only in full mode (standalone review never edits code).
+        if (
+            state["mode"] == "review"
+            and not state_reviewers(state)
+            and (state.get("review") or {}).get("degraded_reviewers")
+            and not user_approved
+        ):
+            # Reviewers were designated but all were degraded before submitting: never complete silently.
+            raise RuntimeError(
+                "REVIEWERS_DEGRADED: every designated reviewer "
+                f"({', '.join((state.get('review') or {}).get('degraded_reviewers') or [])}) was degraded before "
+                "submitting; reassign a reviewer or pass --user-approved to complete without review"
+            )
+        review_gate = state["mode"] == "full" or (state["mode"] == "review" and bool(state_reviewers(state)))
+        if review_gate:
+            # Verify independent review + reviewer identity + decision binding + scope + snapshot match (+ observed passing test in full mode)
+            assigned_revs = state_reviewers(state)
+            impl_now = state.get("implementer")
+            if not assigned_revs or (impl_now and impl_now in assigned_revs):
+                raise RuntimeError("INDEPENDENT_REVIEW_MISSING: cannot mark complete without independent reviewer")
+            rev = state.get("review") or {}
+            agg = aggregate_review_cycle(state)
+            cur_dec_id = (state.get("decision") or {}).get("decision_id")
+            bound_ids = {r.get("decision_id") for r in agg["records"] if r.get("decision_id")}
+            if cur_dec_id and bound_ids and bound_ids != {cur_dec_id}:
+                raise RuntimeError(
+                    f"REVIEW_DECISION_MISMATCH: review bound to {sorted(bound_ids)!r}, current decision is {cur_dec_id!r}"
+                )
+            if not agg["current"] or not agg["verdicts"]:
+                raise RuntimeError(
+                    f"REVIEW_NOT_APPROVED: current review verdict is {rev.get('verdict')!r}"
+                )
+            foreign = [r for r in agg["verdicts"] if r not in agg["expected"] and r not in assigned_revs]
+            if foreign:
+                raise RuntimeError(
+                    f"ASSIGNED_REVIEWER_MISMATCH: review was recorded by {', '.join(foreign)!r}, "
+                    f"expected designated reviewer(s) {', '.join(assigned_revs)!r}"
+                )
+            negatives = {r: v["verdict"] for r, v in agg["verdicts"].items() if v["verdict"] != "APPROVE"}
+            if negatives:
+                raise RuntimeError(
+                    f"REVIEW_NOT_APPROVED: current review verdict is {agg['verdict']!r} "
+                    f"(negative verdicts: {', '.join(f'{k}={v}' for k, v in sorted(negatives.items()))})"
+                )
+            missing = [r for r in assigned_revs if r not in agg["verdicts"]]
+            if agg["pending"] or missing or not agg["closed"]:
+                raise RuntimeError(
+                    "REVIEW_NOT_APPROVED: unanimous APPROVE required; pending reviewer(s): "
+                    f"{', '.join(dict.fromkeys([*agg['pending'], *missing])) or '-'}"
+                )
+            if agg["verdict"] != "APPROVE" or not rev.get("approved_snapshot_id"):
+                raise RuntimeError(
+                    f"REVIEW_NOT_APPROVED: current review verdict is {rev.get('verdict')!r}"
+                )
+            stale = [r for r, v in agg["verdicts"].items() if v.get("snapshot_id") != rev["approved_snapshot_id"]]
+            if stale:
+                raise RuntimeError(
+                    f"REVIEW_NOT_APPROVED: approvals from {', '.join(stale)!r} target a different snapshot"
+                )
+            cur_snap = capture_git_snapshot(active_root)
+            pre_impl = (state.get("implementation") or {}).get("pre_impl_snapshot")
             allowed = (state.get("implementation") or {}).get("allowed_paths") or []
             if pre_impl and allowed and not allow_drift_override:
-                violations = check_allowed_paths(scope_changed_files(pre_impl, snap), allowed)
+                violations = check_allowed_paths(scope_changed_files(pre_impl, cur_snap), allowed)
                 if violations:
-                    if state.get("writer"):
-                        release_worktree_write_lock(active_root, session_id)
-                        state["writer"] = None
                     state["status"] = "paused"
                     state["halt_reason"] = (
-                        f"ALLOWED_PATHS_VIOLATION: implementation modified out-of-scope file(s): {', '.join(violations)}"
+                        f"ALLOWED_PATHS_VIOLATION: out-of-scope file(s) present at completion: {', '.join(violations)}"
                     )
                     pause_clock(state)
                     _save_state(session_id, state)
                     raise RuntimeError(state["halt_reason"])
-
-            # Release write lock before independent review (Section 6.2)
-            if state.get("writer"):
-                release_worktree_write_lock(active_root, session_id)
-                state["writer"] = None
-            state["implementation"]["pass_active"] = False
-            state["implementation"]["last_known_snapshot"] = snap
-            if open_new_cycle:
-                _open_review_cycle(state, snap["snapshot_id"])
-            elif not _cycle_has_submissions(state):
-                state["review"]["target_snapshot_id"] = snap["snapshot_id"]
-                state["review"]["cycle_snapshot_id"] = snap["snapshot_id"]
-            if pre_impl:
-                diff_info = compute_meeting_diff(session_id, active_root, pre_impl, snap)
-                _write_implementation_report_md(session_id, state, diff_info)
-            state["status"] = "active"
-            resume_clock(state)
-
-        elif new_phase == "complete":
-            if state.get("writer"):
-                release_worktree_write_lock(active_root, session_id)
-                state["writer"] = None
-
-            # Full mode always gates on review; standalone review mode gates whenever reviewers are designated.
-            # Host-observed run-test is required only in full mode (standalone review never edits code).
-            if (
-                state["mode"] == "review"
-                and not state_reviewers(state)
-                and (state.get("review") or {}).get("degraded_reviewers")
-                and not user_approved
-            ):
-                # Reviewers were designated but all were degraded before submitting: never complete silently.
-                raise RuntimeError(
-                    "REVIEWERS_DEGRADED: every designated reviewer "
-                    f"({', '.join((state.get('review') or {}).get('degraded_reviewers') or [])}) was degraded before "
-                    "submitting; reassign a reviewer or pass --user-approved to complete without review"
+            if cur_snap["snapshot_id"] != rev["approved_snapshot_id"]:
+                state["status"] = "paused"
+                state["halt_reason"] = (
+                    f"POST_REVIEW_DRIFT: worktree changed after review approval "
+                    f"({rev['approved_snapshot_id']} -> {cur_snap['snapshot_id']})"
                 )
-            review_gate = state["mode"] == "full" or (state["mode"] == "review" and bool(state_reviewers(state)))
-            if review_gate:
-                # Verify independent review + reviewer identity + decision binding + scope + snapshot match (+ observed passing test in full mode)
-                assigned_revs = state_reviewers(state)
-                impl_now = state.get("implementer")
-                if not assigned_revs or (impl_now and impl_now in assigned_revs):
-                    raise RuntimeError("INDEPENDENT_REVIEW_MISSING: cannot mark complete without independent reviewer")
-                rev = state.get("review") or {}
-                agg = aggregate_review_cycle(state)
-                cur_dec_id = (state.get("decision") or {}).get("decision_id")
-                bound_ids = {r.get("decision_id") for r in agg["records"] if r.get("decision_id")}
-                if cur_dec_id and bound_ids and bound_ids != {cur_dec_id}:
-                    raise RuntimeError(
-                        f"REVIEW_DECISION_MISMATCH: review bound to {sorted(bound_ids)!r}, current decision is {cur_dec_id!r}"
-                    )
-                if not agg["current"] or not agg["verdicts"]:
-                    raise RuntimeError(
-                        f"REVIEW_NOT_APPROVED: current review verdict is {rev.get('verdict')!r}"
-                    )
-                foreign = [r for r in agg["verdicts"] if r not in agg["expected"] and r not in assigned_revs]
-                if foreign:
-                    raise RuntimeError(
-                        f"ASSIGNED_REVIEWER_MISMATCH: review was recorded by {', '.join(foreign)!r}, "
-                        f"expected designated reviewer(s) {', '.join(assigned_revs)!r}"
-                    )
-                negatives = {r: v["verdict"] for r, v in agg["verdicts"].items() if v["verdict"] != "APPROVE"}
-                if negatives:
-                    raise RuntimeError(
-                        f"REVIEW_NOT_APPROVED: current review verdict is {agg['verdict']!r} "
-                        f"(negative verdicts: {', '.join(f'{k}={v}' for k, v in sorted(negatives.items()))})"
-                    )
-                missing = [r for r in assigned_revs if r not in agg["verdicts"]]
-                if agg["pending"] or missing or not agg["closed"]:
-                    raise RuntimeError(
-                        "REVIEW_NOT_APPROVED: unanimous APPROVE required; pending reviewer(s): "
-                        f"{', '.join(dict.fromkeys([*agg['pending'], *missing])) or '-'}"
-                    )
-                if agg["verdict"] != "APPROVE" or not rev.get("approved_snapshot_id"):
-                    raise RuntimeError(
-                        f"REVIEW_NOT_APPROVED: current review verdict is {rev.get('verdict')!r}"
-                    )
-                stale = [r for r, v in agg["verdicts"].items() if v.get("snapshot_id") != rev["approved_snapshot_id"]]
-                if stale:
-                    raise RuntimeError(
-                        f"REVIEW_NOT_APPROVED: approvals from {', '.join(stale)!r} target a different snapshot"
-                    )
-                cur_snap = capture_git_snapshot(active_root)
-                pre_impl = (state.get("implementation") or {}).get("pre_impl_snapshot")
-                allowed = (state.get("implementation") or {}).get("allowed_paths") or []
-                if pre_impl and allowed and not allow_drift_override:
-                    violations = check_allowed_paths(scope_changed_files(pre_impl, cur_snap), allowed)
-                    if violations:
-                        state["status"] = "paused"
-                        state["halt_reason"] = (
-                            f"ALLOWED_PATHS_VIOLATION: out-of-scope file(s) present at completion: {', '.join(violations)}"
-                        )
-                        pause_clock(state)
-                        _save_state(session_id, state)
-                        raise RuntimeError(state["halt_reason"])
-                if cur_snap["snapshot_id"] != rev["approved_snapshot_id"]:
-                    state["status"] = "paused"
-                    state["halt_reason"] = (
-                        f"POST_REVIEW_DRIFT: worktree changed after review approval "
-                        f"({rev['approved_snapshot_id']} -> {cur_snap['snapshot_id']})"
-                    )
-                    pause_clock(state)
-                    _save_state(session_id, state)
-                    raise RuntimeError(state["halt_reason"])
+                pause_clock(state)
+                _save_state(session_id, state)
+                raise RuntimeError(state["halt_reason"])
 
-                last_test = (state.get("implementation") or {}).get("last_test") or {}
-                if state["mode"] == "full" and last_test.get("status") != "pass":
-                    raise RuntimeError(
-                        f"TESTS_NOT_PASSED: cannot mark complete with test status={last_test.get('status', 'not_run')!r}"
-                    )
-                if state["mode"] == "full" and (not last_test.get("observed") or last_test.get("exit_code") != 0):
-                    raise RuntimeError(
-                        "TESTS_NOT_OBSERVED: full-mode completion requires host-executed `roundtable run-test` with exit_code=0"
-                    )
-                if state["mode"] == "full" and last_test.get("snapshot_id") != cur_snap["snapshot_id"]:
-                    raise RuntimeError(
-                        f"TESTS_STALE: passing test was on snapshot {last_test.get('snapshot_id')}, "
-                        f"current snapshot is {cur_snap['snapshot_id']}"
-                    )
+            last_test = (state.get("implementation") or {}).get("last_test") or {}
+            if state["mode"] == "full" and last_test.get("status") != "pass":
+                raise RuntimeError(
+                    f"TESTS_NOT_PASSED: cannot mark complete with test status={last_test.get('status', 'not_run')!r}"
+                )
+            if state["mode"] == "full" and (not last_test.get("observed") or last_test.get("exit_code") != 0):
+                raise RuntimeError(
+                    "TESTS_NOT_OBSERVED: full-mode completion requires host-executed `roundtable run-test` with exit_code=0"
+                )
+            if state["mode"] == "full" and last_test.get("snapshot_id") != cur_snap["snapshot_id"]:
+                raise RuntimeError(
+                    f"TESTS_STALE: passing test was on snapshot {last_test.get('snapshot_id')}, "
+                    f"current snapshot is {cur_snap['snapshot_id']}"
+                )
 
-            state["status"] = "completed"
-            state["halt_reason"] = None
-            pause_clock(state)
+        state["status"] = "completed"
+        state["halt_reason"] = None
+        pause_clock(state)
 
-        elif new_phase == "paused":
-            if state.get("writer"):
-                release_worktree_write_lock(active_root, session_id)
-                state["writer"] = None
-            state["status"] = "paused"
-            if reason:
-                state["halt_reason"] = reason
-            pause_clock(state)
+    elif new_phase == "paused":
+        if state.get("writer"):
+            release_worktree_write_lock(active_root, session_id)
+            state["writer"] = None
+        state["status"] = "paused"
+        if reason:
+            state["halt_reason"] = reason
+        pause_clock(state)
 
-        elif new_phase == "aborted":
-            if state.get("writer"):
-                release_worktree_write_lock(active_root, session_id)
-                state["writer"] = None
-            state["status"] = "aborted"
-            state["halt_reason"] = reason or "Aborted by user"
-            pause_clock(state)
+    elif new_phase == "aborted":
+        if state.get("writer"):
+            release_worktree_write_lock(active_root, session_id)
+            state["writer"] = None
+        state["status"] = "aborted"
+        state["halt_reason"] = reason or "Aborted by user"
+        pause_clock(state)
 
-        else:
-            # discuss / decide
-            if state.get("writer"):
-                release_worktree_write_lock(active_root, session_id)
-                state["writer"] = None
-            state["status"] = "active"
-            resume_clock(state)
+    else:
+        # discuss / decide
+        if state.get("writer"):
+            release_worktree_write_lock(active_root, session_id)
+            state["writer"] = None
+        state["status"] = "active"
+        resume_clock(state)
 
-        rounds = blind_discussion_state(state)
-        if rounds is not None and new_phase not in ("discuss", "paused"):
-            _end_blind_rounds(rounds, "phase_exit")
-        state["phase"] = new_phase
-        committed = append_transcript_entry(
-            session_id,
-            {
-                "speaker": "system",
-                "role": "system",
-                "type": "PHASE_CHANGE",
-                "summary": f"Phase change: {old_phase} -> {new_phase}",
-                "content": reason or f"Phase changed from {old_phase} to {new_phase}",
-                "evidence": [],
-                "effects": False,
-            },
-        )
-        state["last_seq"] = committed["seq"]
-        state["effects_applied_seq"] = max(int(state.get("effects_applied_seq", 0)), committed["seq"])
-        _save_state(session_id, state)
+    rounds = blind_discussion_state(state)
+    if rounds is not None and new_phase not in ("discuss", "paused"):
+        _end_blind_rounds(rounds, "phase_exit")
+    state["phase"] = new_phase
+    committed = append_transcript_entry(
+        session_id,
+        {
+            "speaker": "system",
+            "role": "system",
+            "type": "PHASE_CHANGE",
+            "summary": f"Phase change: {old_phase} -> {new_phase}",
+            "content": reason or f"Phase changed from {old_phase} to {new_phase}",
+            "evidence": [],
+            **({"meta": automatic_metadata(state)} if automatic else {}),
+            "effects": False,
+        },
+    )
+    state["last_seq"] = committed["seq"]
+    state["effects_applied_seq"] = max(int(state.get("effects_applied_seq", 0)), committed["seq"])
+    _save_state(session_id, state)
 
-        auto_export_res: dict[str, Any] | None = None
-        if new_phase == "complete" and (state.get("config_snapshot") or {}).get("auto_export_to_repo"):
-            try:
-                auto_export_res = {"ok": True, **export_session_to_repo(session_id)}
-            except Exception as exc:
-                auto_export_res = {"ok": False, "error": str(exc)}
-
-        out_payload: dict[str, Any] = {
-            "old_phase": old_phase,
-            "new_phase": new_phase,
-            "status": state["status"],
-            "writer": state.get("writer"),
-            "work_root": work_root(state),
-            "entry": committed,
-        }
-        if auto_export_res is not None:
-            out_payload["auto_export"] = auto_export_res
-        return out_payload
+    return {
+        "old_phase": old_phase,
+        "new_phase": new_phase,
+        "status": state["status"],
+        "writer": state.get("writer"),
+        "work_root": work_root(state),
+        "entry": committed,
+    }
 
 
 def pause_session(session_id: str, reason: str = "Paused by user") -> dict[str, Any]:
     return transition_phase(session_id, "paused", reason=reason)
+
+
+def set_approval_mode(session_id: str, mode: str, user_input_ref: int | None = None) -> dict[str, Any]:
+    """Change authorization at the safe boundary between write calls."""
+    require_approval_host()
+    if mode not in ("manual", "auto"):
+        raise ValueError("INVALID_APPROVAL_MODE: expected manual or auto")
+    while True:
+        with session_lock(session_id):
+            state = _load_state(session_id)
+            call = state.get("active_call") or {}
+            if mode != "manual" or effective_approval_mode(state) == "manual" or call.get("mode") != "write":
+                return _set_approval_mode_locked(session_id, state, mode, user_input_ref)
+            if _active_call_is_stale(call):
+                raise RuntimeError("RECOVERY_REQUIRED: recover the interrupted write before disabling auto")
+        # Wait without holding the lock so the write can finish its integrity check.
+        time.sleep(0.2)
+
+
+def _set_approval_mode_locked(
+    session_id: str, state: dict[str, Any], mode: str, user_input_ref: int | None,
+) -> dict[str, Any]:
+    setting = state["approval"]
+    old_mode = setting["mode"]
+    if mode == old_mode:
+        return {"approval_mode": mode, "approval_mode_source": setting["source"], "changed": False}
+    _require_no_active_write_call(state)
+    if mode == "auto":
+        if setting["repo_requires_manual"]:
+            raise RuntimeError("APPROVAL_MODE_REPO_MANUAL: this repository requires manual approval")
+        if state["status"] in ("completed", "aborted"):
+            raise RuntimeError("APPROVAL_MODE_SESSION_ENDED: cannot enable auto on a closed session")
+        if user_input_ref is None:
+            raise RuntimeError("USER_APPROVAL_REQUIRED: pass --user-input-ref for the user's request to enable auto")
+    if user_input_ref is not None:
+        _validate_approval_ref(session_id, user_input_ref, min_seq=setting.get("changed_seq", 1) + 1)
+    transcript = read_transcript(session_id)
+    if transcript and transcript[-1]["seq"] != state["last_seq"]:
+        raise RuntimeError("RECOVERY_REQUIRED: reconcile the transcript before changing approval mode")
+
+    source = "user_input" if user_input_ref is not None else "host_disable"
+    entry = append_transcript_entry(session_id, {
+        "speaker": "system", "role": "system", "type": "APPROVAL",
+        "summary": f"Approval mode changed from {old_mode} to {mode}",
+        "content": "Changed the session's Roundtable approval mode.",
+        "reply_to": user_input_ref, "evidence": [], "effects": True,
+        "meta": {"old_approval_mode": old_mode, "approval_mode": mode, "approval_mode_source": source},
+    })
+    state["last_seq"] = entry["seq"]
+    _apply_speech_act_effects(session_id, state, entry)
+    _save_state(session_id, state)
+    return {"approval_mode": mode, "approval_mode_source": source, "changed": True, "entry": entry}
 
 
 def _refund_reserved_attempt(state: dict[str, Any], active_call: dict[str, Any]) -> None:
@@ -2330,20 +2328,6 @@ def recover_session(session_id: str) -> dict[str, Any]:
             actions.append(f"Replayed unapplied speech-act effects idempotently for seq(s): {replayed_seqs}")
 
         ac = state.get("active_call")
-        if ac and ac.get("kind") == "parallel_round":
-            from .parallel_rounds import reconcile_batch
-
-            batch_res = reconcile_batch(session_id, state, transcript)
-            if batch_res["in_progress"]:
-                return {
-                    "session_id": session_id,
-                    "in_progress": True,
-                    "active_call": ac,
-                    "actions": actions,
-                    "message": batch_res["message"],
-                }
-            actions.extend(batch_res["actions"])
-            ac = None
         if ac:
             pid = ac.get("pid")
             host_pid = ac.get("host_pid")
@@ -2578,22 +2562,14 @@ def override_limit(
     new_value: int,
     reason: str,
     user_approved: bool,
-    use_preapproval: bool = False,
 ) -> dict[str, Any]:
-    if use_preapproval:
-        if user_approved:
-            raise ValueError("PREAPPROVAL_FLAG_CONFLICT: --use-preapproval cannot be combined with --user-approved")
-        if not (reason or "").strip():
-            raise ValueError("PREAPPROVAL_REASON_REQUIRED: explain why more budget is needed")
-        require_host_process()
-    elif not user_approved:
+    require_approval_host()
+    if not user_approved:
         raise RuntimeError("USER_APPROVAL_REQUIRED: pass --user-approved to override operational limits")
     if limit_name not in DEFAULT_LIMITS:
         raise ValueError(f"Unknown limit: {limit_name}. Valid: {sorted(DEFAULT_LIMITS)}")
     if new_value < 1:
         raise ValueError("Limit value must be >= 1")
-    if use_preapproval:
-        return _override_limit_preapproved(session_id, limit_name, int(new_value), reason)
     with session_lock(session_id):
         state = _load_state(session_id)
         _require_no_active_write_call(state)
@@ -2627,79 +2603,6 @@ def override_limit(
         state["last_seq"] = committed["seq"]
         _save_state(session_id, state)
         return {"override": rec, "entry": committed, "limits": state["limits"]}
-
-
-def _override_limit_preapproved(session_id: str, limit_name: str, new_value: int, reason: str) -> dict[str, Any]:
-    """Extend an exhausted total time/call budget within the init-selected cap (rechecked under lock)."""
-    with session_lock(session_id):
-        state = _load_state(session_id)
-        _require_no_active_write_call(state)
-        now_ts = time.time()
-        check = extension_preapproval(state, limit_name, new_value, now_ts=now_ts)
-        if not check["eligible"]:
-            raise RuntimeError(
-                "PREAPPROVAL_INELIGIBLE: " + "; ".join(check["reasons"]) + " (ask the user through the native chooser)"
-            )
-        reason = redact_secrets(reason)
-        old_val = state["limits"][limit_name]
-        state["limits"][limit_name] = int(new_value)
-        prior_halt = state.get("halt_reason")
-        resumed = apply_extension_status(state, limit_name, now_ts=now_ts)
-        if resumed:
-            state["status"] = "active"
-            state["halt_reason"] = None
-            resume_clock(state, now_ts)
-        rec = {
-            "limit": limit_name,
-            "old_value": old_val,
-            "new_value": int(new_value),
-            "reason": reason,
-            "ts": utc_now(),
-            "authorization_source": AUTHORIZATION_SOURCE,
-            "consent_ref": check.get("consent_ref"),
-            "cap": check["cap"],
-            "used": check["used"],
-            "resumed": resumed,
-        }
-        state.setdefault("limit_overrides", []).append(rec)
-        committed = append_transcript_entry(
-            session_id,
-            {
-                "speaker": session_host(state),
-                "role": "host",
-                "type": "BUDGET_OVERRIDE",
-                "summary": (
-                    f"Limit pre-approved: {limit_name} {old_val} -> {new_value} "
-                    f"(cap {check['cap']}, session grant #{check.get('consent_ref')})"
-                ),
-                "content": reason,
-                "reply_to": check.get("consent_ref"),
-                "evidence": [],
-                "meta": {
-                    "attested_by": AUTHORIZATION_SOURCE,
-                    "authorization_source": AUTHORIZATION_SOURCE,
-                    "consent_ref": check.get("consent_ref"),
-                    "limit": limit_name,
-                    "old_value": old_val,
-                    "new_value": int(new_value),
-                    "cap": check["cap"],
-                    "used": check["used"],
-                    "prior_halt_reason": prior_halt,
-                    "resumed": resumed,
-                },
-                "effects": False,
-            },
-        )
-        state["last_seq"] = committed["seq"]
-        state["effects_applied_seq"] = max(int(state.get("effects_applied_seq", 0)), committed["seq"])
-        _save_state(session_id, state)
-        return {
-            "override": rec,
-            "entry": committed,
-            "limits": state["limits"],
-            "status": state["status"],
-            "halt_reason": state.get("halt_reason"),
-        }
 
 
 def update_summary(session_id: str, content: str, watermark_seq: int | None = None) -> dict[str, Any]:
@@ -2836,6 +2739,7 @@ def snapshot_action(session_id: str, kind: str = "check") -> dict[str, Any]:
 
 
 def delete_session(session_id: str, user_approved: bool) -> dict[str, Any]:
+    require_approval_host()
     if not user_approved:
         raise RuntimeError("USER_APPROVAL_REQUIRED: pass --user-approved to delete a roundtable session")
     with session_lock(session_id):
@@ -3085,11 +2989,14 @@ def invoke_participant(
                     raise RuntimeError(
                         f"SINGLE_WRITER_VIOLATION: writer is {state.get('writer')!r}, not {participant!r}"
                     )
-                if state.get("approval_policy") and not implementation_decision_approved(state):
+                if not implementation_decision_approved(state):
                     raise RuntimeError("IMPLEMENTATION_APPROVAL_REQUIRED: approve the current DECISION before writing")
-                pending_input = preapproved_write_hold(state, transcript)
-                if pending_input is not None:
-                    raise RuntimeError(f"PENDING_USER_INPUT: user input #{pending_input} requires implementation re-approval")
+                if effective_approval_mode(state) == "auto":
+                    if pending_auto_input(state, transcript) is not None or _pending_user_directive(state, active_participants(state)):
+                        raise RuntimeError("PENDING_USER_INPUT: address the user directive before writing")
+                    questions = _unresolved_questions(state, transcript)
+                    if questions:
+                        raise RuntimeError(f"UNRESOLVED_QUESTION: address question(s) {questions} before writing")
                 active_blocks = [b for b in state.get("blocks", []) if not b.get("resolved")]
                 if active_blocks:
                     raise RuntimeError(f"UNRESOLVED_BLOCK: BLOCK #{active_blocks[0]['seq']} must be resolved first")
@@ -3160,11 +3067,6 @@ def invoke_participant(
                 }
 
             inv_id = f"inv-{uuid.uuid4().hex[:12]}"
-            # A real sequential call may deliver post-cutoff context into a missing member's native
-            # session even if it then fails: the open parallel round can no longer be retried.
-            open_round = state.get("parallel_round")
-            if isinstance(open_round, dict) and open_round.get("status") == "open":
-                open_round.update(status="closed", closed_reason="sequential_call")
             reserved_in_discussion = state["phase"] == "discuss"
             state["usage"]["total_calls_attempted"] += 1
             if reserved_in_discussion:
@@ -3208,7 +3110,7 @@ def invoke_participant(
             _save_state(session_id, state)
             pre_integrity = _capture_session_integrity(session_id, state) if mode == "write" else None
 
-        # Phase 2: spawn sub-CLI outside session lock so read-only status.sh works mid-call!
+        # Phase 2: spawn sub-CLI outside session lock so read-only `roundtable status` works mid-call.
         spawn_confirmed = False
 
         def _record_pid(pid: int) -> None:
@@ -3674,13 +3576,13 @@ def degrade_participant(
     approval_ref: int | None = None,
 ) -> dict[str, Any]:
     """Drop a failed sub-CLI into 2-way mode ONLY after reporting to the user and obtaining approval."""
+    require_approval_host()
     if not user_approved:
         raise RuntimeError(
             "USER_APPROVAL_REQUIRED: report the failure to the user and confirm before passing --user-approved to degrade"
         )
     with session_lock(session_id):
         state = _load_state(session_id)
-        _require_settled_parallel_batch(state)
         _require_no_active_write_call(state)
         _validate_sub_cli(state, participant, "degrade", active=False)
         if state["participants"][participant].get("degraded"):
@@ -3738,7 +3640,6 @@ def restore_participant(
     """Re-enable a previously degraded sub-CLI participant."""
     with session_lock(session_id):
         state = _load_state(session_id)
-        _require_settled_parallel_batch(state)
         _require_no_active_write_call(state)
         _validate_sub_cli(state, participant, "restore", active=False)
         if not state["participants"][participant].get("degraded"):
@@ -3766,46 +3667,128 @@ def restore_participant(
         }
 
 
+def _apply_automatic_limits(
+    session_id: str, state: dict[str, Any], increases: dict[str, int],
+) -> dict[str, Any]:
+    metadata = automatic_metadata(state)
+    reason = "Extend exhausted budgets within the automatic ceiling"
+    adjustments = [
+        {
+            "limit": name, "old_value": state["limits"][name], "new_value": value,
+            "cap": 2 * state["approval"]["initial_limits"][name],
+        }
+        for name, value in increases.items()
+    ]
+    entry = append_transcript_entry(session_id, {
+        "speaker": "system", "role": "system", "type": "BUDGET_OVERRIDE",
+        "summary": "Automatically extended " + ", ".join(
+            f"{item['limit']} {item['old_value']} -> {item['new_value']}" for item in adjustments
+        ),
+        "content": reason, "evidence": [], "effects": True,
+        "meta": {**metadata, "limits": adjustments, "resumed": state["status"] == "paused"},
+    })
+    state["last_seq"] = entry["seq"]
+    _apply_speech_act_effects(session_id, state, entry)
+    _save_state(session_id, state)
+    return {"action": "extend_limits", "limits": adjustments, "entry": entry}
+
+
+def _automatic_review_transition(state: dict[str, Any]) -> tuple[str, str] | None:
+    cycle = aggregate_review_cycle(state)
+    if not cycle["closed"]:
+        return None
+    if cycle["verdict"] == "APPROVE":
+        last_test = state["implementation"]["last_test"] or {}
+        if state["mode"] != "full" or (
+            last_test.get("status") == "pass" and last_test.get("observed")
+            and last_test.get("exit_code") == 0
+            and last_test.get("snapshot_id") == state["review"]["approved_snapshot_id"]
+        ):
+            return "complete", "Complete after review and any required host test"
+    elif state["mode"] == "full":
+        if cycle["verdict"] == "REDESIGN":
+            return "discuss", "Reopen discussion for the requested redesign"
+        if state["review"]["rework_pending"]:
+            return "implement", "Address the current review cycle's requested changes"
+    return None
+
+
+def _advance_automatic_gate(session_id: str) -> dict[str, Any] | None:
+    """Recompute and apply at most one automatic action under the session lock."""
+    require_approval_host()
+    with session_lock(session_id):
+        state = _load_state(session_id)
+        if (
+            effective_approval_mode(state) != "auto" or state.get("active_call")
+            or state["status"] not in ("active", "paused")
+            or any(not block.get("resolved") for block in state["blocks"])
+        ):
+            return None
+        transcript = read_transcript(session_id)
+        if transcript and transcript[-1]["seq"] != state["last_seq"]:
+            raise RuntimeError("RECOVERY_REQUIRED: reconcile the transcript before automatic actions")
+        if pending_auto_input(state, transcript) is not None or _pending_user_directive(state, active_participants(state)):
+            return None
+
+        now_ts = time.time()
+        increases, ceiling_reason = automatic_limit_plan(state, now_ts)
+        if ceiling_reason:
+            return {"action": "blocked", "reason": ceiling_reason}
+        if increases:
+            if state["phase"] in ("implement", "review"):
+                drift = detect_drift(state["implementation"]["last_known_snapshot"], capture_git_snapshot(work_root(state)))
+                if drift["drifted"]:
+                    return {"action": "blocked", "reason": "EXTERNAL_DRIFT_DETECTED: " + "; ".join(drift["reasons"])}
+            # A budget increase must not resume a call that still cannot proceed.
+            projected = {
+                **state, "status": "active", "limits": {**state["limits"], **increases},
+            }
+            turn = compute_next_turn(projected, transcript)
+            speaker = turn.get("next_speaker")
+            if turn.get("automatic_phase") == "implement":
+                speaker = state["implementer"]
+            if speaker in active_participants(state):
+                preflight = check_preflight_budgets(projected, speaker, state["phase"], now_ts)
+                if not preflight["allowed"]:
+                    return {"action": "blocked", "reason": "; ".join(preflight["reasons"])}
+            return _apply_automatic_limits(session_id, state, increases)
+        if state["status"] != "active" or _unresolved_questions(state, transcript):
+            return None
+
+        phase = state["phase"]
+        meeting_mode = state["mode"]
+        next_phase = None
+        reason = ""
+        if _awaiting_implementation_approval(state):
+            next_phase = "implement"
+            reason = "Enter implementation for the current decision"
+        elif phase == "review":
+            transition = _automatic_review_transition(state)
+            if transition:
+                next_phase, reason = transition
+        elif meeting_mode == "plan" and state.get("decision") and phase in ("discuss", "decide"):
+            next_phase = "complete"
+            reason = "Complete the recorded plan"
+
+        if next_phase is None:
+            return None
+        result = _transition_phase_locked(session_id, state, next_phase, reason, automatic=True)
+        return {"action": "phase", **result}
+
+
 def step_session(
     session_id: str,
     execute: bool = False,
     task: str = "",
-    parallel_round: bool = False,
-    briefing: str | None = None,
-    retry_round: bool = False,
 ) -> dict[str, Any]:
-    """Inspect the next turn or run it and suggest what to do with the resulting state.
-
-    ``parallel_round=True`` (opt-in, requires ``execute``) runs one parallel read-only discussion round
-    from ``briefing`` (or reruns missing members with ``retry_round``); the result is under
-    ``parallel_round`` and the single-turn fields keep their sequential meaning.
-    """
-    if (briefing is not None or retry_round) and not parallel_round:
-        raise ValueError("--briefing and --retry-round require --parallel-round")
-    if parallel_round:
-        if not execute:
-            raise ValueError("--parallel-round requires --execute")
-        from .parallel_rounds import run_parallel_round
-
-        round_res = run_parallel_round(session_id, briefing=briefing, retry_round=retry_round, task=task)
-        st = get_status(session_id)
-        return {
-            "session_id": session_id,
-            "phase": st["phase"],
-            "status": st["status"],
-            "next_turn": st["next_turn"] or {},
-            "awaiting_user_approval": bool(st.get("awaiting_user_approval", False)),
-            "approval_candidates": st.get("approval_candidates") or [],
-            "suggested_command": _suggest_command(session_id, st),
-            "executed": bool(round_res.get("launched")),
-            "executed_turn": None,
-            "invocation": None,
-            "parallel_round": round_res,
-            "closing_recommendation": None,
-            "status_summary": st["formatted"],
-        }
+    """Inspect the next turn or run it and suggest what to do with the resulting state."""
     st = get_status(session_id)
-    executed_turn = _step_sub_cli_turn(st) if execute else None
+    automatic_action = None
+    if execute and st["approval_mode"] == "auto":
+        automatic_action = _advance_automatic_gate(session_id)
+        if automatic_action is not None:
+            st = get_status(session_id)
+    executed_turn = _step_sub_cli_turn(st) if execute and automatic_action is None else None
     invocation_res = None
     if executed_turn:
         invocation_res = invoke_participant(
@@ -3826,9 +3809,11 @@ def step_session(
         "status": st["status"],
         "next_turn": st["next_turn"] or {},
         "awaiting_user_approval": bool(st.get("awaiting_user_approval", False)),
-        "approval_candidates": st.get("approval_candidates") or [],
+        "approval_mode": st["approval_mode"],
+        "approval_mode_source": st["approval_mode_source"],
         "suggested_command": _suggest_command(session_id, st),
-        "executed": executed_turn is not None,
+        "executed": executed_turn is not None or bool(automatic_action and automatic_action["action"] != "blocked"),
+        "automatic_action": automatic_action,
         "executed_turn": executed_turn,
         "invocation": invocation_res,
         "closing_recommendation": closing,
@@ -3855,13 +3840,21 @@ def get_status(session_id: str) -> dict[str, Any]:
             "verdict": agg["verdict"],
             "closed": agg["closed"],
         }
-    status["awaiting_user_approval"] = bool(nxt.get("awaiting_user_approval")) or _awaiting_implementation_approval(state)
-    # Read-only pre-approval view: eligibility and an executable suggestion; the host decides and the
-    # runtime rechecks everything under the lock when the host runs the command.
-    status["approval_policy"] = policy_summary(state)
-    status["approval_candidates"] = approval_candidates(session_id, state, transcript)
-    if state.get("parallel_round"):
-        from .parallel_rounds import parallel_round_status
-
-        status["parallel_round"] = parallel_round_status(state)
+    status["approval_mode"] = effective_approval_mode(state)
+    status["approval_mode_source"] = (state.get("approval") or {}).get("source", "default")
+    if (
+        status["approval_mode"] == "auto" and state["status"] in ("active", "paused")
+        and not state.get("active_call") and not status["active_blocks"]
+        and pending_auto_input(state, transcript) is None
+        and _pending_user_directive(state, active_participants(state)) is None
+    ):
+        increases, _ = automatic_limit_plan(state, time.time())
+        status["automatic_budget"] = bool(increases)
+        if state["phase"] == "review" and nxt.get("role") == "moderator" and not _unresolved_questions(state, transcript):
+            transition = _automatic_review_transition(state)
+            if transition:
+                nxt["automatic_phase"] = transition[0]
+    status["awaiting_user_approval"] = bool(nxt.get("awaiting_user_approval")) or (
+        status["approval_mode"] == "manual" and _awaiting_implementation_approval(state)
+    )
     return status

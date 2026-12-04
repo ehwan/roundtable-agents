@@ -10,6 +10,7 @@ from unittest import mock
 
 from tests._support import IS_WINDOWS, TEST_PYTHON, HermeticUnitTestCase, init_hermetic_git_repo, link_dir, link_file
 
+from roundtable_rt.constants import RECIPE_DEFINITIONS  # noqa: E402
 from roundtable_rt.engine import (  # noqa: E402
     _build_closing_recommendation,
     _enqueue_item,
@@ -251,11 +252,10 @@ class EngineUnitTests(HermeticUnitTestCase):
                     with self.assertRaisesRegex(RuntimeError, "ALLOWED_PATHS_VIOLATION.*HEAD moved"):
                         snapshot_action(sid, "post_impl")
 
-    def test_record_decision_cross_implement_advisory(self) -> None:
+    def test_record_decision_lead_proposer_attribution(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "cross-implement-repo")
         init_args = {"repo": str(repo), "title": "Cross-implement", "agenda": "Assign roles"}
         sid = init_session(**init_args)["session_id"]
-        off_sid = init_session(**init_args, cross_implement="off")["session_id"]
         two_sid = init_session(**init_args, participants="agy,codex")["session_id"]
 
         decision = record_decision(
@@ -266,11 +266,10 @@ class EngineUnitTests(HermeticUnitTestCase):
         self.assertEqual(decision["entry"]["decision"]["lead_proposer"], "agy")
         self.assertEqual(read_json(state_path(sid))["decision"]["lead_proposer"], "agy")
         self.assertTrue(decision["awaiting_user_approval"])
-        self.assertEqual(len(decision["warnings"]), 1)
-        self.assertTrue(decision["warnings"][0].startswith("CROSS_IMPLEMENT_ADVISORY:"))
+        # The proposer may also implement; independent review is the enforced gate.
+        self.assertEqual(decision["warnings"], [])
 
         for case, session, proposer in (
-            ("off", off_sid, "agy"),
             ("two configured participants", two_sid, "agy"),
             ("cross-implementation", sid, "codex"),
             ("synthesized", sid, None),
@@ -733,6 +732,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         state["usage"]["discussion_calls_attempted"] = int(state["limits"]["max_discussion_calls"])
         self.assertEqual(_build_closing_recommendation(sid, state, [])["stage"], "ready_to_close")
         # Same discuss-phase, budget-exhausted state under the review recipe (default review mode or --mode discuss).
+        self.assertNotIn("closing", RECIPE_DEFINITIONS["review"])
         for mode in ("review", "discuss"):
             with self.subTest(mode=mode):
                 self.assertIsNone(_build_closing_recommendation(sid, dict(state, recipe="review", mode=mode), []))

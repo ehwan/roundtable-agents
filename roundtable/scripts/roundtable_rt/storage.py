@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import copy
 import errno
 import hashlib
 import json
@@ -13,7 +12,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Iterator
 
 from .config import validate_configured_state_root
 from .platform_compat import (
@@ -32,20 +31,15 @@ from .platform_compat import (
     unlock_fd,
     validate_session_id,
 )
-from .constants import MAX_STATE_SCHEMA_VERSION, MIN_STATE_SCHEMA_VERSION, active_participants, get_state_root, redact_secrets
+from .constants import AUTO_AUTHORIZATION_SOURCE, STATE_SCHEMA_VERSION, active_participants, get_state_root, redact_secrets
 
 
 def validate_state_schema(
     state: Any,
     *,
     session_id: str | None = None,
-    min_version: int | None = None,
-    max_version: int | None = None,
-    known_migrations: set[int] | None = None,
 ) -> int:
-    """Validate that a loaded session state dict has a supported ``schema_version`` (fail closed)."""
-    eff_min = MIN_STATE_SCHEMA_VERSION if min_version is None else min_version
-    eff_max = MAX_STATE_SCHEMA_VERSION if max_version is None else max_version
+    """Require the state schema version used by this runtime."""
     label = session_id or (state.get("id") if isinstance(state, dict) else None) or "<unknown>"
     if not isinstance(state, dict):
         raise ValueError(f"INVALID_STATE_SCHEMA: session {label} state must be a JSON object")
@@ -54,15 +48,11 @@ def validate_state_schema(
         raise ValueError(
             f"INVALID_STATE_SCHEMA: session {label} is missing an integer schema_version"
         )
-    if version > eff_max:
+    if version != STATE_SCHEMA_VERSION:
         raise ValueError(
-            f"UNSUPPORTED_STATE_SCHEMA: session {label} uses schema_version={version}, "
-            f"but this runtime supports up to {eff_max}. Upgrade roundtable to open it."
-        )
-    if version < eff_min and (known_migrations is None or version not in known_migrations):
-        raise ValueError(
-            f"UNSUPPORTED_STATE_SCHEMA: session {label} uses schema_version={version}, "
-            f"below minimum supported {eff_min} with no migration available."
+            f"STATE_VERSION_MISMATCH: session {label} uses schema_version={version}, "
+            f"runtime expects schema_version={STATE_SCHEMA_VERSION}. "
+            "Cannot open the session because the state schema versions do not match."
         )
     return version
 
@@ -515,9 +505,6 @@ def append_transcript_entry(session_id: str, entry: dict[str, Any]) -> dict[str,
     return committed
 
 
-CURRENT_STATE_SCHEMA_VERSION = 3
-
-
 # ---------------------------------------------------------------------------
 # Multi-reviewer review-cycle helpers (pure; shared by engine, scheduler, prompts).
 # They live in storage.py so engine_step/usage/prompts can use them without importing
@@ -572,10 +559,14 @@ def implementation_decision_approved(state: dict[str, Any]) -> bool:
     decision_id = decision.get("decision_id")
     if not decision_id or implementation.get("impl_approved_decision_id") != decision_id:
         return False
-    if not state.get("approval_policy"):
-        return True  # Existing manual meetings identify approvals by decision ID.
     decision_seq = current_decision_seq(state)
-    return decision_seq > 0 and implementation.get("impl_approved_decision_seq") == decision_seq
+    if decision_seq <= 0 or implementation.get("impl_approved_decision_seq") != decision_seq:
+        return False
+    revoked = (state.get("approval") or {}).get("revoked_through_seq", 0)
+    return (
+        implementation.get("impl_approval_source") != AUTO_AUTHORIZATION_SOURCE
+        or int(implementation.get("impl_approval_seq") or 0) > revoked
+    )
 
 
 def review_cycle_is_current(state: dict[str, Any]) -> bool:
@@ -716,58 +707,3 @@ def refresh_cycle_cache(state: dict[str, Any], agg: dict[str, Any] | None = None
     rev["pending_reviewers"] = agg["pending"]
     rev["cycle_closed"] = agg["closed"]
     return agg
-
-
-# ---------------------------------------------------------------------------
-# Schema migrations
-# ---------------------------------------------------------------------------
-
-
-# Pure state migration registry keyed by source schema_version -> function returning (v+1) state dict.
-STATE_MIGRATIONS: dict[int, Callable[[dict[str, Any]], dict[str, Any]]] = {}
-
-
-def migrate_state_dict(
-    state: dict[str, Any],
-    *,
-    target_version: int | None = None,
-    migrations: dict[int, Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
-    session_id: str | None = None,
-) -> tuple[dict[str, Any], bool]:
-    """Apply pure vN -> vN+1 migrations up to ``target_version`` without mutating the input."""
-    registry = STATE_MIGRATIONS if migrations is None else migrations
-    if target_version is None:
-        # Default loads upgrade old states to the current persisted version only; opt-in newer
-        # versions (for example v4 parallel rounds) are kept as they are, never auto-promoted.
-        loaded = validate_state_schema(state, session_id=session_id, known_migrations=set(registry))
-        eff_target = max(loaded, CURRENT_STATE_SCHEMA_VERSION)
-    else:
-        eff_target = target_version
-    version = validate_state_schema(
-        state, session_id=session_id, max_version=eff_target, known_migrations=set(registry)
-    )
-    if version == eff_target:
-        return state, False
-    current = copy.deepcopy(state)
-    while version < eff_target:
-        step = registry.get(version)
-        if step is None:
-            raise ValueError(
-                f"UNSUPPORTED_STATE_SCHEMA: no migration step from schema_version={version} "
-                f"to {version + 1}"
-            )
-        current = step(current)
-        next_version = current.get("schema_version")
-        if next_version != version + 1:
-            raise ValueError(
-                f"INVALID_MIGRATION: step for v{version} produced schema_version={next_version!r}"
-            )
-        version = next_version
-    return current, True
-
-
-def load_and_migrate_state_dict(state: Any, *, session_id: str | None = None) -> dict[str, Any]:
-    """Validate a raw state dict and migrate it in memory only (never writes to disk)."""
-    validate_state_schema(state, session_id=session_id, known_migrations=set(STATE_MIGRATIONS))
-    migrated, _ = migrate_state_dict(state, session_id=session_id)
-    return migrated

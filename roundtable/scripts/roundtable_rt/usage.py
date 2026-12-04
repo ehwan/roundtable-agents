@@ -20,7 +20,6 @@ from .constants import (
 from .security import assert_safe_runtime_location
 from .storage import (
     blind_discussion_state,
-    load_and_migrate_state_dict,
     read_json,
     read_recent_live_events,
     read_transcript,
@@ -371,7 +370,7 @@ def build_readonly_status(
         spath = state_path(session_id)
         if not spath.exists():
             raise FileNotFoundError(f"Session not found: {session_id}")
-        state = load_and_migrate_state_dict(read_json(spath), session_id=session_id)
+        state = read_json(spath)
     validate_state_schema(state, session_id=session_id)
     assert_safe_runtime_location(state.get("repo_root"))
     if transcript is None:

@@ -370,56 +370,6 @@ def _is_linux_zombie(pid: int) -> bool:
     return state in ("Z", "X", "x")
 
 
-def is_process_group_alive(pgid: int | None) -> bool:
-    """POSIX: probe (signal 0, never terminate) whether any member of a contained group still runs,
-    even after its leader exited. Windows containment is the kill-on-close Job Object instead, so
-    this returns False there and callers keep their PID check."""
-    if IS_WINDOWS or not pgid or pgid <= 0:
-        return False
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass  # Someone exists in the group; Linux can still tell zombies apart below.
-    except OSError:
-        return False
-    # killpg(…, 0) also succeeds when only unreaped zombies remain (e.g. no reaping init in a
-    # container). On Linux, look for a member that is actually running; elsewhere, or when /proc
-    # gives no answer, stay conservative and report the group as alive.
-    members = _linux_group_member_states(pgid)
-    if members is None or not members:
-        return True
-    return any(state not in ("Z", "X", "x") for state in members)
-
-
-def _linux_group_member_states(pgid: int) -> list[str] | None:
-    """States of visible Linux processes in ``pgid`` (None when /proc cannot be scanned)."""
-    if not sys.platform.startswith("linux"):
-        return None
-    try:
-        entries = os.listdir("/proc")
-    except OSError:
-        return None
-    states: list[str] = []
-    for name in entries:
-        if not name.isdigit():
-            continue
-        try:
-            with open(f"/proc/{name}/stat", "r", encoding="ascii", errors="replace") as handle:
-                text = handle.read(4096)
-        except OSError:
-            continue  # Exited while scanning, or hidden.
-        rparen = text.rfind(")")
-        if rparen < 0:
-            continue
-        fields = text[rparen + 1 :].split()
-        # Fields after "(comm)": state, ppid, pgrp, ...
-        if len(fields) >= 3 and fields[2].lstrip("-").isdigit() and int(fields[2]) == pgid:
-            states.append(fields[0])
-    return states
-
-
 def is_pid_alive(pid: int | None) -> bool:
     if not pid or pid <= 0:
         return False
@@ -621,13 +571,18 @@ def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
+# Only directly launchable kinds; never .js/.vbs/.ps1 etc. registered via file associations.
+# Also the PATHEXT fallback order when the variable is unset.
+WINDOWS_EXECUTABLE_SUFFIXES = (".com", ".exe", ".bat", ".cmd")
+
+
 def executable_suffixes() -> list[str]:
     if not IS_WINDOWS:
         return [""]
-    raw = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
+    raw = os.environ.get("PATHEXT") or ";".join(WINDOWS_EXECUTABLE_SUFFIXES)
     exts = [e.strip().lower() for e in raw.split(";") if e.strip()]
-    # Only directly launchable kinds; never .js/.vbs/.ps1 etc. registered via file associations.
-    return [e for e in exts if e in (".com", ".exe", ".bat", ".cmd")]
+    # PATHEXT order decides the search order; unsupported kinds are dropped.
+    return [e for e in exts if e in WINDOWS_EXECUTABLE_SUFFIXES]
 
 
 def is_executable_file(path: Path) -> bool:
@@ -635,7 +590,7 @@ def is_executable_file(path: Path) -> bool:
         if not path.is_file():
             return False
         if IS_WINDOWS:
-            return path.suffix.lower() in (".com", ".exe", ".bat", ".cmd")
+            return path.suffix.lower() in WINDOWS_EXECUTABLE_SUFFIXES
         return os.access(path, os.X_OK)
     except OSError:
         return False
@@ -645,7 +600,7 @@ def candidate_executables(base: Path) -> list[Path]:
     """Return the concrete files that ``base`` may refer to (PATHEXT-expanded on Windows)."""
     if not IS_WINDOWS:
         return [base]
-    if base.suffix.lower() in (".com", ".exe", ".bat", ".cmd"):
+    if base.suffix.lower() in WINDOWS_EXECUTABLE_SUFFIXES:
         return [base]
     return [base.with_name(base.name + ext) for ext in executable_suffixes()]
 

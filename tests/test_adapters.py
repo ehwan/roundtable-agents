@@ -64,7 +64,6 @@ from roundtable_rt.usage import init_usage_state  # noqa: E402
 
 ADAPTERS_DIR = SCRIPTS_DIR / "roundtable_rt" / "adapters"
 SCHEMA_PATH = REPO_ROOT / "roundtable" / "schemas" / "speech_act.schema.json"
-TEMPLATE_PATH = REPO_ROOT / "roundtable" / "templates" / "config.toml"
 
 
 class _DummyValidAdapter(AgentAdapter):
@@ -698,7 +697,6 @@ class AgentAdapterTests(unittest.TestCase):
 
     def test_schema_and_config_template_byte_parity_and_dynamic_registry_sync(self) -> None:
         self.assertEqual(load_schema_text(), SCHEMA_PATH.read_text(encoding="utf-8"))
-        self.assertEqual(render_config_template(), TEMPLATE_PATH.read_text(encoding="utf-8"))
         self.assertEqual(PARTICIPANTS, ("agy", "codex", "claude"))
         self.assertEqual(DEFAULT_PARTICIPANTS, ("agy", "codex", "claude"))
         self.assertEqual(
