@@ -289,6 +289,22 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--token-budget", action="append", default=[])
     p_init.add_argument("--trust-repo-config", action="store_true")
     p_init.add_argument("--no-repo-config", action="store_true")
+    p_init.add_argument(
+        "--approval-policy", choices=["manual", "auto"], default=None,
+        help="Session approval policy chosen by the user at start (default manual). 'auto' needs explicit grants",
+    )
+    p_init.add_argument(
+        "--auto-implement-path", action="append", default=[],
+        help="Grant: first implementation may proceed when the DECISION paths stay within these (repeatable; full mode)",
+    )
+    p_init.add_argument(
+        "--auto-max-total-calls", type=int, default=None,
+        help="Grant: an exhausted max_total_calls may be extended up to this cap",
+    )
+    p_init.add_argument(
+        "--auto-max-total-seconds", type=int, default=None,
+        help="Grant: an exhausted max_total_seconds may be extended up to this cap",
+    )
 
     # list
     p_list = sub.add_parser("list", help="List saved sessions (metadata only)")
@@ -402,6 +418,11 @@ def main(argv: list[str] | None = None) -> int:
     p_ph.add_argument("--allow-dirty", action="store_true")
     p_ph.add_argument("--allow-drift-override", action="store_true")
     p_ph.add_argument("--approval-ref", type=int, default=None)
+    p_ph.add_argument(
+        "--use-preapproval", action="store_true",
+        help="Host decision: use the session's init-time grant for the first implementation (rechecked under lock)",
+    )
+    p_ph.add_argument("--decision-ref", type=int, default=None, help="Current DECISION seq bound by --use-preapproval")
 
     # snapshot
     p_snap = sub.add_parser("snapshot", help="Capture/verify Git snapshot and meeting diff")
@@ -482,6 +503,10 @@ def main(argv: list[str] | None = None) -> int:
     p_ovr.add_argument("--value", type=int, required=True)
     p_ovr.add_argument("--reason", required=True)
     p_ovr.add_argument("--user-approved", action="store_true")
+    p_ovr.add_argument(
+        "--use-preapproval", action="store_true",
+        help="Host decision: extend an exhausted total time/call budget within the init-time cap",
+    )
 
     # recover
     p_rcv = sub.add_parser("recover", help="Repair torn transcript, reconcile interrupted calls, check drift")
@@ -657,6 +682,10 @@ def main(argv: list[str] | None = None) -> int:
                 review_base=args.review_base,
                 trust_repo_config=args.trust_repo_config,
                 use_repo_config=not args.no_repo_config,
+                approval_policy=args.approval_policy,
+                auto_implement_paths=args.auto_implement_path,
+                auto_max_total_calls=args.auto_max_total_calls,
+                auto_max_total_seconds=args.auto_max_total_seconds,
             )
             _print_json(res)
             return 0
@@ -816,6 +845,8 @@ def main(argv: list[str] | None = None) -> int:
                     allow_dirty=args.allow_dirty,
                     allow_drift_override=args.allow_drift_override,
                     approval_ref=args.approval_ref,
+                    use_preapproval=args.use_preapproval,
+                    decision_ref=args.decision_ref,
                 )
             )
             return 0
@@ -902,6 +933,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.value,
                     args.reason,
                     args.user_approved,
+                    use_preapproval=args.use_preapproval,
                 )
             )
             return 0
@@ -1175,6 +1207,7 @@ def main(argv: list[str] | None = None) -> int:
                 "features": [
                     "sequential-blind-rounds",
                     "parallel-discussion-rounds",
+                    "session-preapproval",
                     "thin-skill",
                     "immutable-zipapp",
                     "capabilities-v1",
