@@ -265,6 +265,7 @@ class ParallelRoundTests(HermeticUnitTestCase):
             self.assertFalse(res["ok"])
             self.assertEqual((res["round_status"], res["missing"]), ("open", [first]))
             self.assertIn("--retry-round", res["retry_command"])
+            self.assertTrue(self.state(sid)["participants"][first]["needs_recovery"])
             self.assertEqual(self.run_round(sid, "new", retry=True)["error_type"], "BRIEFING_NOT_ALLOWED")
             retry = self.run_round(sid, retry=True)
         self.assertTrue(retry["ok"])
@@ -277,9 +278,73 @@ class ParallelRoundTests(HermeticUnitTestCase):
         self.assertEqual((usage[first]["attempts"], usage[first]["failed"], usage[first]["succeeded"]), (2, 1, 1))
         self.assertEqual((usage[second]["attempts"], usage[second]["succeeded"]), (1, 1))
 
+    def test_policy_rejection_retries_with_a_fresh_native_session(self) -> None:
+        sid = self.start()
+        first, second = active_participants(self.state(sid))
+        preset = self.state(sid)
+        preset["participants"][first]["native_session_id"] = "previous-session"
+        atomic_write_json(state_path(sid), preset)
+
+        def runner(**kw):
+            kw["on_spawn"](os.getpid())
+            member = kw["participant"]
+            target = "not-a-participant" if member == first else None
+            return _ok(member, "Reply", target=target)
+
+        with mock.patch.object(parallel_rounds, "run_sub_cli", side_effect=runner):
+            result = self.run_round(sid, "Brief")
+        rejected = next(m for m in result["members"] if m["participant"] == first)
+        self.assertEqual(rejected["error_type"], "POLICY_VALIDATION_FAILED")
+        participant = self.state(sid)["participants"][first]
+        self.assertEqual(participant["native_session_id"], f"{first}-sid")
+        self.assertTrue(participant["needs_recovery"])
+        self.assertEqual([e["speaker"] for e in self.participant_entries(sid)], [second])
+
+        with mock.patch.object(parallel_rounds, "run_sub_cli", return_value=_ok(first, "Fixed")) as retry:
+            self.assertTrue(self.run_round(sid, retry=True)["ok"])
+        retry.assert_called_once()
+        self.assertEqual(retry.call_args.kwargs["participant"], first)
+        self.assertIsNone(retry.call_args.kwargs["native_session_id"])
+        self.assertEqual([e["speaker"] for e in self.participant_entries(sid)], [second, first])
+
+    def test_schema_rejection_retries_with_a_fresh_native_session(self) -> None:
+        sid = self.start()
+        preset = self.state(sid)
+        first, second = active_participants(preset)
+        preset["participants"][first]["native_session_id"] = "previous-session"
+        atomic_write_json(state_path(sid), preset)
+
+        def runner(**kw):
+            kw["on_spawn"](os.getpid())
+            if kw["participant"] == first:
+                self.assertEqual(kw["native_session_id"], "previous-session")
+                return {
+                    "ok": False, "spawned": True, "error_type": "SCHEMA_VALIDATION_FAILED",
+                    "error_message": "Invalid speech act", "elapsed_seconds": 0.1,
+                    "native_session_id": "schema-rejected-session", "usage": None,
+                }
+            return _ok(second, "Reply")
+
+        with mock.patch.object(parallel_rounds, "run_sub_cli", side_effect=runner):
+            result = self.run_round(sid, "Brief")
+        rejected = next(member for member in result["members"] if member["participant"] == first)
+        self.assertEqual(rejected["error_type"], "SCHEMA_VALIDATION_FAILED")
+        participant = self.state(sid)["participants"][first]
+        self.assertEqual(participant["native_session_id"], "schema-rejected-session")
+        self.assertTrue(participant["needs_recovery"])
+
+        with mock.patch.object(parallel_rounds, "run_sub_cli", return_value=_ok(first, "Fixed")) as retry:
+            self.assertTrue(self.run_round(sid, retry=True)["ok"])
+        retry.assert_called_once()
+        self.assertEqual(retry.call_args.kwargs["participant"], first)
+        self.assertIsNone(retry.call_args.kwargs["native_session_id"])
+
     def test_unlaunched_failure_is_refunded_and_pauses(self) -> None:
         sid = self.start()
-        first, _ = active_participants(self.state(sid))
+        preset = self.state(sid)
+        first, _ = active_participants(preset)
+        preset["participants"][first]["native_session_id"] = "previous-session"
+        atomic_write_json(state_path(sid), preset)
 
         def runner(**kw):
             if kw["participant"] == first:
@@ -293,6 +358,8 @@ class ParallelRoundTests(HermeticUnitTestCase):
         state = self.state(sid)
         self.assertEqual(state["usage"]["participants"][first]["attempts"], 0)
         self.assertEqual(state["usage"]["total_calls_attempted"], 1)
+        self.assertEqual(state["participants"][first]["native_session_id"], "previous-session")
+        self.assertFalse(state["participants"][first]["needs_recovery"])
         self.assertEqual(state["status"], "paused")
         self.assertEqual(res["missing"], [first])
 
@@ -437,6 +504,59 @@ class ParallelRoundTests(HermeticUnitTestCase):
             # A cancelled launched turn may linger in the known provider session.
             self.assertEqual(state["participants"][member]["native_session_id"], f"{member}-known")
             self.assertTrue(state["participants"][member]["needs_recovery"])
+
+    def test_executor_construction_failure_settles_the_reservation(self) -> None:
+        sid = self.start()
+        live_before = set(parallel_rounds._LIVE_BATCHES)
+        with (
+            mock.patch.object(parallel_rounds, "ThreadPoolExecutor", side_effect=RuntimeError("executor failed")),
+            self.assertRaisesRegex(RuntimeError, "executor failed"),
+        ):
+            self.run_round(sid, "Brief")
+        state = self.state(sid)
+        self.assertIsNone(state["active_call"])
+        self.assertIsNone(state["parallel_round"]["batch"])
+        self.assertEqual(state["parallel_round"]["closed_reason"], "cancelled")
+        self.assertEqual(state["usage"]["total_calls_attempted"], 0)
+        self.assertEqual(parallel_rounds._LIVE_BATCHES, live_before)
+
+    def test_partial_submission_failure_cancels_and_joins_the_started_worker(self) -> None:
+        sid = self.start()
+        first, second = active_participants(self.state(sid))
+        live_before = set(parallel_rounds._LIVE_BATCHES)
+        started = threading.Event()
+        cancelled = threading.Event()
+
+        class PartiallySubmittingExecutor(ThreadPoolExecutor):
+            def submit(self, fn, session_id, plan, member, *args):
+                if member == second:
+                    if not started.wait(10):
+                        raise AssertionError("first worker did not start")
+                    raise RuntimeError("submit failed")
+                return super().submit(fn, session_id, plan, member, *args)
+
+        def runner(**kw):
+            kw["on_spawn"](os.getpid())
+            started.set()
+            if kw["cancel_event"].wait(10):
+                cancelled.set()
+            return _ok(kw["participant"], "Suppressed reply")
+
+        with (
+            mock.patch.object(parallel_rounds, "ThreadPoolExecutor", PartiallySubmittingExecutor),
+            mock.patch.object(parallel_rounds, "run_sub_cli", side_effect=runner),
+            self.assertRaisesRegex(RuntimeError, "submit failed"),
+        ):
+            self.run_round(sid, "Brief")
+        self.assertTrue(cancelled.is_set())
+        state = self.state(sid)
+        self.assertIsNone(state["active_call"])
+        self.assertIsNone(state["parallel_round"]["batch"])
+        self.assertEqual(parallel_rounds._LIVE_BATCHES, live_before)
+        self.assertEqual(state["parallel_round"]["closed_reason"], "cancelled")
+        self.assertEqual(self.participant_entries(sid), [])
+        self.assertEqual(state["usage"]["participants"][first]["attempts"], 1)
+        self.assertEqual(state["usage"]["participants"][second]["attempts"], 0)
 
     # -- crash recovery -------------------------------------------------------------------------
 

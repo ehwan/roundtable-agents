@@ -300,12 +300,12 @@ class RuntimeCompatibilityTests(HermeticUnitTestCase):
         self.assertIs(type(bounds["min"]), int)
         self.assertIs(type(bounds["max"]), int)
         self.assertEqual(bounds["min"], 3)
-        # v4 is only written by sessions that opt in to parallel discussion rounds.
-        self.assertEqual(bounds["max"], 4)
+        # v4 supports parallel rounds and v5 requires explicit session pre-approval.
+        self.assertEqual(bounds["max"], 5)
         self.assertIsInstance(caps["features"], list)
         self.assertLessEqual(
             {"capabilities-v1", "runtime-driven-step", "state-schema-gate", "self-rollback", "recipes-tier1",
-             "parallel-discussion-rounds"},
+             "parallel-discussion-rounds", "session-preapproval"},
             set(caps["features"]),
         )
 
@@ -534,8 +534,8 @@ class RuntimeCompatibilityTests(HermeticUnitTestCase):
         state = read_json(state_file)
         original = read_json(state_file)
         backup = session_dir(sid) / "state.v3.bak.json"
-        # v4 is opt-in (parallel rounds); default loads never promote v3 states.
-        self.assertEqual((MIN_STATE_SCHEMA_VERSION, MAX_STATE_SCHEMA_VERSION), (3, 4))
+        # Parallel rounds and pre-approval are opt-in; default loads never promote v3 states.
+        self.assertEqual((MIN_STATE_SCHEMA_VERSION, MAX_STATE_SCHEMA_VERSION), (3, 5))
         self.assertEqual(STATE_MIGRATIONS, {})
         self.assertEqual(migrate_state(state), (state, False))
 

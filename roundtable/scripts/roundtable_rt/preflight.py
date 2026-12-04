@@ -334,7 +334,10 @@ def check_state_access(work_root: Path) -> list[dict[str, Any]]:
 def check_temp_access() -> list[dict[str, Any]]:
     if not IS_WINDOWS:
         # POSIX runner temp files live in the platform temp dir with 0600 files (private_temp_dir() is None).
-        shown = tempfile.gettempdir()
+        try:
+            shown = tempfile.gettempdir()
+        except OSError as exc:
+            return [_failed("temp", "locate temporary directory", exc)]
         try:
             _disposable_write(None)
         except OSError as exc:

@@ -7,6 +7,7 @@ import os
 import time
 from typing import Any
 
+from .approval_policy import preapproved_write_hold
 from .constants import (
     CLOSING_WRAP_UP_RATIO,
     HOST_SPEAKER,
@@ -23,6 +24,7 @@ from .storage import (
     blind_discussion_state,
     blind_round_pending_participants,
     has_review_for_current_decision,
+    implementation_decision_approved,
     load_and_migrate_state_dict,
     read_json,
     read_transcript,
@@ -56,14 +58,15 @@ def _has_unapproved_full_decision(state: dict[str, Any]) -> bool:
     dec = state.get("decision")
     if not isinstance(dec, dict) or not dec.get("decision_id"):
         return False
-    return (state.get("implementation") or {}).get("impl_approved_decision_id") != dec.get("decision_id")
+    return not implementation_decision_approved(state)
 
 
 def _awaiting_implementation_approval(state: dict[str, Any]) -> bool:
     """Return True when an active full-mode meeting has a recorded DECISION awaiting user approval."""
     if state.get("status") != "active" or state.get("active_call"):
         return False
-    if state.get("phase") not in ("discuss", "decide"):
+    phase = state.get("phase")
+    if phase not in ("discuss", "decide") and not (phase == "implement" and state.get("approval_policy")):
         return False
     if not _has_unapproved_full_decision(state):
         return False
@@ -196,6 +199,20 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
                 "next_speaker": MODERATOR_SPEAKER,
                 "role": "moderator",
                 "reason": f"Unresolved BLOCK #{active_blocks[0]['seq']} must be resolved",
+            }
+        if state.get("approval_policy") and not implementation_decision_approved(state):
+            return {
+                "next_speaker": "user",
+                "role": "user",
+                "reason": "The current implementation decision needs explicit approval",
+            }
+        pending_input = preapproved_write_hold(state, transcript)
+        if pending_input is not None:
+            return {
+                "next_speaker": "user",
+                "role": "user",
+                "reason": f"PENDING_USER_INPUT: consider user input #{pending_input} before re-approving implementation",
+                "awaiting_user_approval": True,
             }
         impl = state.get("implementer")
         if impl:

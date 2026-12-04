@@ -14,6 +14,27 @@ Participants follow the primary language of the meeting agenda and user messages
 
 Warnings emit once at 80% of each numeric budget. Optional per-sub-CLI token caps (`--token-budget claude:50000:strict` or `[token_budgets.*]`) apply uniformly to all configured participants and block the next call once reported usage reaches the cap.
 
+## Session approval policy
+
+Meetings use manual approval by default. A user can opt in to bounded approval for the first implementation, extra total time, extra total calls, or any combination of these. Set the grants on `init` for that meeting.
+
+```bash
+roundtable init --repo . --title "CSV export" --agenda "Implement CSV export" \
+  --host codex --mode full --approval-policy auto \
+  --auto-implement-path src/export/ --auto-implement-path tests/export/ \
+  --max-total-calls 30 --auto-max-total-calls 50 \
+  --max-total-seconds 1800 --auto-max-total-seconds 3600
+```
+
+- `--auto-implement-path` is repeatable and requires `full` mode. Specify a file or directory relative to the repository root. Auto implementation requires a clean checkout that matches the checkout at `init`, an independent reviewer, and a decision with nonempty paths within the grant.
+- `--auto-max-total-calls` and `--auto-max-total-seconds` must exceed their effective starting limits. Both are cumulative ceilings. The host can request an increase only once the corresponding starting or extended limit is exhausted.
+- `decide`, `step`, and `status --json` report `approval_candidates`. In an eligible candidate, `suggested_command` provides the action and its bound. The host chooses whether to proceed, includes its reason, and uses `phase implement --use-preapproval --decision-ref <DECISION_SEQ>` or `override-limit --use-preapproval`. The runtime checks the conditions again under the session lock.
+- User input received after a session grant was used to approve implementation holds the next write. The host reviews the new input, records the user's explicit approval as `USER_INPUT`, and runs `roundtable phase <ID> implement --user-approved --approval-ref <USER_INPUT_SEQ>` to release the hold for the same decision.
+- If `record` returns `CALL_IN_PROGRESS` during a write invocation, keep the input in the host conversation. Let the invocation return, then record the input as `USER_INPUT` before launching another write. Use the approval command above after the user explicitly approves proceeding.
+- Plans with unclear scope or risky side effects go to the user's native choice tool. Host tool policies such as Codex Full Access or Claude Auto govern the tools themselves. The meeting grants come from the user's explicit `init` choices and are recorded with each use.
+
+Opt-in meetings use state schema v5. Runtimes supporting only older schemas cannot open those meetings. Manual meetings retain their existing schema, including v4 when they use parallel rounds.
+
 ## Workflow Recipes (`--recipe`)
 
 Built-in Tier 1 recipes bundle common read-only workflows for `roundtable init --recipe <name>` and `roundtable config show --recipe <name>`. Precedence is `CLI flags > --recipe > environment variables > repo .roundtable.toml > user config.toml > profile/defaults`, while preserving all repository trust and budget clamping rules.
@@ -46,7 +67,7 @@ The object also carries `template_sections` (the closing summary or decision out
 | `plan` | `chosen_option`, `rationale`, `scope`, `allowed_paths`, `acceptance_criteria` | `roundtable decide` with `--decision-id`, `--chosen`, `--rationale`, `--scope`, `--allowed-path`, `--criteria`, then `roundtable phase <ID> complete` |
 | `review` | `verdict`, `snapshot_id`, `findings`, `unverified_scope` | Metadata only. No closing recommendation is produced, even when `--mode discuss` overrides the recipe mode. Review sessions close through `record-review` outside the `discuss` phase. |
 
-If `--mode full` overrides the recipe mode, record `decide` with `--implementer`/`--reviewer` first, then obtain explicit user approval (recorded as `USER_INPUT` after `decide`) before running `phase <ID> implement --user-approved --approval-ref <USER_INPUT_SEQ>`. Once an unapproved full-mode decision is recorded, `step` suppresses `closing_recommendation` so it does not suggest re-deciding (and sets `awaiting_user_approval: true` while ready for user approval). Follow `handoff_hint` to carry a completed read-only result into the next meeting.
+If `--mode full` overrides the recipe mode, record `decide` with `--implementer`/`--reviewer` first. Apply the [session approval policy](#session-approval-policy) before entering implementation. For manual approval, record the user's confirmation as `USER_INPUT` after `decide` and pass its sequence via `phase <ID> implement --user-approved --approval-ref <USER_INPUT_SEQ>`. Once an unapproved full-mode decision is recorded, `step` suppresses `closing_recommendation` and reports the implementation gate. Follow `handoff_hint` to carry a completed read-only result into the next meeting.
 
 ---
 
@@ -273,9 +294,9 @@ Sample output:
 {
   "runtime_version": "0.3.0",
   "cli_api": 1,
-  "state_schema": { "min": 3, "max": 3 },
+  "state_schema": { "min": 3, "max": 5 },
   "speech_act_schema": 1,
-  "features": ["thin-skill", "immutable-zipapp", "capabilities-v1", "runtime-driven-step", "state-schema-gate", "self-verify", "self-rollback", "recipes-tier1", "agy-subcli-parity", "per-cli-environment"],
+  "features": ["thin-skill", "immutable-zipapp", "capabilities-v1", "runtime-driven-step", "state-schema-gate", "self-verify", "self-rollback", "recipes-tier1", "agy-subcli-parity", "per-cli-environment", "session-preapproval"],
   "is_zipapp": true
 }
 ```
@@ -786,7 +807,7 @@ roundtable step RT-20261130-101012-a8c4 --execute --parallel-round --retry-round
 - **Leaving the round.** A real sequential `invoke` or `step --execute` closes an open round (`sequential_call`), even if that call fails, so `--retry-round` cannot reuse a native session that may have seen newer context. An unanswered user-addressed `QUESTION` blocks new rounds and retries until a `USER_INPUT --reply-to` answers it. A parallel reply consumes a queued request only if the request's full text reached the participant. That means either the reply's own prompt carried it, or an earlier round delivered it to the same native session (later rounds no longer repeat it in the delta). An eligible `reply_to` chooses which request is consumed. A truncated snippet or an omitted entry stays pending. A replaced or recovered native session does not inherit earlier deliveries.
 - **Crashes.** If a host dies mid-round, host commands that add transcript entries (such as `record`, `decide`, `degrade`, and `restore`) refuse with `RECOVERY_REQUIRED` until `roundtable recover <ID>` replays committed effects such as a `BLOCK`. Recovery refunds a slot only if no launch intent was saved. A slot that recorded intent but no PID is charged as an interrupted launch. On POSIX, each member starts as an isolated Python stub, which execs the provider CLI only after its PID is saved and the round deadline is confirmed. If the host dies first, the stub exits without starting the CLI. Recovery also waits while any process in a saved process group is still running, even after the group leader has exited. On Windows, the kill-on-close Job Object provides this containment.
 - **Isolation.** `step` and `next-turn` are host-only, like `status` and `view`, because their output can show same-round replies. The runtime does not sandbox the filesystem. A participant that can read the state directory can still read peer replies, so configure an external `storage.state_dir` that the participant sandbox cannot access.
-- **State.** The first reserved round permanently promotes the session to state schema v4. Older runtimes refuse v4 sessions instead of ignoring a batch. Ordinary sessions stay v3. While a round runs, `status` shows its slots, and phase changes, `invoke`, and tests are refused. Ctrl-C stops every member, discards their replies, and settles their charges. After a crash, `roundtable recover <ID>` reconciles each slot by invocation ID and never relaunches one.
+- **State.** The first reserved round promotes a v3 session to v4. A v5 pre-approval session keeps v5. While a round runs, `status` shows its slots, and phase changes, `invoke`, and tests are refused. Ctrl-C stops every member, discards their replies, and settles their charges. After a crash, `roundtable recover <ID>` reconciles each slot by invocation ID and never relaunches one.
 
 An inspection can include the following fields.
 
@@ -931,7 +952,7 @@ Sample output (`decide`, excerpt):
 
 ### `roundtable phase`
 
-Transition between `discuss`, `decide`, `implement`, `review`, `complete`, `paused`, and `aborted` with full safety guards. Initial `implement` entry operates directly in the invoked checkout, requires `--user-approved`, and rejects a dirty Git checkout (`DIRTY_WORKING_TREE`) unless `--allow-dirty` is passed.
+Transition between `discuss`, `decide`, `implement`, `review`, `complete`, `paused`, and `aborted` with full safety guards. Initial `implement` entry operates directly in the invoked checkout and requires `--user-approved` or an eligible session grant via `--use-preapproval --decision-ref <DECISION_SEQ>` with a reason. A dirty checkout requires explicit approval and `--allow-dirty`.
 
 ```bash
 roundtable phase RT-20261130-101012-a8c4 implement --user-approved
@@ -1155,7 +1176,7 @@ Sample output (`restore`, excerpt):
 
 ### `roundtable override-limit`
 
-Adjust one numeric operational limit during a session (requires explicit `--user-approved`).
+Adjust one numeric operational limit during a session. Pass `--user-approved` for explicit confirmation. For a meeting with an eligible total-time or total-call grant, pass `--use-preapproval` and the reason for extending the budget. The requested value must exceed current usage and fit within the initial grant. Any other pause reasons remain in effect.
 
 ```bash
 roundtable override-limit RT-20261130-101012-a8c4 \
@@ -1179,6 +1200,8 @@ Sample output (`override-limit`, excerpt):
 ### `roundtable recover` & `roundtable replace-session`
 
 Repair a torn JSONL tail, reconcile an interrupted call, or cleanly replace a lost native sub-CLI session thread.
+
+If a write pauses with `SESSION_STATE_TAMPERED`, inspect the `session-tampered-*` diagnostics and ask the user how to proceed before resuming writes.
 
 ```bash
 roundtable recover RT-20261130-101012-a8c4

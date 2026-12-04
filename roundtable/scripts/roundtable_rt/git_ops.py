@@ -568,6 +568,15 @@ def detect_drift(expected: dict[str, Any], current: dict[str, Any]) -> dict[str,
     }
 
 
+def scope_changed_files(expected: dict[str, Any], current: dict[str, Any]) -> list[str]:
+    """Report changed paths and flag any HEAD movement during implementation."""
+    paths = detect_drift(expected, current)["changed_files"]
+    if expected.get("is_git") and current.get("is_git") and expected.get("head") != current.get("head"):
+        # A leading slash makes this diagnostic fail every scope rule, including wildcards.
+        paths.append("/<HEAD moved during implementation: commits are not allowed>")
+    return paths
+
+
 def _read_pre_impl_content(session_id: str, repo_root: str, rel: str, pre_impl_snap: dict[str, Any]) -> bytes | None:
     snap_dir = session_dir(session_id) / "snapshots" / "pre_impl"
     manifest_path = snap_dir / "manifest.json"

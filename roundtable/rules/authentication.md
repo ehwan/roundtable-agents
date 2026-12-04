@@ -45,7 +45,7 @@
 - The host stores allowlisted activity metadata in `live_events.jsonl` (`0600`) and records the most recent event under `active_call.last_activity`. Events contain a recognized tool type, a validated repository-relative path when available, and a fixed status, with control characters removed and credential patterns redacted. Raw stream events, file contents, command arguments and output, and reasoning are excluded from activity storage. Activity metadata is for display only and does not feed prompts, approvals, or meeting transitions.
 - An explicit `roundtable export --to-repo` writes redacted Markdown copies under `<repo>/.roundtable/`. A `.roundtable/.gitignore` containing `*` ignores the copies and itself. The command rejects a tracked, staged, or symlinked `.roundtable` path. Git ignore rules prevent ordinary accidental staging but do not restrict local file access.
 - Secret/token patterns (`sk-*`, `AIza*`, `ghp_*`, `Bearer *`, `*_API_KEY=*`, private key blocks) are recursively redacted across all stored speech-act fields, nested `decision`/`review` objects, outbound `handoff_context`, and diagnostic `logs/`.
-- Destructive actions (`git commit`, `git push`, `git reset --hard`, `rm -rf`, session deletion, limit overrides, initial `implement`, 2-way `degrade`) require explicit user approval.
+- Committing, pushing, reverting or deleting files, deleting sessions, and dropping participants require explicit user approval. Implementation entry and limit changes require explicit confirmation or an eligible session grant as specified in the skill. Sub-CLI permissions remain governed by the invocation policies above.
 
 ## Provider Policy Sources
 

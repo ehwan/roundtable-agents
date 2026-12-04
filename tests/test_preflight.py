@@ -53,6 +53,19 @@ class _NoProgramRuns:
         return False
 
 
+class TempAccessPreflightTests(unittest.TestCase):
+    def test_posix_temp_discovery_failure_is_structured(self) -> None:
+        with (
+            mock.patch.object(preflight, "IS_WINDOWS", False),
+            mock.patch.object(preflight.tempfile, "gettempdir", side_effect=FileNotFoundError(errno.ENOENT, "No temp dir")),
+            mock.patch.object(preflight, "_disposable_write") as write,
+        ):
+            checks = preflight.check_temp_access()
+        write.assert_not_called()
+        self.assertEqual(len(checks), 1)
+        self.assertEqual((checks[0]["check"], checks[0]["status"], checks[0]["errno"]), ("temp", "missing", "ENOENT"))
+
+
 class HostAccessPreflightTests(HermeticUnitTestCase):
     def setUp(self) -> None:
         super().setUp()

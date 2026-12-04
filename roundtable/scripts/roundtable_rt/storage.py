@@ -565,6 +565,19 @@ def current_decision_seq(state: dict[str, Any]) -> int:
     return 0
 
 
+def implementation_decision_approved(state: dict[str, Any]) -> bool:
+    """Check the current decision against the approval recorded for implementation."""
+    decision = state.get("decision") or {}
+    implementation = state.get("implementation") or {}
+    decision_id = decision.get("decision_id")
+    if not decision_id or implementation.get("impl_approved_decision_id") != decision_id:
+        return False
+    if not state.get("approval_policy"):
+        return True  # Existing manual meetings identify approvals by decision ID.
+    decision_seq = current_decision_seq(state)
+    return decision_seq > 0 and implementation.get("impl_approved_decision_seq") == decision_seq
+
+
 def review_cycle_is_current(state: dict[str, Any]) -> bool:
     """True when review.review_cycle is open for the current decision."""
     rev = state.get("review") or {}

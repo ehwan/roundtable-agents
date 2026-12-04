@@ -48,6 +48,7 @@ from roundtable_rt.git_ops import (  # noqa: E402
     is_working_tree_dirty,
     resolve_git_ref,
     resolve_repo_root,
+    scope_changed_files,
     validate_allowed_paths,
 )
 from roundtable_rt.storage import (  # noqa: E402
@@ -85,6 +86,32 @@ class GitOpsUnitTests(HermeticUnitTestCase):
         # Only allowing src/ must reject destination other/a.py; only allowing other/ must reject source src/a.py
         self.assertEqual(check_allowed_paths(drift["changed_files"], ["src/"]), ["other/a.py"])
         self.assertEqual(check_allowed_paths(drift["changed_files"], ["other/"]), ["src/a.py"])
+
+    def test_scope_includes_uncommitted_paths_and_blocks_head_movement(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "scope-head")
+        before = capture_git_snapshot(str(repo))
+        (repo / "src/app.py").write_text("updated\n", encoding="utf-8")
+        after = capture_git_snapshot(str(repo))
+
+        self.assertEqual(scope_changed_files(before, after), ["src/app.py"])
+        moved_head = dict(after, head="f" * len(after["head"]))
+        changed = scope_changed_files(before, moved_head)
+        self.assertIn("src/app.py", changed)
+        self.assertEqual(check_allowed_paths(changed, ["*"]), [
+            "/<HEAD moved during implementation: commits are not allowed>",
+        ])
+
+    def test_scope_blocks_the_first_commit_from_an_unborn_head(self) -> None:
+        repo = self.tmp / "unborn"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        before = capture_git_snapshot(str(repo))
+        self.assertIsNone(before["head"])
+        init_hermetic_git_repo(repo, {"first file.txt": "first\n"})
+        after = capture_git_snapshot(str(repo))
+        self.assertEqual(scope_changed_files(before, after), [
+            "/<HEAD moved during implementation: commits are not allowed>",
+        ])
 
     def test_symlink_safe_snapshot_and_ref_diff(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "sym-repo")
@@ -178,6 +205,52 @@ class GitOpsUnitTests(HermeticUnitTestCase):
 
 
 class EngineUnitTests(HermeticUnitTestCase):
+    def test_write_turn_blocks_head_movement_even_if_the_commit_was_reverted(self) -> None:
+        for case, path, commit in (
+            ("uncommitted", "src/app.py", False),
+            ("in-scope-commit", "src/app.py", True),
+            ("reverted-out-of-scope-commit", "README.md", True),
+        ):
+            with self.subTest(case=case):
+                repo = init_hermetic_git_repo(self.tmp / case)
+                original = (repo / path).read_bytes()
+                sid = init_session(repo=str(repo), title="Scope", agenda="Edit src only")["session_id"]
+                record_decision(sid, "D-1", "Edit app", "Test scope", "src/", implementer="codex",
+                                reviewer="claude", allowed_paths=["src/"])
+                transition_phase(sid, "implement", user_approved=True)
+                before = read_json(state_path(sid))["implementation"]["last_known_snapshot"]["snapshot_id"]
+
+                def runner(**kwargs):
+                    (repo / path).write_text("updated\n", encoding="utf-8")
+                    if commit:
+                        subprocess.run(["git", "commit", "-qam", "Update tracked file"], cwd=repo, check=True)
+                        if path == "README.md":
+                            subprocess.run(["git", "revert", "--no-edit", "HEAD"], cwd=repo, check=True)
+                    return {
+                        "ok": True, "spawned": True, "elapsed_seconds": 0.1,
+                        "speech_act": {
+                            "type": "PROPOSE", "summary": "Updated file", "content": "Finished the edit",
+                            "target": None, "reply_to": None, "evidence": [], "block_reason": None,
+                            "unblock_condition": None, "requested_action": None, "knowledge_updates": [], "review": None,
+                        },
+                    }
+
+                with mock.patch("roundtable_rt.engine.run_sub_cli", side_effect=runner):
+                    result = invoke_participant(sid, "codex", "implementer", mode="write")
+                violation = "/<HEAD moved during implementation: commits are not allowed>"
+                self.assertEqual(result["path_violations"], [violation] if commit else [])
+                after = capture_git_snapshot(str(repo))
+                self.assertEqual(is_working_tree_dirty(after), not commit)
+                if path == "README.md":
+                    self.assertEqual((repo / path).read_bytes(), original)
+                state = read_json(state_path(sid))
+                self.assertEqual(state["implementation"]["last_known_snapshot"]["snapshot_id"],
+                                 before if commit else after["snapshot_id"])
+                self.assertEqual(state["status"], "paused" if commit else "active")
+                if commit:
+                    with self.assertRaisesRegex(RuntimeError, "ALLOWED_PATHS_VIOLATION.*HEAD moved"):
+                        snapshot_action(sid, "post_impl")
+
     def test_record_decision_cross_implement_advisory(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "cross-implement-repo")
         init_args = {"repo": str(repo), "title": "Cross-implement", "agenda": "Assign roles"}

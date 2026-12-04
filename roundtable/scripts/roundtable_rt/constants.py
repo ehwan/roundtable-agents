@@ -23,10 +23,10 @@ RUNTIME_VERSION = "0.3.0"
 SKILL_VERSION = RUNTIME_VERSION
 CLI_API_VERSION = 1
 MIN_STATE_SCHEMA_VERSION = 3
-MAX_STATE_SCHEMA_VERSION = 4
-# Ordinary sessions keep persisting v3. Only a session that reserves its first parallel discussion
-# round is promoted (permanently) to v4, so an older runtime refuses it instead of ignoring the batch.
+MAX_STATE_SCHEMA_VERSION = 5
+# Ordinary sessions persist v3. Older runtimes must fail closed on sessions using newer gates.
 PARALLEL_ROUND_SCHEMA_VERSION = 4
+PREAPPROVAL_STATE_SCHEMA_VERSION = 5
 SPEECH_ACT_SCHEMA_VERSION = 1
 
 PARTICIPANTS = registered_participant_ids()
