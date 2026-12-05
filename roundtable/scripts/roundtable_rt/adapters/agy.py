@@ -240,14 +240,14 @@ class AgyAdapter(AgentAdapter):
                         conv_id = obj["conversation_id"]
                     elif "status" in obj or "structured_output" in obj or "response" in obj:
                         payload = obj
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 for line in split_lines(raw):
                     line = line.strip()
                     if not line:
                         continue
                     try:
                         item = json.loads(line)
-                    except json.JSONDecodeError:
+                    except (ValueError, RecursionError):
                         continue
                     if not isinstance(item, dict):
                         continue
@@ -275,9 +275,15 @@ class AgyAdapter(AgentAdapter):
         if isinstance(res_conv, str) and res_conv:
             conv_id = res_conv
 
+        try:
+            usage = self.parse_usage(payload)
+        except (TypeError, ValueError, OverflowError):
+            usage = None
+        if ctx.metadata_only:
+            return {"native_session_id": conv_id, "usage": usage}
+
         status = str(payload.get("status") or "").upper()
         is_error = status != "SUCCESS"
-        usage = self.parse_usage(payload)
 
         speech_act: dict[str, Any] | None = None
         if isinstance(payload.get("structured_output"), dict):

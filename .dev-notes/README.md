@@ -11,3 +11,4 @@ This hidden folder holds **development-only notes** for people working on Roundt
 | File | What it is |
 | --- | --- |
 | [`windows-support-roundtable-examples.md`](windows-support-roundtable-examples.md) | Annotated excerpts from the two Roundtable meetings that built and reviewed native Windows support. They are good sample dialogues of a host and a reviewer agent disagreeing, converging, and holding the bar. |
+| [`slimming-backlog.md`](slimming-backlog.md) | Findings and decisions from the Roundtable slimming discussion. |

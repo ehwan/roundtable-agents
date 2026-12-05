@@ -178,33 +178,43 @@ class ClaudeAdapter(AgentAdapter):
     def parse_output(self, stdout: str, ctx: ParseContext) -> dict[str, Any]:
         raw = stdout.strip()
         payload: dict[str, Any] | None = None
+        sid: str | None = None
+        events: list[Any] = []
         if raw:
             try:
                 obj = json.loads(raw)
                 if isinstance(obj, dict):
                     if obj.get("type") in (None, "result"):
                         payload = obj
+                    else:
+                        events = [obj]
                 elif isinstance(obj, list):
-                    for item in reversed(obj):
-                        if isinstance(item, dict) and item.get("type") == "result":
-                            payload = item
-                            break
-            except json.JSONDecodeError:
-                for line in reversed(split_lines(raw)):
+                    events = obj
+            except (ValueError, RecursionError):
+                for line in split_lines(raw):
                     line = line.strip()
                     if not line:
                         continue
                     try:
-                        item = json.loads(line)
-                        if isinstance(item, dict) and item.get("type") == "result":
-                            payload = item
-                            break
-                    except json.JSONDecodeError:
+                        events.append(json.loads(line))
+                    except (ValueError, RecursionError):
                         continue
+
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "result":
+                payload = event
+            elif (
+                event.get("type") == "system"
+                and event.get("subtype") == "init"
+                and isinstance(event.get("session_id"), str)
+            ):
+                sid = event["session_id"]
 
         if payload is None:
             return {
-                "native_session_id": None,
+                "native_session_id": sid,
                 "speech_act": None,
                 "raw_text": raw,
                 "usage": None,
@@ -212,9 +222,16 @@ class ClaudeAdapter(AgentAdapter):
                 "error_messages": ["Invalid JSON output from Claude CLI"],
             }
 
-        sid = payload.get("session_id") if isinstance(payload.get("session_id"), str) else None
+        result_sid = payload.get("session_id")
+        if isinstance(result_sid, str) and result_sid:
+            sid = result_sid
         is_error = bool(payload.get("is_error", False))
-        usage = self.parse_usage(payload)
+        try:
+            usage = self.parse_usage(payload)
+        except (TypeError, ValueError, OverflowError):
+            usage = None
+        if ctx.metadata_only:
+            return {"native_session_id": sid, "usage": usage}
 
         speech_act: dict[str, Any] | None = None
         if isinstance(payload.get("structured_output"), dict):

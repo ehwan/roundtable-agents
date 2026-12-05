@@ -315,10 +315,10 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
         return review_turn
 
     # Budget / time exhaustion guard
-    elapsed = current_active_seconds(state)
     if usage["total_calls_attempted"] >= limits["max_total_calls"]:
         return {"next_speaker": "user", "role": "user", "reason": "Total call limit reached — user decision required"}
-    if elapsed >= limits["max_total_seconds"]:
+    max_total_seconds = limits.get("max_total_seconds")
+    if max_total_seconds is not None and current_active_seconds(state) >= max_total_seconds:
         return {"next_speaker": "user", "role": "user", "reason": "Meeting time limit reached — user decision required"}
 
     if phase == "implement":
@@ -524,7 +524,9 @@ def _override_limit_command(session_id: str, limit: str) -> str:
     return f"roundtable override-limit {session_id} --limit {limit} --value <VALUE> --reason '<REASON>' --user-approved"
 
 
-def _halt_action(session_id: str, reason: str | None, *, automatic_budget: bool = False) -> dict[str, Any]:
+def _halt_action(
+    session_id: str, reason: str | None, *, phase: str, automatic_budget: bool = False,
+) -> dict[str, Any]:
     code = (reason or "").partition(":")[0].partition(" ")[0] or "PAUSED"
     limits = {
         "MAX_REVISIONS_EXCEEDED": "max_revisions",
@@ -539,6 +541,22 @@ def _halt_action(session_id: str, reason: str | None, *, automatic_budget: bool 
         needs_user = False
     elif code == "SESSION_STATE_TAMPERED" or "ALLOWED_PATHS_VIOLATION" in reason:
         command = None
+    elif phase == "implement" and code in (
+        "PARTIAL_WRITE_AFTER_FAILURE", "PARTIAL_WRITE_RECOVERY_REQUIRED", "EXTERNAL_DRIFT_DETECTED",
+    ):
+        return {
+            "code": code,
+            "command": (
+                f"roundtable phase {session_id} implement --user-approved --allow-drift-override "
+                "--approval-ref <USER_INPUT_SEQ>"
+            ),
+            "needs_user": True,
+            "guidance": (
+                f"Inspect the diff with `roundtable snapshot {session_id} --kind check`. "
+                "If the user explicitly approves the changes, record the approval as a new USER_INPUT "
+                "and use its sequence number in the recovery command."
+            ),
+        }
     elif code in (
         "PARTIAL_WRITE_AFTER_FAILURE", "PARTIAL_WRITE_RECOVERY_REQUIRED",
         "EXTERNAL_DRIFT_DETECTED", "POST_REVIEW_DRIFT", "SNAPSHOT_MISMATCH",

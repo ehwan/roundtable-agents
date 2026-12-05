@@ -808,6 +808,28 @@ class JsonlLineSplittingTests(unittest.TestCase):
             self.assertEqual(split_lines(f"{record}\n{record}\r\n"), [record, record + "\r", ""])
             self.assertGreater(len(record.splitlines()), 1, "precondition: splitlines would cut it")
 
+    def test_partial_stream_keeps_session_id_when_usage_is_malformed(self) -> None:
+        usage = {"input_tokens": "invalid"}
+        streams = {
+            "agy": [
+                {"event": "init", "conversation_id": "native-id"},
+                {"event": "result", "result": {"usage": usage}},
+            ],
+            "claude": [
+                {"type": "system", "subtype": "init", "session_id": "native-id"},
+                {"type": "result", "usage": usage},
+            ],
+            "codex": [
+                {"type": "thread.started", "thread_id": "native-id"},
+                {"type": "turn.completed", "usage": usage},
+            ],
+        }
+        for participant, events in streams.items():
+            with self.subTest(participant=participant):
+                stdout = "\n".join(json.dumps(event) for event in events) + '\n{"truncated":'
+                parsed = get_adapter(participant).parse_output(stdout, ParseContext(metadata_only=True))
+                self.assertEqual(parsed, {"native_session_id": "native-id", "usage": None})
+
     def test_parsers_keep_records_with_raw_unicode_separators(self) -> None:
         for sep in self.SEPARATORS:
             act = dict(_sample_speech_act(), content=f"line one{sep}line two")

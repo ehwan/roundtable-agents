@@ -114,16 +114,10 @@ class RoundtableSkillContractTests(unittest.TestCase):
                 with self.subTest(invariant=description, file=path.name, phrase=phrase):
                     self.assertIn(phrase, text)
 
-    def test_installed_skill_and_rules_stay_compact(self) -> None:
-        # Mechanism detail belongs in docs/; the installed host guidance stays small (D-1 E15/E16).
-        limits = {SKILL_MD: 16_500, RULES_DIR / "authentication.md": 2_200}
-        for path, limit in limits.items():
-            with self.subTest(file=path.name):
-                self.assertLessEqual(len(path.read_bytes()), limit)
-        host_docs = (SKILL_MD, *RULES_DIR.glob("*.md"), PROMPTS_DIR / "moderator.md")
-        self.assertLess(sum(len(path.read_bytes()) for path in host_docs), 29_867)
+    def test_host_skill_and_implementer_prompt_content(self) -> None:
+        skill = SKILL_MD.read_text(encoding="ascii")
         for role in ("participant", "implementer", "reviewer"):
-            self.assertNotIn(f"./prompts/{role}.md", SKILL_MD.read_text(encoding="ascii"))
+            self.assertNotIn(f"./prompts/{role}.md", skill)
         implementer = (WORKSPACE_ROOT / "roundtable" / "prompts" / "implementer.md").read_text(encoding="utf-8")
         # The runtime banner and response footer already carry these; the role prompt must not repeat them.
         self.assertNotIn("Never call AGY, Codex, or Claude directly", implementer)

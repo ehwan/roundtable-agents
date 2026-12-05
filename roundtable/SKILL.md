@@ -99,7 +99,7 @@ Pass your own CLI as `--host` (`agy`, `codex`, or `claude`). All three participa
    With `review_policy=all`, omit reviewer flags to assign every other active participant.
 2. Follow `suggested_command`. In auto, step to enter implementation. In manual, use a native choice when `awaiting_user_approval` is true and include the `$roundtable` reminder on Codex. Record the answer as `USER_INPUT` and enter `roundtable phase <ID> implement --user-approved --approval-ref <USER_INPUT_SEQ>`. Add `--allow-dirty` only if the user accepts the dirty checkout.
 3. Run the implementer with `roundtable step <ID> --execute`. For a completed read-only meeting, seed any implementation follow-up with its scope or decision in a new `roundtable init ... --mode full` meeting. In auto, open it directly with `--approval-mode auto` if the original request includes implementation. Ask before expanding the request.
-4. Run the agreed tests with `roundtable run-test <ID> --command "<TEST_CMD>"`. Fix failures before opening review.
+4. Run `roundtable run-test <ID> --command "<TEST_CMD>"` and fix failures before review. Tests have no deadline by default. Set one with `--timeout`.
 5. Run `roundtable phase <ID> review` to release the write lock and pin the review snapshot, then run the reviewer with `roundtable step <ID> --execute`.
 6. Follow `suggested_command`. Retest any reworked snapshot.
 
@@ -108,7 +108,8 @@ Pass your own CLI as `--host` (`agy`, `codex`, or `claude`). All three participa
 - `roundtable status [<ID>] [--watch] [--json]` reports the current call, next turn, last statement, and budgets. After context compaction, use `roundtable status <ID>` to recover the meeting context. `roundtable view <ID> --all --tail 10` (or `--transcript`, `--summary`, `--decision`, `--review`, or `--repo <REPO_ROOT> --list`) reads the record. Both are read-only.
 - Run `roundtable export <ID> --to-repo` only when the user asks. It writes redacted copies under `<REPO_ROOT>/.roundtable/sessions/<ID>/`.
 - `roundtable pause <ID> --reason "<REASON>"` stops the active clock. `roundtable recover <ID>` repairs an interrupted command. `roundtable replace-session <ID> --participant <CLI> --reason "<WHY>"` replaces a lost native session.
-- In auto, step to extend exhausted total calls, total active time, or discussion calls by half their starting limit at a time up to twice that limit. Use `override-limit --user-approved` for manual overrides after explicit confirmation.
+- By default, participant calls time out after 600 seconds with no stdout or stderr. Any output resets the timer. Work time is uncapped by default.
+- In auto, step adds half the starting limit to exhausted call or configured work time budgets, up to twice that limit and within the platform wait ceiling for time. Use `override-limit --user-approved` after explicit confirmation.
 - On a new host or sandbox, or after a participant `TIMEOUT`, run `roundtable verify --host-access --repo "<REPO_ROOT>" --participants <LIST> --json` from the shell that launches participants, before any charged call. Report every `confidence: "confirmed"` failure with its `path`, `operation`, and `errno`. A confirmed `network` `denied` means this host process cannot create TCP sockets, so ask the user to allow network for the host instead of retrying. Socket checks do not prove provider reachability, login, or quota. Treat `advisory` entries and the `unverified` list as not checked, not as passed. A `TIMEOUT` result may carry `timeout_hint`. [Host sandbox checks](https://github.com/ehwan/roundtable-agents/blob/main/docs/commands.md#check-access-from-the-host-sandbox)
 - Tell the user about phase transitions, 80% budget warnings, blocks or drift pauses, and completion.
 

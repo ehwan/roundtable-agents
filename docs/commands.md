@@ -6,15 +6,17 @@ Participants follow the primary language of the meeting agenda and user messages
 
 ## Profiles & Budgets
 
-| Profile | Total Calls | Discussion Calls | Moderator Checks | Revisions | No-Progress Limit | Work Time | Per-Call Timeout | Prompt Cap |
+| Profile | Total Calls | Discussion Calls | Moderator Checks | Revisions | No-Progress Limit | Work Time Cap | Call Inactivity Timeout | Prompt Cap |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `fast` | 18 | 8 | 6 | 2 | 2 | 15 min | 3 min | 24 KiB |
-| `balanced` (default) | 36 | 18 | 10 | 3 | 3 | 45 min | 8 min | 32 KiB |
-| `deep` | 54 | 28 | 15 | 4 | 3 | 75 min | 10 min | 32 KiB |
+| `fast` | 18 | 8 | 6 | 2 | 2 | Off | 10 min | 24 KiB |
+| `balanced` (default) | 36 | 18 | 10 | 3 | 3 | Off | 10 min | 32 KiB |
+| `deep` | 54 | 28 | 15 | 4 | 3 | Off | 10 min | 32 KiB |
 
 Warnings emit once at 80% of each numeric budget. Optional per-sub-CLI token caps (`--token-budget claude:50000:strict` or `[token_budgets.*]`) apply uniformly to all configured participants and block the next call once reported usage reaches the cap.
 
-`limits.max_total_seconds` counts recorded participant call and host `run-test` durations, including failed attempts that ran. Status reports the budget usage as `elapsed_seconds` in JSON and as `work time` in text. Idle time and waits for user input are excluded. Saved sessions use their recorded participant durations and any test time recorded under this accounting.
+`limits.max_call_seconds` sets how long a participant can go without output. Any new bytes on stdout or stderr restart the inactivity timer. A configured `limits.max_total_seconds` also caps a call at the remaining work time. Time limits must fit within the platform's `threading.TIMEOUT_MAX`.
+
+Work time includes recorded participant calls and host `run-test` durations, including failed attempts that ran. It excludes idle time and waits for user input. Status reports it as `elapsed_seconds` in JSON and as `work time` in text. Set `limits.max_total_seconds` to enable a work time cap and its 80% warning. Saved sessions retain explicit caps and recorded durations.
 
 ## Approval mode
 
@@ -317,7 +319,7 @@ roundtable verify --host-access --repo /path/to/repo --participants codex,claude
 
 `ok` is false only for confirmed `denied`, `missing`, or `error` entries. Socket results describe only the host process. They do not prove DNS, proxy, TLS, provider reachability, login, quota, or access inside a participant's own sandbox, which are listed under `unverified`. Without `--self`, the output contains only the host-access result. Passing both flags returns `{"ok", "self", "host_access"}`. `verify --self` alone is unchanged.
 
-When a participant call hits `TIMEOUT`, the error type stays `TIMEOUT` and partial stdout is discarded. The stderr captured before the process tree was killed is redacted over the whole capture. An unterminated private key block, cut off by the kill or by the 64 KiB capture cap, is removed from its `BEGIN` marker to the end. Control characters are then removed, and the text is trimmed to its last 2048 characters. It is returned as `stderr_redacted` and written to the private `invoke-error-<participant>` diagnostic log. When stderr matches a known marker, `timeout_hint` (`PERMISSION_DENIED`, `NETWORK_ERROR`, `AUTH_EXPIRED`, `QUOTA_EXCEEDED`) is set and appended to the error message. Attempt accounting, refunds, and cursor preservation are unchanged.
+On `TIMEOUT` or `OUTPUT_LIMIT_EXCEEDED`, Roundtable reads bounded partial stdout for the participant's native session ID and any complete usage report. A valid ID lets the next call resume the session. A call without usable token figures is recorded as unmeasured. The failed call preserves its cursor and commits no speech act. On `TIMEOUT`, Roundtable redacts all captured stderr. An unterminated private key block, cut off by the kill or by the 64 KiB capture cap, is removed from its `BEGIN` marker to the end. Control characters are then removed, and the text is trimmed to its last 2048 characters. It is returned as `stderr_redacted` and written to the private `invoke-error-<participant>` diagnostic log. When stderr matches a known marker, `timeout_hint` (`PERMISSION_DENIED`, `NETWORK_ERROR`, `AUTH_EXPIRED`, `QUOTA_EXCEEDED`) is set and appended to the error message.
 
 ### `roundtable install`
 
@@ -766,15 +768,16 @@ roundtable step RT-20261130-101012-a8c4 --execute --task "Respond to #2"
 
 In a plain discussion, a summary covering the latest entry lets the moderator close once blocks and questions are resolved. Standalone review closes with the current cycle's verdict. After full-mode approval, step suggests completion when the required host test already passed on the reviewed snapshot, a test when evidence is missing, or bounded implementation rework for a fresh host-observed failure.
 
-While paused, `suggested_command` prioritizes stale call recovery and eligible automatic budget extensions, then defaults to `roundtable status <ID>`. Both `step` and `status --json` return `halt_action` with a `code`, a recovery `command` (which can be null), and `needs_user`. Report the failure and use `resume` after availability returns. Offer degradation only if `invocation.can_degrade` is true and the user approves. Inspect the snapshot after a partial write or drift. Stop and report when an edit is out of scope or session state was tampered with. Limits beyond automatic adjustment suggest `override-limit` for user approval. Check the resulting status even when step exits 0.
+While paused, `suggested_command` prioritizes stale call recovery and eligible automatic budget extensions, then defaults to `roundtable status <ID>`. Both `step` and `status --json` return `halt_action` with a `code`, a recovery `command` (which can be null), and `needs_user`. Report the failure and use `resume` after availability returns. Offer degradation only if `invocation.can_degrade` is true and the user approves. For partial writes or drift during implementation, inspect the diff with `roundtable snapshot <ID> --kind check`. If the user explicitly approves the changes, record that approval as a fresh `USER_INPUT` and use its sequence number in the suggested phase command. The command checks the approved paths before accepting the current snapshot. Stop and report when an edit is out of scope or session state was tampered with. Limits beyond automatic adjustment suggest `override-limit` for user approval. Check the resulting status even when step exits 0.
 
 For example, a partial write can return this action.
 
 ```json
 {
   "code": "PARTIAL_WRITE_AFTER_FAILURE",
-  "command": "roundtable snapshot RT-20261130-101012-a8c4 --kind check",
-  "needs_user": true
+  "command": "roundtable phase RT-20261130-101012-a8c4 implement --user-approved --allow-drift-override --approval-ref <USER_INPUT_SEQ>",
+  "needs_user": true,
+  "guidance": "Inspect the diff with `roundtable snapshot RT-20261130-101012-a8c4 --kind check`. If the user explicitly approves the changes, record the approval as a new USER_INPUT and use its sequence number in the recovery command."
 }
 ```
 
@@ -952,7 +955,7 @@ Sample output:
 
 `run-test` takes a required `--command`, an optional `--timeout` in seconds, and an explicit `--shell` opt-in. It records a host-observed test for a snapshot. See [Host test execution](security.md#host-test-execution) and [Implementation and completion gates](workflows.md#implementation-and-completion-gates).
 
-`run-test` uses its own timeout and can take the meeting past its work time budget. The next scheduling check applies the updated total.
+`run-test` can run for any duration by default. Set `defaults.test_timeout` for a default deadline, or use `--timeout` for one run. An untrusted repository config may only lower the effective default. A timed-out test records the tails of stdout and stderr in `output_excerpt`. Tests can take the meeting past a configured work time budget. The next scheduling check applies the updated total.
 
 ```bash
 roundtable run-test RT-20261130-101012-a8c4 \

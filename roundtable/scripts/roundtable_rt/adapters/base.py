@@ -49,6 +49,7 @@ class ParseContext:
 
     last_message_text: str | None = None
     default_usage_scope: str = "per_call"
+    metadata_only: bool = False
 
 
 @dataclass(frozen=True)

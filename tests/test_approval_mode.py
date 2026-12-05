@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import unittest
 from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -30,11 +31,49 @@ from roundtable_rt.engine import (
     transition_phase,
 )
 from roundtable_rt.engine_state import _load_state, _save_state
+from roundtable_rt.platform_compat import MAX_WAIT_SECONDS
 from roundtable_rt.storage import read_transcript
-from roundtable_rt.usage import init_usage_state
+from roundtable_rt.usage import check_80pct_warnings, check_preflight_budgets, init_usage_state
 
 
 class ApprovalPolicyUnitTests(unittest.TestCase):
+    def test_time_config_defaults_and_repository_ceiling(self):
+        user_path = mock.Mock()
+        user_path.exists.return_value = True
+        repo_path = mock.Mock()
+        repo_path.exists.return_value = True
+        repo_path.is_file.return_value = True
+        repo_path.read_text.return_value = '[defaults]\ntest_timeout = 120\n[limits]\nmax_total_seconds = 300\n'
+        with (
+            mock.patch.object(config, "assert_safe_runtime_location"),
+            mock.patch.object(config, "get_user_config_path", return_value=user_path),
+            mock.patch.object(config, "get_repo_config_path", return_value=repo_path),
+            mock.patch.object(config, "load_config_file", return_value={}) as load_user,
+            mock.patch.object(config, "lstat_is_link_like", return_value=False),
+            mock.patch.object(config, "resolve_default_state_root", return_value=(Path.cwd(), "default", False)),
+            mock.patch.object(config, "probe_state_root_writability", return_value={"writable": True, "error": None}),
+        ):
+            for profile in ("fast", "balanced", "deep"):
+                with self.subTest(profile=profile):
+                    defaults = config.resolve_effective_config(cli_overrides={"defaults.profile": profile})
+                    self.assertIsNone(defaults["values"]["defaults.test_timeout"])
+                    self.assertIsNone(defaults["effective_limits"]["max_total_seconds"])
+                    self.assertEqual(defaults["effective_limits"]["max_call_seconds"], 600)
+            lowered = config.resolve_effective_config(repo_root=".")
+            self.assertEqual(lowered["values"]["defaults.test_timeout"], 120)
+            self.assertEqual(lowered["effective_limits"]["max_total_seconds"], 300)
+            load_user.return_value = {"defaults.test_timeout": 60, "limits.max_total_seconds": 200}
+            clamped = config.resolve_effective_config(repo_root=".")
+            self.assertEqual(clamped["values"]["defaults.test_timeout"], 60)
+            self.assertEqual(clamped["effective_limits"]["max_total_seconds"], 200)
+
+    def test_config_rejects_time_limits_above_platform_wait_ceiling(self):
+        for key in ("defaults.test_timeout", "limits.max_call_seconds", "limits.max_total_seconds"):
+            with self.subTest(key=key):
+                self.assertEqual(config.validate_config_entry(key, MAX_WAIT_SECONDS), MAX_WAIT_SECONDS)
+                with self.assertRaisesRegex(ValueError, f"must be <= {MAX_WAIT_SECONDS}"):
+                    config.validate_config_entry(key, MAX_WAIT_SECONDS + 1)
+
     def test_repo_config_only_accepts_manual_even_when_trusted(self):
         for trusted in (True, False):
             with self.subTest(trusted=trusted):
@@ -174,6 +213,51 @@ class AutomaticGateUnitTests(unittest.TestCase):
         engine._apply_speech_act_effects(self.sid, self.state, entry)
         return entry["seq"]
 
+    def test_work_time_is_reported_with_the_default_cap_disabled(self):
+        self.state["usage"]["host_test_seconds"] = 86400
+        status = get_status(self.sid)
+        self.assertEqual(status["elapsed_seconds"], 86400)
+        self.assertIn("work time 1440 min", status["formatted"])
+        preflight = check_preflight_budgets(self.state, "codex", "discuss")
+        self.assertTrue(preflight["allowed"])
+        self.assertIsNone(preflight["remaining_session_seconds"])
+        self.assertEqual(check_80pct_warnings(self.state), [])
+        self.assertEqual(automatic_limit_plan(self.state, 0), ({}, None))
+
+    def test_override_rejects_time_limits_above_platform_wait_ceiling(self):
+        for key in ("max_call_seconds", "max_total_seconds"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"must be <= {MAX_WAIT_SECONDS}"):
+                engine.override_limit(self.sid, key, MAX_WAIT_SECONDS + 1, "Test platform bound", True)
+
+    def test_run_test_has_no_default_deadline_and_keeps_both_timeout_tails(self):
+        proc = mock.Mock(returncode=0)
+        with (
+            mock.patch.object(engine, "_build_sanitized_test_env", return_value={}),
+            mock.patch.object(engine, "spawn_contained", return_value=proc),
+            mock.patch.object(engine, "kill_process_tree") as kill,
+            mock.patch.object(engine, "release_process_job"),
+        ):
+            proc.communicate.return_value = (b"finished", b"")
+            result = run_test_command(self.sid, "test command", use_shell=True)["test"]
+            self.assertEqual(result["status"], "pass")
+            proc.communicate.assert_called_once_with(timeout=None)
+
+            proc.communicate.side_effect = [
+                subprocess.TimeoutExpired("test command", 2),
+                (b"stdout head\n" + b"a" * 6000 + b"\nstdout tail", b"stderr head\n" + b"b" * 6000 + b"\nstderr tail"),
+            ]
+            result = run_test_command(self.sid, "test command", timeout_seconds=2, use_shell=True)["test"]
+            self.assertTrue(result["timed_out"])
+            self.assertEqual(result["exit_code"], -1)
+            kill.assert_called_once_with(proc)
+            excerpt = result["output_excerpt"]
+            self.assertIn("exceeded timeout (2s)", excerpt)
+            self.assertIn("stdout tail", excerpt)
+            self.assertIn("stderr tail", excerpt)
+            self.assertNotIn("stdout head", excerpt)
+            self.assertNotIn("stderr head", excerpt)
+            self.assertLessEqual(len(excerpt), 4096)
+
     def test_manual_scope_reviewer_and_explicit_block_release(self):
         self.state["approval"]["mode"] = "manual"
         for paths in ([], ["."], ["*"]):
@@ -292,6 +376,23 @@ class AutomaticGateUnitTests(unittest.TestCase):
         self.assertFalse(step["halt_action"]["needs_user"])
         self.state["active_call"] = {"participant": "codex", "pid": None, "host_pid": None}
         self.assertEqual(step_session(self.sid)["suggested_command"], f"roundtable recover {self.sid}")
+
+    def test_implementation_drift_halts_suggest_an_explicit_override(self):
+        self.state.update(phase="implement", status="paused")
+        for code in ("PARTIAL_WRITE_AFTER_FAILURE", "PARTIAL_WRITE_RECOVERY_REQUIRED", "EXTERNAL_DRIFT_DETECTED"):
+            with self.subTest(code=code):
+                self.state["halt_reason"] = f"{code}: changed"
+                action = get_status(self.sid)["halt_action"]
+                self.assertEqual(action["command"], (
+                    f"roundtable phase {self.sid} implement --user-approved --allow-drift-override "
+                    "--approval-ref <USER_INPUT_SEQ>"
+                ))
+                self.assertTrue(action["needs_user"])
+                self.assertIn(f"snapshot {self.sid} --kind check", action["guidance"])
+        self.state["halt_reason"] = "PARTIAL_WRITE_AFTER_FAILURE: changed; ALLOWED_PATHS_VIOLATION: unexpected"
+        self.assertIsNone(get_status(self.sid)["halt_action"]["command"])
+        self.state.update(phase="review", halt_reason="EXTERNAL_DRIFT_DETECTED: changed")
+        self.assertEqual(get_status(self.sid)["halt_action"]["command"], f"roundtable snapshot {self.sid} --kind check")
 
     def test_drift_override_requires_user_input_after_the_latest_pause(self):
         self.state["approval"]["mode"] = "manual"

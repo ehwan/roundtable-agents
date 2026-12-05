@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .approval_mode import (
+    automatic_limit_ceiling,
     AUTO_LIMIT_CODES,
     approval_mode as effective_approval_mode,
     automatic_limit_plan,
@@ -23,10 +24,11 @@ from .approval_mode import (
     pending_auto_input,
     require_approval_host,
 )
-from .cli_runner import run_sub_cli
+from .cli_runner import run_sub_cli, sanitize_diagnostic_text
 from .config import (
     resolve_effective_config,
     scoped_repo_root,
+    validate_config_entry,
     validate_configured_state_root,
     validate_effort_level,
     validate_model_name,
@@ -129,6 +131,7 @@ from .platform_compat import (
     O_BINARY,
     O_NOFOLLOW,
     O_NONBLOCK,
+    WAIT_SLICE_SECONDS,
     is_pid_alive,
     kill_process_tree,
     open_regular_nofollow,
@@ -682,7 +685,7 @@ def init_session(
             "repo_applied": resolved_cfg["repo_applied"],
             "repo_skipped": resolved_cfg["repo_skipped"],
             "export_dir": cfg_vals["export.dir"],
-            "test_timeout": int(cfg_vals["defaults.test_timeout"]),
+            "test_timeout": cfg_vals["defaults.test_timeout"],
         }
 
         state: dict[str, Any] = {
@@ -1589,9 +1592,9 @@ def run_test_command(
             raise RuntimeError("CALL_IN_PROGRESS: cannot run tests while an invocation is active")
 
         eff_timeout = (
-            int(timeout_seconds)
+            validate_config_entry("defaults.test_timeout", timeout_seconds)
             if timeout_seconds is not None
-            else int((state.get("config_snapshot") or {}).get("test_timeout") or 300)
+            else (state.get("config_snapshot") or {}).get("test_timeout")
         )
         active_root = work_root(state)
         before_snap = capture_git_snapshot(active_root)
@@ -1618,12 +1621,27 @@ def run_test_command(
         )
         timed_out = False
         try:
-            out_b, err_b = proc.communicate(timeout=max(1, eff_timeout))
+            deadline = time.monotonic() + eff_timeout if eff_timeout is not None else None
+            while True:
+                remaining = max(0.0, deadline - time.monotonic()) if deadline is not None else None
+                try:
+                    out_b, err_b = proc.communicate(
+                        timeout=min(remaining, WAIT_SLICE_SECONDS) if remaining is not None else None,
+                    )
+                    break
+                except subprocess.TimeoutExpired:
+                    if remaining is None or remaining <= WAIT_SLICE_SECONDS:
+                        raise
             rc = proc.returncode
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             timed_out = True
             kill_process_tree(proc)
-            out_b, err_b = b"", f"Test command exceeded timeout ({eff_timeout}s)".encode("utf-8")
+            # On Windows the first exception can lack output while pipe readers are still running.
+            try:
+                out_b, err_b = proc.communicate(timeout=1)
+            except subprocess.TimeoutExpired as drain_exc:
+                out_b = drain_exc.output or exc.output or b""
+                err_b = drain_exc.stderr or exc.stderr or b""
             rc = -1
         finally:
             release_process_job(proc)
@@ -1637,7 +1655,16 @@ def run_test_command(
         after_snap = capture_git_snapshot(active_root)
         mutated_tree = before_snap["snapshot_id"] != after_snap["snapshot_id"]
 
-        combined_out = (out_b.decode("utf-8", errors="replace") + "\n" + err_b.decode("utf-8", errors="replace")).strip()
+        stdout = out_b.decode("utf-8", errors="replace")
+        stderr = err_b.decode("utf-8", errors="replace")
+        if timed_out:
+            combined_out = "\n".join(filter(None, (
+                f"Test command exceeded timeout ({eff_timeout}s)",
+                sanitize_diagnostic_text(stdout, limit=1900),
+                sanitize_diagnostic_text(stderr, limit=1900),
+            )))
+        else:
+            combined_out = (stdout + "\n" + stderr).strip()
         if mutated_tree:
             status = "fail"
             combined_out = (
@@ -2405,6 +2432,7 @@ def recover_session(session_id: str) -> dict[str, Any]:
             meta = (matched or {}).get("meta") or {}
             elapsed = meta.get("elapsed_seconds")
             if elapsed is None and (matched is not None or pid is not None):
+                # With no observed end time, bound the estimate to avoid charging host downtime.
                 now = time.time()
                 elapsed = min(
                     max(0.0, now - float(ac.get("started_epoch", now))),
@@ -2620,6 +2648,7 @@ def override_limit(
         raise ValueError(f"Unknown limit: {limit_name}. Valid: {sorted(DEFAULT_LIMITS)}")
     if new_value < 1:
         raise ValueError("Limit value must be >= 1")
+    validate_config_entry(f"limits.{limit_name}", new_value)
     with session_lock(session_id):
         state = _load_state(session_id)
         _require_no_active_write_call(state)
@@ -3139,7 +3168,8 @@ def invoke_participant(
                 else state["participants"][participant].get("native_session_id")
             )
             generation = int(state["participants"][participant].get("session_generation", 1))
-            timeout_sec = max(1, int(preflight["effective_call_timeout_seconds"]))
+            timeout_sec = state["limits"]["max_call_seconds"]
+            work_timeout = preflight["remaining_session_seconds"]
             rounds = blind_discussion_state(state)
             reserved_blind_round = rounds["current_round"] if rounds is not None else None
             if rounds is not None:
@@ -3211,6 +3241,7 @@ def invoke_participant(
                 mode=mode,
                 prompt_text=prompt_pkg["prompt"],
                 timeout_seconds=timeout_sec,
+                work_timeout_seconds=work_timeout,
                 native_session_id=native_sid,
                 model=eff_model,
                 effort=eff_effort,
@@ -3485,6 +3516,7 @@ def invoke_participant(
             spawned = result.get("spawned") is not False
             remediation_hint = None if spawned else PRE_LAUNCH_REMEDIATION_HINT
             if spawned:
+                failed_sid = result.get("native_session_id") or native_sid
                 record_call_usage(
                     state,
                     invocation_id=inv_id,
@@ -3493,9 +3525,13 @@ def invoke_participant(
                     elapsed_seconds=result.get("elapsed_seconds", 0.0),
                     prompt_bytes=prompt_pkg["prompt_bytes"],
                     token_report=result.get("usage"),
-                    native_session_id=native_sid,
+                    native_session_id=failed_sid,
                     is_retry=(retry_count > 0),
                 )
+                if failed_sid and err_type != "SESSION_NOT_FOUND":
+                    p_state = state["participants"][participant]
+                    p_state["native_session_id"] = failed_sid
+                    p_state["needs_recovery"] = False
             else:
                 _refund_reserved_attempt(state, ac_now)
             log_path = write_diagnostic_log(
@@ -3736,7 +3772,7 @@ def _apply_automatic_limits(
     adjustments = [
         {
             "limit": name, "old_value": state["limits"][name], "new_value": value,
-            "cap": 2 * state["approval"]["initial_limits"][name],
+            "cap": automatic_limit_ceiling(name, state["approval"]["initial_limits"][name]),
         }
         for name, value in increases.items()
     ]
@@ -3922,7 +3958,8 @@ def get_status(session_id: str) -> dict[str, Any]:
                 nxt["automatic_phase"] = transition[0]
     if state["status"] == "paused":
         status["halt_action"] = _halt_action(
-            session_id, state.get("halt_reason"), automatic_budget=status.get("automatic_budget", False),
+            session_id, state.get("halt_reason"), phase=state["phase"],
+            automatic_budget=status.get("automatic_budget", False),
         )
     status["awaiting_user_approval"] = bool(nxt.get("awaiting_user_approval")) or (
         status["approval_mode"] == "manual"

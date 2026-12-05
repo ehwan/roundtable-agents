@@ -39,6 +39,7 @@ from .config import (
 )
 from .constants import redact_secrets, validate_speech_act
 from .platform_compat import (
+    WAIT_SLICE_SECONDS,
     IS_WINDOWS,
     ContainmentError,
     kill_process_tree,
@@ -248,7 +249,49 @@ def _activity_events(participant: str, event: dict[str, Any], root: Path):
 
 
 class _OutputLimitExceeded(Exception):
+    def __init__(self, output: bytearray):
+        super().__init__()
+        self.output = output
+
+
+class _WorkTimeBudgetExpired(subprocess.TimeoutExpired):
     pass
+
+
+class _CallDeadline:
+    def __init__(self, proc: subprocess.Popen[bytes], timeout: int, work_timeout: float | None):
+        self.proc = proc
+        self.timeout = timeout
+        self.work_timeout = work_timeout
+        self.last_output = time.monotonic()
+        self.work_deadline = self.last_output + work_timeout if work_timeout is not None else None
+        self.lock = threading.Lock()
+
+    def note_output(self) -> None:
+        with self.lock:
+            self.last_output = time.monotonic()
+
+    def remaining(self) -> float:
+        with self.lock:
+            now = time.monotonic()
+            delay = self.last_output + self.timeout - now
+        if self.work_deadline is not None:
+            work_remaining = self.work_deadline - now
+            if work_remaining <= 0:
+                raise _WorkTimeBudgetExpired(self.proc.args, self.work_timeout)
+            delay = min(delay, work_remaining)
+        if delay <= 0:
+            raise subprocess.TimeoutExpired(self.proc.args, self.timeout)
+        return min(delay, WAIT_SLICE_SECONDS)
+
+    def wait_for_exit(self) -> None:
+        while True:
+            delay = self.remaining()
+            try:
+                self.proc.wait(timeout=delay)
+                return
+            except subprocess.TimeoutExpired:
+                continue
 
 
 def _stream_process(
@@ -256,53 +299,29 @@ def _stream_process(
     prompt: bytes,
     timeout: int,
     on_line: Callable[[bytes], None] | None,
+    work_timeout: float | None = None,
 ) -> tuple[bytearray, bytearray]:
-    """Pipe stdin and stream stdout under one deadline while a thread drains stderr."""
+    """Pipe stdin and stream stdout and stderr while enforcing output inactivity."""
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
     if IS_WINDOWS:
-        return _stream_process_threaded(proc, prompt, timeout, on_line)
-    stderr_fd = proc.stderr.fileno()
-    deadline = time.monotonic() + timeout
+        return _stream_process_threaded(proc, prompt, timeout, on_line, work_timeout)
+    deadline = _CallDeadline(proc, timeout, work_timeout)
     stdout = bytearray()
     stderr = bytearray()
-    stderr_done = threading.Event()
-    stop = threading.Event()
-
-    def drain_stderr() -> None:
-        try:
-            with selectors.DefaultSelector() as selector:
-                selector.register(stderr_fd, selectors.EVENT_READ)
-                while not stop.is_set():
-                    if not selector.select(0.05):
-                        continue
-                    chunk = os.read(stderr_fd, 65536)
-                    if not chunk:
-                        break
-                    stderr.extend(chunk[:MAX_STDERR_BYTES - len(stderr)])
-        finally:
-            stderr_done.set()
-
-    def remaining() -> float:
-        delay = deadline - time.monotonic()
-        if delay <= 0:
-            raise subprocess.TimeoutExpired(proc.args, timeout)
-        return delay
-
-    drainer = threading.Thread(target=drain_stderr)
-    drainer.start()
     pending = memoryview(prompt)
     line_start = 0
     search_start = 0
     try:
         with selectors.DefaultSelector() as selector:
             selector.register(proc.stdout, selectors.EVENT_READ)
+            selector.register(proc.stderr, selectors.EVENT_READ)
             if pending:
                 os.set_blocking(proc.stdin.fileno(), False)
                 selector.register(proc.stdin, selectors.EVENT_WRITE)
             else:
                 proc.stdin.close()
             while selector.get_map():
-                for key, _ in selector.select(remaining()):
+                for key, _ in selector.select(deadline.remaining()):
                     if key.fileobj is proc.stdin:
                         try:
                             pending = pending[os.write(key.fd, pending):]
@@ -317,33 +336,33 @@ def _stream_process(
 
                     chunk = os.read(key.fd, 65536)
                     if not chunk:
-                        if on_line and line_start < len(stdout):
+                        if key.fileobj is proc.stdout and on_line and line_start < len(stdout):
                             on_line(bytes(stdout[line_start:]))
-                        selector.unregister(proc.stdout)
+                        selector.unregister(key.fileobj)
+                        continue
+                    deadline.note_output()
+                    if key.fileobj is proc.stderr:
+                        stderr.extend(chunk[:MAX_STDERR_BYTES - len(stderr)])
                         continue
                     if len(stdout) + len(chunk) > MAX_STDOUT_BYTES:
-                        raise _OutputLimitExceeded
+                        stdout.extend(chunk[:MAX_STDOUT_BYTES - len(stdout)])
+                        raise _OutputLimitExceeded(stdout)
                     stdout.extend(chunk)
                     if on_line:
                         while (newline := stdout.find(b"\n", search_start)) >= 0:
-                            remaining()
+                            deadline.remaining()
                             on_line(bytes(stdout[line_start:newline]))
                             line_start = search_start = newline + 1
                         search_start = len(stdout)
-        proc.wait(timeout=remaining())
-        if not stderr_done.wait(remaining()):
-            raise subprocess.TimeoutExpired(proc.args, timeout)
+        deadline.wait_for_exit()
         return stdout, stderr
     except BaseException as exc:
         kill_process_tree(proc)
         if isinstance(exc, subprocess.TimeoutExpired):
-            # Hand the bounded stderr buffer (not stdout) to the caller for diagnostics; the
-            # drainer finishes in ``finally`` before the caller reads it.
+            exc.output = stdout
             exc.stderr = stderr
         raise
     finally:
-        stop.set()
-        drainer.join()
         proc.stdin.close()
         proc.stdout.close()
         proc.stderr.close()
@@ -354,10 +373,11 @@ def _stream_process_threaded(
     prompt: bytes,
     timeout: int,
     on_line: Callable[[bytes], None] | None,
+    work_timeout: float | None = None,
 ) -> tuple[bytearray, bytearray]:
     """Thread-based equivalent of ``_stream_process`` for Windows, where pipes cannot be selected."""
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-    deadline = time.monotonic() + timeout
+    deadline = _CallDeadline(proc, timeout, work_timeout)
     stdout = bytearray()
     stderr = bytearray()
     # Bounded: the reader blocks (back-pressure) instead of buffering unbounded output in memory.
@@ -390,7 +410,10 @@ def _stream_process_threaded(
         try:
             while True:
                 chunk = proc.stdout.read1(65536)
-                if not chunk or not put_chunk(chunk):
+                if not chunk:
+                    break
+                deadline.note_output()
+                if not put_chunk(chunk):
                     break
         except (OSError, ValueError):
             pass
@@ -403,15 +426,10 @@ def _stream_process_threaded(
                 chunk = proc.stderr.read1(65536)
                 if not chunk:
                     break
+                deadline.note_output()
                 stderr.extend(chunk[:MAX_STDERR_BYTES - len(stderr)])
         except (OSError, ValueError):
             pass
-
-    def remaining() -> float:
-        delay = deadline - time.monotonic()
-        if delay <= 0:
-            raise subprocess.TimeoutExpired(proc.args, timeout)
-        return delay
 
     threads = [
         threading.Thread(target=feed_stdin, daemon=True),
@@ -425,31 +443,34 @@ def _stream_process_threaded(
     try:
         while True:
             try:
-                chunk = chunks.get(timeout=remaining())
+                chunk = chunks.get(timeout=deadline.remaining())
             except queue.Empty:
-                raise subprocess.TimeoutExpired(proc.args, timeout) from None
+                # stderr activity can move the deadline while the stdout queue is idle.
+                continue
             if chunk is None:
                 if on_line and line_start < len(stdout):
                     on_line(bytes(stdout[line_start:]))
                 break
             if len(stdout) + len(chunk) > MAX_STDOUT_BYTES:
-                raise _OutputLimitExceeded
+                stdout.extend(chunk[:MAX_STDOUT_BYTES - len(stdout)])
+                raise _OutputLimitExceeded(stdout)
             stdout.extend(chunk)
             if on_line:
                 while (newline := stdout.find(b"\n", search_start)) >= 0:
-                    remaining()
+                    deadline.remaining()
                     on_line(bytes(stdout[line_start:newline]))
                     line_start = search_start = newline + 1
                 search_start = len(stdout)
-        proc.wait(timeout=remaining())
-        threads[2].join(remaining())
-        if threads[2].is_alive():
-            raise subprocess.TimeoutExpired(proc.args, timeout)
+        stderr_thread = threads[2]
+        while stderr_thread.is_alive():
+            stderr_thread.join(deadline.remaining())
+        deadline.wait_for_exit()
         return stdout, stderr
     except BaseException as exc:
         kill_process_tree(proc)
         if isinstance(exc, subprocess.TimeoutExpired):
-            exc.stderr = stderr  # Bounded stderr only; partial stdout never becomes a speech act.
+            exc.output = stdout
+            exc.stderr = stderr
         raise
     finally:
         # Closing the Job Object reaps descendants that still hold the pipes open, so the
@@ -658,6 +679,7 @@ def run_sub_cli(
     on_spawn: Callable[[int], None] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     verified_binary: str | None = None,
+    work_timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Run a provider CLI with timeout, process-tree cleanup, and strict response validation."""
     def unavailable(message: str) -> dict[str, Any]:
@@ -686,6 +708,25 @@ def run_sub_cli(
         windows_sandbox = resolve_windows_sandbox(participant)
     except (PermissionError, ValueError) as exc:
         return unavailable(redact_secrets(str(exc)))
+
+    def parse_output(
+        stdout: str, *, last_message_text: str | None = None, metadata_only: bool = False,
+    ) -> dict[str, Any]:
+        default_scope = (
+            _detect_default_usage_scope(adapter, binary, cwd, env=env)
+            if (adapter.capabilities.supports_usage_scope_override or adapter.usage_scope_config_key is not None)
+            else "per_call"
+        )
+        parsed = adapter.parse_output(stdout, ParseContext(
+            last_message_text=last_message_text, default_usage_scope=default_scope, metadata_only=metadata_only,
+        ))
+        extracted_sid = parsed.get("native_session_id")
+        # A provider-supplied ID can become a positional argument on the next call.
+        if not isinstance(extracted_sid, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", extracted_sid,
+        ):
+            parsed["native_session_id"] = native_session_id
+        return parsed
 
     tmp_last_msg: Path | None = None
     started = time.monotonic()
@@ -761,13 +802,17 @@ def run_sub_cli(
             stdout_b, stderr_b = _stream_process(
                 proc, stdin_payload, max(1, int(timeout_seconds)),
                 emit_activity if on_event is not None else None,
+                work_timeout_seconds,
             )
         except (subprocess.TimeoutExpired, _OutputLimitExceeded) as exc:
+            elapsed = round(time.monotonic() - started, 3)
             timed_out = isinstance(exc, subprocess.TimeoutExpired)
-            detail = (
-                f"{participant} call exceeded timeout ({timeout_seconds}s)"
-                if timed_out else f"{participant} stdout exceeded {MAX_STDOUT_BYTES} bytes"
-            )
+            if isinstance(exc, _WorkTimeBudgetExpired):
+                detail = f"{participant} call exhausted the remaining work time budget ({exc.timeout:.3g}s)"
+            elif timed_out:
+                detail = f"{participant} call produced no output for {timeout_seconds}s (inactivity timeout)"
+            else:
+                detail = f"{participant} stdout exceeded {MAX_STDOUT_BYTES} bytes"
             stderr_clean = ""
             timeout_hint = None
             if timed_out:
@@ -776,16 +821,19 @@ def run_sub_cli(
                 timeout_hint = classify_timeout_hint(stderr_clean)
                 if timeout_hint:
                     detail += f"; stderr suggests {timeout_hint}"
+            partial = (
+                parse_output(exc.output.decode("utf-8", errors="replace"), metadata_only=True) if exc.output else {}
+            )
             return {
                 "ok": False,
                 "spawned": True,
                 "error_type": "TIMEOUT" if timed_out else "OUTPUT_LIMIT_EXCEEDED",
                 "error_message": detail,
                 "returncode": -1,
-                "elapsed_seconds": round(time.monotonic() - started, 3),
-                "native_session_id": native_session_id,
+                "elapsed_seconds": elapsed,
+                "native_session_id": partial.get("native_session_id", native_session_id),
                 "speech_act": None,
-                "usage": None,
+                "usage": partial.get("usage"),
                 "stderr_redacted": stderr_clean,
                 "timeout_hint": timeout_hint,
             }
@@ -795,21 +843,13 @@ def run_sub_cli(
         stderr = stderr_b.decode("utf-8", errors="replace")
         runner_warnings = windows_sandbox_warnings(participant, stdout, stderr, windows_sandbox)
 
-        default_scope = (
-            _detect_default_usage_scope(adapter, binary, cwd, env=env)
-            if (adapter.capabilities.supports_usage_scope_override or adapter.usage_scope_config_key is not None)
-            else "per_call"
-        )
         last_message_text = (
             tmp_last_msg.read_text(encoding="utf-8", errors="replace")
             if tmp_last_msg and tmp_last_msg.exists()
             else None
         )
-        parsed = adapter.parse_output(
-            stdout,
-            ParseContext(last_message_text=last_message_text, default_usage_scope=default_scope),
-        )
-        extracted_sid = parsed.get("native_session_id") or native_session_id
+        parsed = parse_output(stdout, last_message_text=last_message_text)
+        extracted_sid = parsed["native_session_id"]
         usage = parsed.get("usage")
 
         if proc.returncode != 0 or parsed.get("is_error") or parsed.get("error_messages"):

@@ -358,7 +358,13 @@ class UsageUnitTests(HermeticUnitTestCase):
         atomic_write_json(state_path(st["id"]), st)
         snap = build_readonly_status(st["id"], next_turn_info={"next_speaker": "user", "reason": "Awaiting approval"})
         self.assertEqual(snap["elapsed_seconds"], 65.0)
-        self.assertIn("work time 1/45 min", snap["formatted"])
+        self.assertIsNone(st["limits"]["max_total_seconds"])
+        self.assertIn("work time 1 min", snap["formatted"])
+        st["limits"]["max_total_seconds"] = 2700
+        atomic_write_json(state_path(st["id"]), st)
+        capped = build_readonly_status(st["id"])
+        self.assertEqual(capped["elapsed_seconds"], 65.0)
+        self.assertIn("work time 1/45 min", capped["formatted"])
         st["active_call"] = {"started_epoch": 5000.0, "pid": 12345}
         self.assertEqual(current_active_seconds(st, now_ts=5100.0), 65.0)
 

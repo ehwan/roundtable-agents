@@ -1306,10 +1306,126 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertFalse(failure["ok"])
         self.assertIn("Invalid JSON output", failure["error_message"])
 
-        self._set_script("codex", [{"stdout_bytes": 17 * 1024 * 1024}])
-        failure = self._json(self.invoke_sh, [sid, "--participant", "codex"], expect_ok=False)
-        self.assertEqual(failure["error_type"], "OUTPUT_LIMIT_EXCEEDED")
+        args = [sid, "--participant", "codex"]
+        thread_ids = ("--bad-flag", "x" * 129, "overflow-thread")
+        self._set_script("codex", [
+            {"stream_events": [{"type": "thread.started", "thread_id": value}], "stdout_bytes": 17 * 1024 * 1024}
+            for value in thread_ids
+        ] + [{}])
+        for thread_id in thread_ids:
+            with self.subTest(thread_id=thread_id):
+                failure = self._json(self.invoke_sh, args, expect_ok=False)
+                self.assertEqual(failure["error_type"], "OUTPUT_LIMIT_EXCEEDED")
+        self._json(self.invoke_sh, args)
+        self.assertEqual([call["resumed_sid"] for call in self._get_calls("codex")], [None, None, None, "overflow-thread"])
         self.assertIsNone(self._json(self.status_sh, [sid, "--json"])["active_call"])
+
+    def test_timeout_retains_session_id_and_available_usage(self) -> None:
+        repo = _init_git_repo(self.tmp / "timeout-resume-repo")
+        sid = self._json(self.meeting_sh, [
+            "init", "--repo", str(repo), "--title", "Timeout recovery", "--agenda", "Resume the native session",
+            "--max-call-seconds", "2", "--blind-rounds", "0",
+        ])["session_id"]
+        cases = {
+            "claude": ("claude-init", [
+                {"type": "system", "subtype": "init", "session_id": "claude-init"},
+            ]),
+            "codex": ("codex-thread", [
+                {"type": "thread.started", "thread_id": "codex-thread"},
+                {"type": "session.usage", "usage": {"input_tokens": 12, "output_tokens": 3}},
+            ]),
+        }
+        for participant, (native_id, events) in cases.items():
+            with self.subTest(participant=participant):
+                self._set_script(participant, [{"stream_events": events, "sleep": 5.0}, {}])
+                args = [sid, "--participant", participant]
+                failure = self._json(self.invoke_sh, args, expect_ok=False)
+                self.assertEqual((failure["error_type"], failure["cursor"]), ("TIMEOUT", 0))
+                state_path = self.state_dir / "sessions" / sid / "state.json"
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertEqual(state["participants"][participant]["native_session_id"], native_id)
+                status = self._json(self.status_sh, [sid, "--json"])
+                tokens = status["usage"]["participants"][participant]["tokens"]
+                if participant == "codex":
+                    self.assertEqual((tokens["measured_calls"], tokens["input_tokens"], tokens["output_tokens"]), (1, 12, 3))
+                    self.assertIn(native_id, tokens["last_session_cumulative"])
+                else:
+                    self.assertEqual(tokens["unmeasured_calls"], 1)
+                self._json(self.invoke_sh, args)
+                self.assertEqual(self._get_calls(participant)[1]["resumed_sid"], native_id)
+
+    def test_stdout_and_stderr_bytes_keep_a_call_alive(self) -> None:
+        repo = _init_git_repo(self.tmp / "inactivity-repo")
+        sid = self._json(self.meeting_sh, [
+            "init", "--repo", str(repo), "--title", "Inactivity", "--agenda", "Wait while a call emits output",
+            "--max-call-seconds", "2", "--blind-rounds", "0",
+        ])["session_id"]
+        self._set_script("codex", [
+            {"output_ticks": ["stdout"] * 5},
+            # Activity still counts when the stderr diagnostic buffer is full.
+            {"stderr_bytes": 65536, "output_ticks": ["stderr"] * 5},
+            {"sleep": 5.0},
+        ])
+        args = [sid, "--participant", "codex"]
+        elapsed = 0.0
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream):
+                result = self._json(self.invoke_sh, args)
+                self.assertTrue(result["ok"])
+                total_elapsed = result["usage"]["elapsed_seconds"]
+                self.assertGreater(total_elapsed - elapsed, 2)
+                elapsed = total_elapsed
+        failure = self._json(self.invoke_sh, args, expect_ok=False)
+        self.assertEqual(failure["error_type"], "TIMEOUT")
+        self.assertIn("inactivity timeout", failure["error_message"])
+
+    def test_partial_write_recovery_uses_approved_drift_override(self) -> None:
+        for path in ("src/app.py", "README.md"):
+            with self.subTest(path=path):
+                repo = _init_git_repo(self.tmp / ("in-scope" if path.startswith("src/") else "out-of-scope"))
+                sid = self._json(self.meeting_sh, [
+                    "init", "--repo", str(repo), "--title", "Partial write recovery", "--agenda", "Recover an edit",
+                    "--mode", "full",
+                ])["session_id"]
+                self._json(self.meeting_sh, [
+                    "decide", sid, "--decision-id", "D-1", "--chosen", "Edit app", "--rationale", "Test recovery",
+                    "--scope", "src/", "--allowed-path", "src/", "--implementer", "codex", "--reviewer", "claude",
+                ])
+                approval_args = ["record", sid, "--speaker", "user", "--role", "user", "--type", "USER_INPUT"]
+                initial = self._json(self.meeting_sh, [
+                    *approval_args, "--summary", "Approve implementation", "--content", "Proceed with implementation.",
+                ])
+                phase_args = ["phase", sid, "implement", "--user-approved"]
+                self._json(self.meeting_sh, [*phase_args, "--approval-ref", str(initial["entry"]["seq"])])
+
+                self._set_script("codex", [{"write_files": {path: "partial edit\n"}, "exit_code": 1}, {}])
+                invoke_args = [sid, "--participant", "codex", "--role", "implementer", "--mode", "write"]
+                failure = self._json(self.invoke_sh, invoke_args, expect_ok=False)
+                self.assertEqual(failure["status"], "paused")
+                action = self._json(self.status_sh, [sid, "--json"])["halt_action"]
+                self.assertEqual(action["code"], "PARTIAL_WRITE_AFTER_FAILURE")
+                self.assertTrue(action["needs_user"])
+                recovery = self._json(self.meeting_sh, [
+                    *approval_args, "--summary", "Approve inspected changes", "--content", "Proceed with recovery.",
+                ])
+                override_args = [*phase_args, "--allow-drift-override", "--approval-ref", "<USER_INPUT_SEQ>"]
+                if path == "README.md":
+                    self.assertIsNone(action["command"])
+                    override_args[-1] = str(recovery["entry"]["seq"])
+                    rc, _, err = self._run(self.meeting_sh, override_args, expect_ok=False)
+                    self.assertNotEqual(rc, 0)
+                    self.assertIn("ALLOWED_PATHS_VIOLATION", err)
+                    continue
+
+                self.assertEqual(action["command"], "roundtable " + " ".join(override_args))
+                self.assertIn(f"snapshot {sid} --kind check", action["guidance"])
+                override_args[-1] = str(recovery["entry"]["seq"])
+                self._json(self.meeting_sh, override_args)
+                self.assertTrue(self._json(self.invoke_sh, invoke_args)["ok"])
+                (repo / path).write_text("external edit\n", encoding="utf-8")
+                rc, _, err = self._run(self.invoke_sh, invoke_args, expect_ok=False)
+                self.assertNotEqual(rc, 0)
+                self.assertIn("EXTERNAL_DRIFT_DETECTED", err)
 
     def test_repo_session_view_and_optional_ignored_export(self) -> None:
         repo = _init_git_repo(self.tmp / "view-repo")

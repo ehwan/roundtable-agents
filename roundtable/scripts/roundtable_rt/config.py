@@ -18,6 +18,7 @@ from typing import Any, Iterator
 
 from .platform_compat import (
     IS_WINDOWS,
+    MAX_WAIT_SECONDS,
     O_BINARY,
     SUPPORTS_DIR_FD,
     directory_lock,
@@ -227,12 +228,12 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         section="defaults",
         name="test_timeout",
         value_type="int",
-        default=300,
-        description="Default timeout in seconds for host-executed `roundtable run-test` commands.",
+        default=None,
+        description="Timeout in seconds for host-executed `roundtable run-test` commands (unset allows any duration).",
         repo_policy="lower_only",
         min_value=1,
+        max_value=MAX_WAIT_SECONDS,
         example=300,
-        nullable=False,
     ),
     ConfigOption(
         key="defaults.status_interval",
@@ -339,11 +340,12 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         default=None,
         description=(
             "Maximum recorded work time in seconds for participant calls and host run-test commands. "
-            "Excludes idle time and user waits. Unset inherits from the profile (balanced=2700)."
+            "Excludes idle time and user waits. Unset disables the work time cap."
         ),
         repo_policy="lower_only",
         min_value=1,
-        example=DEFAULT_LIMITS["max_total_seconds"],
+        max_value=MAX_WAIT_SECONDS,
+        example=2700,
     ),
     ConfigOption(
         key="limits.max_call_seconds",
@@ -351,9 +353,10 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         name="max_call_seconds",
         value_type="int",
         default=None,
-        description="Maximum timeout per sub-CLI invocation in seconds (unset inherits from profile; balanced=480).",
+        description="Seconds without stdout or stderr before stopping a sub-CLI (default 600 for all profiles).",
         repo_policy="lower_only",
         min_value=1,
+        max_value=MAX_WAIT_SECONDS,
         example=DEFAULT_LIMITS["max_call_seconds"],
     ),
     ConfigOption(
@@ -1552,11 +1555,11 @@ def resolve_effective_config(
 
     base_profile = str(values["defaults.profile"])
     base_profile_limits = dict(PROFILE_PRESETS[base_profile]["limits"])
-    base_effective_limits: dict[str, int] = {
-        k: int(values[f"limits.{k}"]) if values[f"limits.{k}"] is not None else base_profile_limits[k]
+    base_effective_limits: dict[str, int | None] = {
+        k: values[f"limits.{k}"] if values[f"limits.{k}"] is not None else base_profile_limits[k]
         for k in DEFAULT_LIMITS
     }
-    base_test_timeout = int(values["defaults.test_timeout"])
+    base_test_timeout = values["defaults.test_timeout"]
     base_token_caps: dict[str, int | None] = {
         cli: values[f"token_budgets.{cli}.max_tokens"] for cli in SUB_CLIS
     }
@@ -1568,7 +1571,7 @@ def resolve_effective_config(
             if key.startswith("limits."):
                 lim_name = key.split(".", 1)[1]
                 ceiling = base_effective_limits[lim_name]
-                if int(val) > ceiling:
+                if ceiling is not None and (val is None or val > ceiling):
                     repo_skipped.append(
                         {
                             "key": key,
@@ -1577,7 +1580,7 @@ def resolve_effective_config(
                     )
                     continue
             elif key == "defaults.test_timeout":
-                if int(val) > base_test_timeout:
+                if base_test_timeout is not None and (val is None or val > base_test_timeout):
                     repo_skipped.append(
                         {
                             "key": key,
@@ -1631,7 +1634,7 @@ def resolve_effective_config(
 
     resolved_profile = str(values["defaults.profile"])
     preset_limits = dict(PROFILE_PRESETS[resolved_profile]["limits"])
-    effective_limits: dict[str, int] = {}
+    effective_limits: dict[str, int | None] = {}
     limit_sources: dict[str, str] = {}
     for lim_name, preset_val in preset_limits.items():
         full_key = f"limits.{lim_name}"
@@ -1640,11 +1643,14 @@ def resolve_effective_config(
             effective_limits[lim_name] = int(explicit_val)
             limit_sources[lim_name] = sources[full_key]
         else:
-            if sources["defaults.profile"] == "repo" and not trust_repo_config and preset_val > base_effective_limits[lim_name]:
-                effective_limits[lim_name] = base_effective_limits[lim_name]
+            ceiling = base_effective_limits[lim_name]
+            if sources["defaults.profile"] == "repo" and not trust_repo_config and ceiling is not None and (
+                preset_val is None or preset_val > ceiling
+            ):
+                effective_limits[lim_name] = ceiling
                 limit_sources[lim_name] = "profile(clamped)"
             else:
-                effective_limits[lim_name] = int(preset_val)
+                effective_limits[lim_name] = preset_val
                 limit_sources[lim_name] = "profile"
 
     if values["storage.state_dir"] is not None:

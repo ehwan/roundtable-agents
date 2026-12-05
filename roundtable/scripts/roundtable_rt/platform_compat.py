@@ -23,6 +23,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 IS_WINDOWS = os.name == "nt"
+MAX_WAIT_SECONDS = int(threading.TIMEOUT_MAX)
+# Selectors and process waits can have a smaller range than threading waits.
+WAIT_SLICE_SECONDS = 3600
 
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)

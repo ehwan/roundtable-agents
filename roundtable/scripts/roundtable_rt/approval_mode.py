@@ -6,6 +6,7 @@ import os
 from typing import Any
 
 from .constants import AUTO_AUTHORIZATION_SOURCE
+from .platform_compat import MAX_WAIT_SECONDS
 from .storage import current_decision_seq
 from .usage import current_active_seconds
 
@@ -60,6 +61,10 @@ def pending_auto_input(state: dict[str, Any], transcript: list[dict[str, Any]]) 
     return max(pending, default=None)
 
 
+def automatic_limit_ceiling(name: str, initial: int) -> int:
+    return min(2 * initial, MAX_WAIT_SECONDS) if name == "max_total_seconds" else 2 * initial
+
+
 def automatic_limit_plan(
     state: dict[str, Any], now_ts: float,
 ) -> tuple[dict[str, int], str | None]:
@@ -73,10 +78,9 @@ def automatic_limit_plan(
     usage = state["usage"]
     if phase == "discuss" and usage["no_progress_streak"] >= state["limits"]["max_no_progress"]:
         return {}, None
-    used = {
-        "max_total_calls": usage["total_calls_attempted"],
-        "max_total_seconds": current_active_seconds(state, now_ts),
-    }
+    used = {"max_total_calls": usage["total_calls_attempted"]}
+    if state["limits"].get("max_total_seconds") is not None:
+        used["max_total_seconds"] = current_active_seconds(state, now_ts)
     if phase == "discuss":
         used["max_discussion_calls"] = usage["discussion_calls_attempted"]
     initial_limits = state["approval"]["initial_limits"]
@@ -86,7 +90,9 @@ def automatic_limit_plan(
         if amount < current:
             continue
         initial = initial_limits[name]
-        ceiling = 2 * initial
+        if initial is None:
+            return {}, f"AUTO_BUDGET_CEILING: {name} had no starting limit"
+        ceiling = automatic_limit_ceiling(name, initial)
         if amount >= ceiling or current >= ceiling:
             return {}, f"AUTO_BUDGET_CEILING: {name} reached its automatic ceiling ({ceiling})"
         increment = (initial + 1) // 2

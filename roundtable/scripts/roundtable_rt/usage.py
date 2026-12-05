@@ -127,12 +127,13 @@ def check_preflight_budgets(
             f"DISCUSSION_STALLED ({usage['no_progress_streak']}/{limits['max_no_progress']} checks without progress)"
         )
 
-    elapsed = current_active_seconds(state, now_ts)
-    remaining_session_sec = float(limits["max_total_seconds"]) - elapsed
-    if remaining_session_sec <= 0:
-        reasons.append(
-            f"MAX_TOTAL_TIME_REACHED ({int(elapsed)}s/{limits['max_total_seconds']}s)"
-        )
+    max_total_seconds = limits.get("max_total_seconds")
+    remaining_session_sec = None
+    if max_total_seconds is not None:
+        elapsed = current_active_seconds(state, now_ts)
+        remaining_session_sec = max(0.0, float(max_total_seconds) - elapsed)
+        if remaining_session_sec == 0:
+            reasons.append(f"MAX_TOTAL_TIME_REACHED ({int(elapsed)}s/{max_total_seconds}s)")
 
     # Optional per-CLI token budget (Section 7.2 & A16)
     token_budgets = state.get("token_budgets", {})
@@ -150,15 +151,14 @@ def check_preflight_budgets(
                 f"TOKEN_BUDGET_REACHED ({participant}: {spent:,}/{int(tb['max_tokens']):,} tokens)"
             )
 
-    effective_timeout = max(
-        0,
-        int(min(float(limits["max_call_seconds"]), max(0.0, remaining_session_sec))),
-    )
+    effective_timeout = limits["max_call_seconds"]
+    if remaining_session_sec is not None:
+        effective_timeout = min(effective_timeout, int(remaining_session_sec))
 
     return {
         "allowed": len(reasons) == 0,
         "reasons": reasons,
-        "remaining_session_seconds": max(0.0, remaining_session_sec),
+        "remaining_session_seconds": remaining_session_sec,
         "effective_call_timeout_seconds": effective_timeout,
     }
 
@@ -176,8 +176,6 @@ def check_80pct_warnings(state: dict[str, Any], now_ts: float | None = None) -> 
     pending = active_call.get("pid") is None and reserved_in_discussion is not None
     total_calls = usage["total_calls_attempted"] - int(pending)
     discussion_calls = usage["discussion_calls_attempted"] - int(pending and reserved_in_discussion)
-    elapsed = current_active_seconds(state, now_ts)
-
     checks = [
         (
             "total_calls",
@@ -203,13 +201,16 @@ def check_80pct_warnings(state: dict[str, Any], now_ts: float | None = None) -> 
             limits["max_revisions"],
             f"Revisions/re-reviews at 80% ({usage['revisions_used']}/{limits['max_revisions']})",
         ),
-        (
+    ]
+    max_total_seconds = limits.get("max_total_seconds")
+    if max_total_seconds is not None:
+        elapsed = current_active_seconds(state, now_ts)
+        checks.append((
             "total_time",
             elapsed,
-            limits["max_total_seconds"],
-            f"Work time at 80% ({int(elapsed // 60)}/{int(limits['max_total_seconds'] // 60)} min)",
-        ),
-    ]
+            max_total_seconds,
+            f"Work time at 80% ({int(elapsed // 60)}/{max_total_seconds // 60} min)",
+        ))
 
     for key, val, lim, msg in checks:
         if lim > 0 and (float(val) / float(lim)) >= 0.8 and key not in warned:
@@ -450,10 +451,13 @@ def build_readonly_status(
                 f"{activity.get('tool', '')} {activity.get('summary', '')}{path}"
             )
 
+    work_minutes = str(int(elapsed_sec // 60))
+    if limits.get("max_total_seconds") is not None:
+        work_minutes += f"/{limits['max_total_seconds'] // 60}"
     lines.append(
         f"total calls {usage['total_calls_attempted']}/{limits['max_total_calls']} · "
         f"discussion {usage['discussion_calls_attempted']}/{limits['max_discussion_calls']} · "
-        f"work time {int(elapsed_sec // 60)}/{int(limits['max_total_seconds'] // 60)} min · "
+        f"work time {work_minutes} min · "
         f"revisions {usage['revisions_used']}/{limits['max_revisions']} · "
         f"no-progress checks {usage['no_progress_streak']}/{limits['max_no_progress']}"
     )

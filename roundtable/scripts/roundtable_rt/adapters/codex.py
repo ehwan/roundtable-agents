@@ -223,17 +223,22 @@ class CodexAdapter(AgentAdapter):
                 continue
             ev_type = ev.get("type", "")
             u = ev.get("usage")
-            if not isinstance(u, dict):
+            if not isinstance(u, dict) or not any(key in u for key in (
+                "input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "reasoning_tokens",
+            )):
                 continue
             scope = ev.get("usage_scope") or u.get("scope")
-            row = {
-                "input_tokens": int(u.get("input_tokens", 0) or 0),
-                "cached_input_tokens": int(u.get("cached_input_tokens", 0) or 0),
-                "output_tokens": int(u.get("output_tokens", 0) or 0),
-                "reasoning_tokens": int(
-                    u.get("reasoning_output_tokens", u.get("reasoning_tokens", 0)) or 0
-                ),
-            }
+            try:
+                row = {
+                    "input_tokens": int(u.get("input_tokens", 0) or 0),
+                    "cached_input_tokens": int(u.get("cached_input_tokens", 0) or 0),
+                    "output_tokens": int(u.get("output_tokens", 0) or 0),
+                    "reasoning_tokens": int(
+                        u.get("reasoning_output_tokens", u.get("reasoning_tokens", 0)) or 0
+                    ),
+                }
+            except (TypeError, ValueError, OverflowError):
+                continue
             if scope == "session_cumulative" or ev_type == "session.usage":
                 cumulative_usage = row
                 continue
@@ -291,7 +296,7 @@ class CodexAdapter(AgentAdapter):
                 continue
             try:
                 ev = json.loads(line)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(ev, dict):
                 continue
@@ -299,6 +304,8 @@ class CodexAdapter(AgentAdapter):
             ev_type = ev.get("type", "")
             if ev_type == "thread.started" and isinstance(ev.get("thread_id"), str):
                 thread_id = ev["thread_id"]
+            elif ctx.metadata_only:
+                continue
             elif ev_type == "item.completed":
                 item = ev.get("item") or {}
                 if isinstance(item, dict) and item.get("type") in (
@@ -319,6 +326,8 @@ class CodexAdapter(AgentAdapter):
                 last_agent_text = file_txt
 
         usage = self.parse_usage(events, default_scope=ctx.default_usage_scope)
+        if ctx.metadata_only:
+            return {"native_session_id": thread_id, "usage": usage}
         speech_act = extract_json_object(last_agent_text or "")
         return {
             "native_session_id": thread_id,

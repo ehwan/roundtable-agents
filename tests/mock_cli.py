@@ -99,6 +99,11 @@ def main() -> int:
         while not release.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
 
+    for name in behavior.get("output_ticks", []):
+        stream = sys.stderr if name == "stderr" else sys.stdout
+        print(" ", end="", file=stream, flush=True)
+        time.sleep(0.6)
+
     # Optional delay (for timeout or mid-call status tests)
     delay = float(behavior.get("sleep", 0.0))
     if delay > 0:
