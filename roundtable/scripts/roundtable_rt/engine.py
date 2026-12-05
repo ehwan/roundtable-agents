@@ -1715,47 +1715,6 @@ def run_test_command(
         return {"test": test_rec, "entry": committed}
 
 
-def record_test_result(
-    session_id: str,
-    command: str,
-    status: str,
-    output: str = "",
-) -> dict[str, Any]:
-    """Record a manual/unobserved test attestation (observed=False; does not satisfy full-mode observed gate)."""
-    if status not in ("pass", "fail", "not_run"):
-        raise ValueError("Test status must be one of: pass, fail, not_run")
-    with session_lock(session_id):
-        state = _load_state(session_id)
-        _require_no_active_write_call(state)
-        snap = capture_git_snapshot(work_root(state))
-        test_rec = {
-            "command": command,
-            "observed": False,
-            "exit_code": None,
-            "status": status,
-            "snapshot_id": snap["snapshot_id"],
-            "recorded_at": utc_now(),
-            "output_excerpt": redact_secrets(output[:4096]),
-        }
-        state["implementation"]["last_test"] = test_rec
-        committed = append_transcript_entry(
-            session_id,
-            {
-                "speaker": "system",
-                "role": "system",
-                "type": "TEST_RESULT",
-                "summary": f"Test result recorded (unobserved) [{status}]: {command}",
-                "content": test_rec["output_excerpt"] or f"status={status}",
-                "evidence": [f"snapshot:{snap['snapshot_id']}", f"cmd:{command}"],
-                "effects": False,
-            },
-        )
-        state["last_seq"] = committed["seq"]
-        state["effects_applied_seq"] = max(int(state.get("effects_applied_seq", 0)), committed["seq"])
-        _save_state(session_id, state)
-        return {"test": test_rec, "entry": committed}
-
-
 def record_review(
     session_id: str,
     reviewer: str,
@@ -2352,6 +2311,9 @@ def _apply_delivered_cursors(participant: dict[str, Any], delivery: dict[str, An
     ):
         cursor = max(cursor, seq)
     participant.update(cursor=cursor, knowledge_cursor=knowledge_cursor)
+    # Remember which role/phase instructions this native session has received so resumes can omit them.
+    # A delivery without full role text (or an older record) clears it, so the next call resends them.
+    participant["instructed_role_context"] = delivery.get("instructed_role_context")
 
 
 def recover_session(session_id: str) -> dict[str, Any]:
@@ -2611,6 +2573,8 @@ def replace_participant_session(session_id: str, participant: str, reason: str) 
         p["native_session_id"] = None
         p["session_generation"] = old_gen + 1
         p["needs_recovery"] = True
+        # The replacement session has received no role instructions yet.
+        p["instructed_role_context"] = None
 
         committed = append_transcript_entry(
             session_id,
@@ -3195,6 +3159,7 @@ def invoke_participant(
                 "truncated_remaining": prompt_pkg["truncated_remaining"],
                 "single_entry_truncated": prompt_pkg["single_entry_truncated"],
                 "blind_filtered": bool(prompt_pkg.get("blind_filtered")),
+                "instructed_role_context": prompt_pkg.get("instructed_role_context"),
                 "pre_turn_snapshot_id": pre_turn_snapshot["snapshot_id"] if pre_turn_snapshot else None,
             }
             _save_state(session_id, state)
@@ -3557,6 +3522,7 @@ def invoke_participant(
 
             if err_type == "SESSION_NOT_FOUND":
                 state["participants"][participant]["needs_recovery"] = True
+                state["participants"][participant]["instructed_role_context"] = None
             elif err_type in ("AUTH_EXPIRED", "QUOTA_EXCEEDED", "CLI_UNAVAILABLE"):
                 state["status"] = "paused"
                 state["halt_reason"] = f"{err_type} ({participant}): {err_msg}"

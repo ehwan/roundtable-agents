@@ -358,7 +358,8 @@ class ReviewFinding23RegressionTests(HermeticUnitTestCase):
     def test_g4_small_budget_rework_prompt_keeps_review_seq_refs(self) -> None:
         sid, _, _ = self._session("g4")
         st = _load_state(sid)
-        st["agenda"] = "agenda " * 1500
+        # The agenda block is required framing (never sliced), so keep it small enough to fit.
+        st["agenda"] = "agenda " * 100
         st["limits"]["max_input_bytes"] = 8000
         handoff = {
             "decision": {"decision_id": "D-1", "rationale": "r" * 4000},

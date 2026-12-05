@@ -145,6 +145,12 @@ DEFAULT_LIMITS: dict[str, int | None] = {
     "max_readonly_retries": 1,
 }
 
+# Delivered in every participant prompt, ahead of the profile-specific line.
+EXPLORATION_GUIDANCE = (
+    "EXPLORATION: Locate with search first, then read only needed line ranges; "
+    "use K# facts to navigate, but verify facts critical to conclusions or reviews."
+)
+
 PROFILE_PRESETS: dict[str, dict[str, Any]] = {
     "fast": {
         "limits": {
@@ -159,15 +165,13 @@ PROFILE_PRESETS: dict[str, dict[str, Any]] = {
             "max_readonly_retries": 1,
         },
         "exploration_guidance": (
-            "PROFILE=FAST: Keep repository inspection tightly bounded (read only directly implicated files/lines, "
-            "aim for <= 5 targeted reads) and keep responses concise."
+            "PROFILE=FAST: Read only directly implicated files (aim for <= 5 targeted reads) and keep responses concise."
         ),
     },
     "balanced": {
         "limits": dict(DEFAULT_LIMITS),
         "exploration_guidance": (
-            "PROFILE=BALANCED: Inspect relevant files selectively with targeted line ranges; "
-            "avoid scanning unrelated directories or re-reading unchanged files."
+            "PROFILE=BALANCED: Skip unrelated directories and unchanged files."
         ),
     },
     "deep": {

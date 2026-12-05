@@ -9,6 +9,7 @@ from tests._support import HermeticUnitTestCase, init_hermetic_git_repo
 
 from roundtable_rt.constants import STATE_SCHEMA_VERSION
 from roundtable_rt.engine import (
+    _apply_delivered_cursors,
     add_knowledge,
     degrade_participant,
     get_status,
@@ -181,11 +182,30 @@ class BlindDiscussionTests(HermeticUnitTestCase):
         self.assertEqual(rounds["round_barrier_seq"], result["entry"]["seq"])
         self.assertEqual(rounds["current_round"], 2)
 
+    def test_session_replacement_forgets_delivered_role_instructions(self) -> None:
+        sid = self.start()["session_id"]
+        state = self.state(sid)
+        state["participants"]["claude"]["instructed_role_context"] = "participant|discuss"
+        atomic_write_json(state_path(sid), state)
+        replace_participant_session(sid, "claude", "Mock loss")
+        claude = self.state(sid)["participants"]["claude"]
+        self.assertIsNone(claude["instructed_role_context"])
+
+        # The replacement's recovery call resends the full text; a delivery without it clears the record.
+        package = self.prompt(sid, "claude")
+        self.assertEqual(package["call_kind"], "recovery")
+        self.assertIn("# Participant Role Instructions", package["prompt"])
+        claude["instructed_role_context"] = "participant|discuss"
+        _apply_delivered_cursors(claude, {"delivered_up_to_seq": 0, "instructed_role_context": None}, 1)
+        self.assertIsNone(claude["instructed_role_context"])
+
     def test_water_filling_and_recovery_fallback_preserve_contiguous_delivery(self) -> None:
-        sid = self.start(blind_rounds=2, limits_override={"max_input_bytes": 2800})["session_id"]
+        # The budget must keep the full headers (not the compact fallback) and still leave room to share,
+        # while both long submissions overflow it so water-filling caps them to equal shares.
+        sid = self.start(blind_rounds=2, limits_override={"max_input_bytes": 6000})["session_id"]
         self.submit(sid, "agy", "Short kept in full")
-        self.submit(sid, "codex", "가" * 1200)
-        closing = self.submit(sid, "claude", "界" * 1400)
+        self.submit(sid, "codex", "가" * 2400)
+        closing = self.submit(sid, "claude", "界" * 2800)
         package = self.prompt(sid, "agy")
         caps = re.findall(r"ROUND_FAIR_CAP: original_bytes=\d+, cap_bytes=(\d+)", package["prompt"])
         self.assertEqual(len(caps), 2)
@@ -194,13 +214,13 @@ class BlindDiscussionTests(HermeticUnitTestCase):
         self.assertTrue(package["fair_capped"])
         self.assertFalse(package["single_entry_truncated"])
         self.assertEqual(package["delivered_up_to_seq"], closing["seq"])
-        self.assertLessEqual(package["prompt_bytes"], 2800)
+        self.assertLessEqual(package["prompt_bytes"], 6000)
         self.assertNotIn("\ufffd", package["prompt"])
 
         # Recovery must replay this older entry before it can advance over round submissions.
         sid = init_session(
             repo=str(self.repo), title="Tight recovery", agenda="Compare",
-            excerpt="界" * 2000, blind_rounds=2, limits_override={"max_input_bytes": 1200},
+            excerpt="界" * 2000, blind_rounds=2, limits_override={"max_input_bytes": 4000},
         )["session_id"]
         self.submit(sid, "agy", "Short")
         self.submit(sid, "codex", "가" * 900)
@@ -208,7 +228,7 @@ class BlindDiscussionTests(HermeticUnitTestCase):
         replace_participant_session(sid, "agy", "Mock loss")
         package = self.prompt(sid, "agy")
         self.assertFalse(package["fair_capped"])
-        self.assertLessEqual(package["prompt_bytes"], 1200)
+        self.assertLessEqual(package["prompt_bytes"], 4000)
         self.assertEqual(package["included_seqs"], [1])
         self.assertEqual(package["delivered_up_to_seq"], 1)
         self.assertEqual(package["truncated_remaining"], 3)

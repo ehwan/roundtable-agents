@@ -37,6 +37,8 @@ Acceptance: existing tests pass; new tests cover resume prompts and the security
 - Limit what settings and skills a sub-CLI loads at startup. Measure first.
 - Start a fresh session instead of resuming in long meetings, reusing the recovery prompt path.
 - Remember a per-repository test command in user config, so the host does not rediscover it every meeting. Keep it out of repository config (INV-1).
+- When a participant prompt hits `max_input_bytes` and the transcript is truncated, the prompt must still include the decision under review. A reviewer once approved without seeing D-2.
+- A reviewer whose review missed scope cannot re-review within the same cycle (`DUPLICATE_REVIEW_IN_CYCLE`). Allow a corrected re-review or open a new cycle.
 
 ## Moved to the timeout fix
 

@@ -7,4 +7,4 @@ Runtime mechanics (snapshot fingerprints, drift checks, multi-reviewer aggregati
 - For in-scope drift, inspect the snapshot, record the user's explicit approval, and use `--allow-drift-override` with `--user-approved --approval-ref <USER_INPUT_SEQ>`.
 
 ## Independent Review & Completion Gate
-- Manual `record-test` attestations alone never satisfy full-mode completion.
+- Only a host-observed `run-test` pass on the approved snapshot satisfies full-mode completion.

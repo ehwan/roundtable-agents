@@ -66,7 +66,6 @@ from .engine import (
     record_decision,
     record_entry,
     record_review,
-    record_test_result,
     recover_session,
     replace_participant_session,
     resolve_session_id,
@@ -422,13 +421,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rtst.add_argument("--command", required=True)
     p_rtst.add_argument("--timeout", type=int, default=None)
     p_rtst.add_argument("--shell", dest="use_shell", action="store_true")
-
-    # record-test
-    p_tst = sub.add_parser("record-test", help="Record manual/unobserved test attestation bound to current snapshot")
-    p_tst.add_argument("session_id")
-    p_tst.add_argument("--command", required=True)
-    p_tst.add_argument("--status", required=True, choices=["pass", "fail", "not_run"])
-    p_tst.add_argument("--output", default="")
 
     # degrade / restore
     p_deg = sub.add_parser("degrade", help="Drop a failed sub-CLI into 2-way mode after user confirmation")
@@ -839,10 +831,6 @@ def main(argv: list[str] | None = None) -> int:
             )
             _print_json(res)
             return 0 if res["test"]["status"] == "pass" else 2
-
-        if args.cmd == "record-test":
-            _print_json(record_test_result(args.session_id, args.command, args.status, args.output))
-            return 0
 
         if args.cmd == "degrade":
             _print_json(

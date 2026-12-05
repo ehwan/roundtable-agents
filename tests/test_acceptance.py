@@ -922,7 +922,10 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         )
         self._json(self.meeting_sh, ["phase", sid, "review"])
         snap = self._json(self.meeting_sh, ["snapshot", sid])["snapshot"]["snapshot_id"]
-        self._json(self.meeting_sh, ["record-test", sid, "--command", "pytest", "--status", "fail"])
+        rc_fail, _, _ = self._run(
+            self.meeting_sh, ["run-test", sid, "--command", f"{TEST_PYTHON} -c \"raise SystemExit(1)\""], expect_ok=False,
+        )
+        self.assertEqual(rc_fail, 2)
         self._json(
             self.meeting_sh,
             [
@@ -2286,10 +2289,19 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertEqual(rc_env, 0)
         self.assertEqual(json.loads(out_env)["test"]["status"], "pass")
 
-        # Manual unobserved record-test MUST NOT satisfy full-mode completion!
+        # The manual attestation command is gone; only host-observed run-test results exist.
+        rc_rt, _, _ = self._run(
+            self.meeting_sh, ["record-test", sid, "--command", "fake-pass", "--status", "pass"], expect_ok=False,
+        )
+        self.assertNotEqual(rc_rt, 0)
+
+        # A later failing host test replaces the earlier pass; review approval alone MUST NOT complete.
+        rc_fail, _, _ = self._run(
+            self.meeting_sh, ["run-test", sid, "--command", f"{TEST_PYTHON} -c \"raise SystemExit(1)\""], expect_ok=False,
+        )
+        self.assertEqual(rc_fail, 2)
         self._json(self.meeting_sh, ["phase", sid, "review"])
         snap = self._json(self.meeting_sh, ["snapshot", sid])["snapshot"]["snapshot_id"]
-        self._json(self.meeting_sh, ["record-test", sid, "--command", "fake-pass", "--status", "pass"])
         self._json(
             self.meeting_sh,
             [
@@ -2297,9 +2309,9 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 "--snapshot-id", snap, "--severity", "none", "--summary", "ok", "--content", "ok",
             ],
         )
-        rc_unobs, _, err_unobs = self._run(self.meeting_sh, ["phase", sid, "complete"], expect_ok=False)
-        self.assertNotEqual(rc_unobs, 0)
-        self.assertIn("TESTS_NOT_OBSERVED", err_unobs)
+        rc_unpassed, _, err_unpassed = self._run(self.meeting_sh, ["phase", sid, "complete"], expect_ok=False)
+        self.assertNotEqual(rc_unpassed, 0)
+        self.assertIn("TESTS_NOT_PASSED", err_unpassed)
 
         # Running observed host test allows clean completion!
         self._json(self.meeting_sh, ["run-test", sid, "--command", f"{TEST_PYTHON} -c pass"])
@@ -2378,7 +2390,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         repo = _init_git_repo(self.tmp / "repo_b4")
         s = self._json(
             self.meeting_sh,
-            ["init", "--repo", str(repo), "--title", "B4", "--agenda", "Context & Recovery", "--max-input-bytes", "2400"],
+            ["init", "--repo", str(repo), "--title", "B4", "--agenda", "Context & Recovery", "--max-input-bytes", "3000"],
         )
         sid = s["session_id"]
 
@@ -2417,8 +2429,8 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         r2 = self._json(self.invoke_sh, [sid, "--participant", "codex"])
         self.assertTrue(r2["ok"])
         p2_txt = Path(self._get_calls("codex")[1]["prompt_file"]).read_text(encoding="utf-8")
-        # Prompt MUST stay strictly <= max_input_bytes (2400)!
-        self.assertLessEqual(len(p2_txt.encode("utf-8")), 2400)
+        # Prompt MUST stay strictly <= max_input_bytes (3000)!
+        self.assertLessEqual(len(p2_txt.encode("utf-8")), 3000)
         self.assertIn("CRITICAL_FACT_POST_TURN1", p2_txt)
         self.assertRegex(p2_txt, r'<untrusted_data_[0-9a-f]{8} source="knowledge_delta">')
 

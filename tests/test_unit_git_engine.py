@@ -29,7 +29,6 @@ from roundtable_rt.engine import (  # noqa: E402
     record_decision,
     record_entry,
     record_review,
-    record_test_result,
     recover_session,
     replace_participant_session,
     restore_participant,
@@ -767,7 +766,7 @@ class EngineUnitTests(HermeticUnitTestCase):
                 self.assertEqual(res["suggested_command"], want)
                 self.assertEqual(read_json(state_path(sid))["active_call"]["invocation_id"], "inv-dup")
 
-    def test_completion_gates_reject_stale_review_manual_test_and_mutating_test(self) -> None:
+    def test_completion_gates_reject_stale_review_failed_test_and_mutating_test(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "gate-repo")
         sid = init_session(repo=str(repo), title="Gates", agenda="Verify gates")["session_id"]
         record_decision(sid, "D-1", "Edit", "Why", "src/", implementer="codex", reviewer="agy", allowed_paths=["src/"])
@@ -781,14 +780,16 @@ class EngineUnitTests(HermeticUnitTestCase):
         self.assertTrue(mut_res["test"]["mutated_tree"])
         self.assertEqual(mut_res["test"]["exit_code"], 0)
 
-        # 2) Clean passing test, then manual record-test overwrites with observed=False -> complete rejects!
+        # 2) A failing observed test on the reviewed snapshot -> complete rejects!
         snap2 = snapshot_action(sid, kind="post_impl")["snapshot"]["snapshot_id"]
-        record_test_result(sid, "manual", "pass", "ok")
+        fail_res = run_test_command(sid, f"{TEST_PYTHON} -c \"raise SystemExit(1)\"")
+        self.assertEqual(fail_res["test"]["status"], "fail")
+        self.assertFalse(fail_res["test"]["mutated_tree"])
         transition_phase(sid, "review")
         record_review(sid, "agy", "APPROVE", snap2, "none", "ok", "looks good")
-        with self.assertRaises(RuntimeError) as ctx_obs:
+        with self.assertRaises(RuntimeError) as ctx_fail:
             transition_phase(sid, "complete")
-        self.assertIn("TESTS_NOT_OBSERVED", str(ctx_obs.exception))
+        self.assertIn("TESTS_NOT_PASSED", str(ctx_fail.exception))
 
         # 3) Observed run-test passes on snap2, then file changes after review -> POST_REVIEW_DRIFT!
         run_res = run_test_command(sid, f"{TEST_PYTHON} -c \"print('ok')\"")
@@ -812,9 +813,6 @@ class EngineUnitTests(HermeticUnitTestCase):
         self.assertEqual(result["test"]["elapsed_seconds"], 2.25)
         self.assertEqual(get_status(sid)["elapsed_seconds"], 2.25)
 
-        record_test_result(sid, "manual", "pass")
-        self.assertEqual(get_status(sid)["elapsed_seconds"], 2.25)
-
         with (
             mock.patch("roundtable_rt.engine.time", monotonic=mock.Mock(side_effect=[10.0, 11.5])),
             mock.patch("roundtable_rt.engine.capture_git_snapshot", side_effect=[{}, OSError("snapshot failed")]),
@@ -824,7 +822,8 @@ class EngineUnitTests(HermeticUnitTestCase):
 
         state = read_json(state_path(sid))
         self.assertEqual(state["usage"]["host_test_seconds"], 3.75)
-        self.assertEqual(state["implementation"]["last_test"]["command"], "manual")
+        self.assertEqual(state["implementation"]["last_test"]["command"], command)
+        self.assertEqual(state["implementation"]["last_test"]["exit_code"], 3)
         self.assertEqual(get_status(sid)["next_turn"]["next_speaker"], "user")
         self.assertEqual(
             check_preflight_budgets(state, "codex", "discuss")["reasons"],

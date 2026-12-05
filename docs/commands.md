@@ -317,7 +317,7 @@ roundtable verify --host-access --repo /path/to/repo --participants codex,claude
 | `executable` | resolve the participant binary exactly as `invoke` does and check execute access, without running it. `missing` fails only for explicitly listed participants | confirmed / advisory |
 | `cli_home` | `os.access` on the effective login/cache home from the child environment: `CLAUDE_CONFIG_DIR`/`~/.claude`, `CODEX_HOME`/`~/.codex`, or AGY `~/.gemini/antigravity-cli` (estimated, so every result for it, including `stat` denials, stays advisory). Values are taken literally, without `~` expansion, and relative values are joined to `work_root`. Contents are never opened | advisory |
 
-`ok` is false only for confirmed `denied`, `missing`, or `error` entries. Socket results describe only the host process. They do not prove DNS, proxy, TLS, provider reachability, login, quota, or access inside a participant's own sandbox, which are listed under `unverified`. Without `--self`, the output contains only the host-access result. Passing both flags returns `{"ok", "self", "host_access"}`. `verify --self` alone is unchanged.
+`ok` is false only for confirmed `denied`, `missing`, or `error` entries. The host reports every `confidence: "confirmed"` failure with its `path`, `operation`, and `errno`. A confirmed `network` `denied` means the host process cannot create TCP sockets, so the user must allow network for the host; retrying does not help. A participant `TIMEOUT` result may carry `timeout_hint` (see below). Socket results describe only the host process. They do not prove DNS, proxy, TLS, provider reachability, login, quota, or access inside a participant's own sandbox, which are listed under `unverified`. Without `--self`, the output contains only the host-access result. Passing both flags returns `{"ok", "self", "host_access"}`. `verify --self` alone is unchanged.
 
 On `TIMEOUT` or `OUTPUT_LIMIT_EXCEEDED`, Roundtable reads bounded partial stdout for the participant's native session ID and any complete usage report. A valid ID lets the next call resume the session. A call without usable token figures is recorded as unmeasured. The failed call preserves its cursor and commits no speech act. On `TIMEOUT`, Roundtable redacts all captured stderr. An unterminated private key block, cut off by the kill or by the 64 KiB capture cap, is removed from its `BEGIN` marker to the end. Control characters are then removed, and the text is trimmed to its last 2048 characters. It is returned as `stderr_redacted` and written to the private `invoke-error-<participant>` diagnostic log. When stderr matches a known marker, `timeout_hint` (`PERMISSION_DENIED`, `NETWORK_ERROR`, `AUTH_EXPIRED`, `QUOTA_EXCEEDED`) is set and appended to the error message.
 
@@ -422,7 +422,12 @@ Use `--setup` for a read-only preview of `defaults.blind_rounds`, `defaults.revi
 
 With `--json`, each entry in `settings` has `value`, `source`, `recommended`, `description`, and either `choices` or `min` and `max`. The first three keys are `durable_setup_keys`. Pass `--recipe review|plan|brainstorm` to preview a recipe. `recipe_overrides` lists setup keys changed for that meeting, and `base_settings` shows the recipe-free values and sources for future plain meetings. Check `state_dir.writable`, `repo_skipped`, and `warnings` when preparing the meeting.
 
-1. When `first_global_run` is true, there is no user config file. Show the three recommended durable settings and their descriptions. Use `init` flags for this meeting, `config init --user` and `config set <key> <value> --user` for future plain meetings across repositories, or `config init --repo <path>` and `config set <key> <value> --repo <path>` for future plain meetings in this repository. Initialize only missing templates and save only selected settings. `persistence_note` explains the save scopes.
+1. When `first_global_run` is true, there is no user config file. Present the `durable_setup_keys` (`defaults.blind_rounds`, `defaults.review_policy`, `defaults.profile`) with their effective values and sources, `recommended` values, `description`, and choices or range from `settings`. Offer three scopes and explain each with `persistence_note`:
+   - **This meeting only:** `init --blind-rounds`, `--review-policy`, `--profile`.
+   - **Across repositories:** `roundtable config init --user` if missing, then `roundtable config set <key> <value> --user`.
+   - **This repository:** `roundtable config init --repo "<REPO_ROOT>"` if missing, then `roundtable config set <key> <value> --repo "<REPO_ROOT>"`.
+
+   Initialize only missing templates and save only selected settings. `defaults.mode` is saved only on an explicit request. With a recipe, present `recipe_overrides` as applying to this meeting only and `base_settings` as the defaults for future plain meetings, and report `repo_skipped`.
 2. When a user config exists and `first_run` is true, confirm inherited settings in one line. `first_run` indicates the project has no saved meetings under the configured state root.
 3. Otherwise, skip onboarding for a returning project.
 
@@ -951,7 +956,7 @@ Sample output:
 }
 ```
 
-### `roundtable run-test` & `roundtable record-test`
+### `roundtable run-test`
 
 `run-test` takes a required `--command`, an optional `--timeout` in seconds, and an explicit `--shell` opt-in. It records a host-observed test for a snapshot. See [Host test execution](security.md#host-test-execution) and [Implementation and completion gates](workflows.md#implementation-and-completion-gates).
 
@@ -971,26 +976,6 @@ Sample output (`run-test`, excerpt):
     "observed": true,
     "exit_code": 0,
     "mutated_tree": false,
-    "status": "pass",
-    "snapshot_id": "460e87d350d49a4e"
-  }
-}
-```
-
-`record-test` records an unobserved attestation and adds no work time. It replaces the last test result, including a previous host-observed result.
-
-```bash
-roundtable record-test RT-20261130-110500-plan \
-  --command "manual check" --status pass --output "Verified locally"
-```
-
-Sample output (`record-test`, excerpt):
-
-```json
-{
-  "test": {
-    "command": "manual check",
-    "observed": false,
     "status": "pass",
     "snapshot_id": "460e87d350d49a4e"
   }

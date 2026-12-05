@@ -2,14 +2,11 @@
 
 Scheduling, delivery, and budget mechanics are described in [workflow details](https://github.com/ehwan/roundtable-agents/blob/main/docs/workflows.md#opening-rounds-and-dynamic-turns). Check the effective limits with `roundtable config show --effective`.
 
-## Speech Act Types
-| Type | Meaning |
-| --- | --- |
-| `PROPOSE`, `AGREE`, `DISAGREE`, `CHALLENGE`, `CONCEDE` | Propose, agree, disagree, refute with evidence, or withdraw an earlier position. |
-| `QUESTION`, `INTERRUPT` | Direct question to `target`, or urgent request handled at the next safe turn boundary (never mid-call). |
-| `REQUEST_TOOL` | Ask the host for a check or test. The host decides based on phase and permissions. |
-| `CONSENSUS`, `PASS` | Ready for consensus, or nothing to add. |
-| `BLOCK`, `DECISION` | Critical hold (requires `block_reason` and `unblock_condition`), or moderator ruling. |
+## Speech Acts
+- The response schema lists the participant types. `DECISION` is recorded only by the moderator.
+- `QUESTION` goes to `target`. `INTERRUPT` is handled at the next safe turn boundary, never mid-call.
+- The host decides each `REQUEST_TOOL` based on phase and permissions.
+- `BLOCK` is a critical hold that requires `block_reason` and `unblock_condition`.
 
 ## Turn Order
 - Blind opening rounds give each participant one submission without seeing same-round replies. A safety `BLOCK` or new `USER_INPUT` ends them early.

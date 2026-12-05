@@ -60,14 +60,11 @@ roundtable config show --setup --repo "<REPO_ROOT>" [--recipe review|plan|brains
 
 Stop and tell the user to upgrade or sync the skill if the `cli_api` major is not `1`. If `state_dir.writable` is false, report the exact path and error. If the preview reports invalid config, show the error and resolve it before `init`. Relay any `UNKNOWN_CONFIG_KEY` warnings. Pass `--no-repo-config` to both the preview and `init` if the user bypasses repository config.
 
-1. When `first_global_run` is true (no user config), present the `durable_setup_keys` (`defaults.blind_rounds`, `defaults.review_policy`, `defaults.profile`) with their effective values and sources, `recommended` values, `description`, and choices or range from `settings`. Offer three scopes and explain each with `persistence_note`:
-   - **This meeting only:** `init --blind-rounds`, `--review-policy`, `--profile`.
-   - **Across repositories:** `roundtable config init --user` if missing, then `roundtable config set <key> <value> --user`.
-   - **This repository:** `roundtable config init --repo "<REPO_ROOT>"` if missing, then `roundtable config set <key> <value> --repo "<REPO_ROOT>"`.
+1. When `first_global_run` is true (no user config), ask through INV-6 for the `durable_setup_keys` values and whether they apply to this meeting only, this repository, or all repositories. Present and save them as described in [first-meeting setup](https://github.com/ehwan/roundtable-agents/blob/main/docs/commands.md#config-show).
 2. When a user config exists and `first_run` is true, confirm the inherited settings in one line.
 3. Otherwise continue unless the user asks to review settings.
 
-Persist only values the user selects. Save `defaults.mode` only on an explicit request. With a recipe, present `recipe_overrides` as applying to this meeting only and `base_settings` as the defaults for future plain meetings, and report `repo_skipped`.
+Persist only values the user selects. Save `defaults.mode` only on an explicit request. With a recipe, `recipe_overrides` apply to this meeting only.
 
 ### 1. Start or Resume a Meeting
 
@@ -110,7 +107,7 @@ Pass your own CLI as `--host` (`agy`, `codex`, or `claude`). All three participa
 - `roundtable pause <ID> --reason "<REASON>"` stops the active clock. `roundtable recover <ID>` repairs an interrupted command. `roundtable replace-session <ID> --participant <CLI> --reason "<WHY>"` replaces a lost native session.
 - By default, participant calls time out after 600 seconds with no stdout or stderr. Any output resets the timer. Work time is uncapped by default.
 - In auto, step adds half the starting limit to exhausted call or configured work time budgets, up to twice that limit and within the platform wait ceiling for time. Use `override-limit --user-approved` after explicit confirmation.
-- On a new host or sandbox, or after a participant `TIMEOUT`, run `roundtable verify --host-access --repo "<REPO_ROOT>" --participants <LIST> --json` from the shell that launches participants, before any charged call. Report every `confidence: "confirmed"` failure with its `path`, `operation`, and `errno`. A confirmed `network` `denied` means this host process cannot create TCP sockets, so ask the user to allow network for the host instead of retrying. Socket checks do not prove provider reachability, login, or quota. Treat `advisory` entries and the `unverified` list as not checked, not as passed. A `TIMEOUT` result may carry `timeout_hint`. [Host sandbox checks](https://github.com/ehwan/roundtable-agents/blob/main/docs/commands.md#check-access-from-the-host-sandbox)
+- On a new host or sandbox, or after a participant `TIMEOUT`, run `roundtable verify --host-access --repo "<REPO_ROOT>" --participants <LIST> --json` from the shell that launches participants, before any charged call. Report every confirmed failure, and for a confirmed `network` denial ask the user to allow network for the host instead of retrying. Socket checks do not prove provider reachability, login, or quota. Treat `advisory` entries and the `unverified` list as not checked, not as passed. [Verdict details](https://github.com/ehwan/roundtable-agents/blob/main/docs/commands.md#roundtable-verify)
 - Tell the user about phase transitions, 80% budget warnings, blocks or drift pauses, and completion.
 
 ### Workflow Recipes

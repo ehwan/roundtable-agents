@@ -63,8 +63,8 @@ PRESERVED_INVARIANTS: tuple[tuple[str, Path, tuple[str, ...]], ...] = (
         "must approve the exact latest snapshot_id",
         "full-mode completion requires a host-executed run-test pass (exit_code=0) on that exact snapshot",
     )),
-    ("test attestations", RULES_DIR / "consensus.md", (
-        "manual record-test attestations alone never satisfy full-mode completion",
+    ("host-observed test gate", RULES_DIR / "consensus.md", (
+        "only a host-observed run-test pass on the approved snapshot satisfies full-mode completion",
     )),
     ("report errors before degrade; no automatic commit, push, or revert", SKILL_MD, (
         "always report the exact error to the user first",
@@ -248,11 +248,30 @@ class RoundtableSkillContractTests(unittest.TestCase):
     def test_skill_first_meeting_setup_runtime_identifiers(self) -> None:
         skill_md = (WORKSPACE_ROOT / "roundtable" / "SKILL.md").read_text(encoding="utf-8")
         setup_section = skill_md.split("### 0. Capability Check & First-Meeting Setup", 1)[1].split("### 1.", 1)[0]
+        # SKILL.md keeps the triggers, failure actions, and consent rules.
+        for token in (
+            "first_run",
+            "first_global_run",
+            "recipe_overrides",
+            "durable_setup_keys",
+            "state_dir.writable",
+            "INV-6",
+            "Persist only values the user selects",
+            "defaults.mode",
+            "docs/commands.md#config-show",
+        ):
+            with self.subTest(section="skill", token=token):
+                self.assertIn(token, setup_section)
+
+        # Presentation and persistence details live in the command reference.
+        commands_md = (WORKSPACE_ROOT / "docs" / "commands.md").read_text(encoding="utf-8")
+        config_show = commands_md.split("### `config show`", 1)[1].split("\n### ", 1)[0]
         for token in (
             "first_run",
             "first_global_run",
             "recipe_overrides",
             "base_settings",
+            "repo_skipped",
             "durable_setup_keys",
             "persistence_note",
             "state_dir.writable",
@@ -263,8 +282,17 @@ class RoundtableSkillContractTests(unittest.TestCase):
             *SETUP_CONFIG_KEYS,
             *DURABLE_SETUP_KEYS,
         ):
+            with self.subTest(section="commands", token=token):
+                self.assertIn(token, config_show)
+
+    def test_host_access_verdict_details_live_in_command_reference(self) -> None:
+        commands_md = (WORKSPACE_ROOT / "docs" / "commands.md").read_text(encoding="utf-8")
+        verify = commands_md.split("### `roundtable verify`", 1)[1].split("\n### ", 1)[0]
+        for token in ('confidence: "confirmed"', "`path`, `operation`, and `errno`", "`network` `denied`", "timeout_hint"):
             with self.subTest(token=token):
-                self.assertIn(token, setup_section)
+                self.assertIn(token, verify)
+        skill_md = (WORKSPACE_ROOT / "roundtable" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("docs/commands.md#roundtable-verify", skill_md)
 
     def test_skill_multi_turn_approval_continuity_contract(self) -> None:
         skill_md = (WORKSPACE_ROOT / "roundtable" / "SKILL.md").read_text(encoding="utf-8")
