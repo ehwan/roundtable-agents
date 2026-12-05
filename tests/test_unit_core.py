@@ -53,9 +53,7 @@ from roundtable_rt.usage import (  # noqa: E402
     parse_agy_usage,
     parse_claude_usage,
     parse_codex_usage,
-    pause_clock,
     record_call_usage,
-    resume_clock,
 )
 
 
@@ -329,7 +327,6 @@ class UsageUnitTests(HermeticUnitTestCase):
         if limits_override:
             limits.update(limits_override)
         usage = init_usage_state(("agy", "codex", "claude"))
-        usage["clock_running_since"] = 1000.0
         return {
             "id": "RT-USAGE-1",
             "title": "Usage Test",
@@ -350,14 +347,23 @@ class UsageUnitTests(HermeticUnitTestCase):
             "updated_at": "2026-11-30T00:00:00Z",
         }
 
-    def test_clock_pause_resume_and_token_accounting(self) -> None:
+    def test_work_time_ignores_legacy_clock_and_waits(self) -> None:
         st = self._make_state()
-        self.assertAlmostEqual(current_active_seconds(st, now_ts=1050.0), 50.0)
-        pause_clock(st, now_ts=1050.0)
-        self.assertAlmostEqual(current_active_seconds(st, now_ts=2000.0), 50.0)
-        resume_clock(st, now_ts=2000.0)
-        self.assertAlmostEqual(current_active_seconds(st, now_ts=2025.0), 75.0)
+        usage = st["usage"]
+        self.assertEqual(usage.pop("host_test_seconds"), 0.0)
+        usage.update(active_seconds_accumulated=5000.0, clock_running_since=1000.0)
+        record_call_usage(st, "inv-legacy", "codex", True, 65.0, 100, None)
+        self.assertEqual(current_active_seconds(st, now_ts=1000.0), 65.0)
+        self.assertEqual(current_active_seconds(st, now_ts=5000.0), 65.0)
+        atomic_write_json(state_path(st["id"]), st)
+        snap = build_readonly_status(st["id"], next_turn_info={"next_speaker": "user", "reason": "Awaiting approval"})
+        self.assertEqual(snap["elapsed_seconds"], 65.0)
+        self.assertIn("work time 1/45 min", snap["formatted"])
+        st["active_call"] = {"started_epoch": 5000.0, "pid": 12345}
+        self.assertEqual(current_active_seconds(st, now_ts=5100.0), 65.0)
 
+    def test_token_and_call_accounting(self) -> None:
+        st = self._make_state()
         # Codex input_tokens includes cached_input_tokens; Claude excludes cache_read & cache_creation
         self.assertTrue(
             record_call_usage(
@@ -422,6 +428,7 @@ class UsageUnitTests(HermeticUnitTestCase):
         self.assertEqual(get_participant_total_tokens(st["usage"]["participants"]["claude"]), 650)
         record_call_usage(st, "inv-cl2", "claude", False, 0.5, 100, None)
         self.assertEqual(st["usage"]["participants"]["claude"]["tokens"]["measurement_status"], "partial")
+        self.assertEqual(current_active_seconds(st), 4.7)
 
     def test_preflight_budgets_all_gates_and_80pct_emit_once(self) -> None:
         st = self._make_state(
@@ -429,14 +436,21 @@ class UsageUnitTests(HermeticUnitTestCase):
             token_budgets={"claude": {"max_tokens": 1000, "strict": True}},
         )
         # Healthy preflight clamps call timeout to remaining session seconds
+        record_call_usage(st, "inv-1", "codex", True, 40.0, 100, None)
+        st["usage"]["host_test_seconds"] = 30.0
         pf_ok = check_preflight_budgets(st, "claude", "discuss", now_ts=1070.0)
         self.assertTrue(pf_ok["allowed"])
         self.assertEqual(pf_ok["effective_call_timeout_seconds"], 30)
+        self.assertEqual(check_80pct_warnings(st), [])
+        st["usage"]["host_test_seconds"] = 40.0
+        self.assertEqual(check_80pct_warnings(st), ["Work time at 80% (1/1 min)"])
+        self.assertEqual(check_80pct_warnings(st), [])
 
         # Trigger all 6 preflight failure reasons simultaneously
         st["usage"]["total_calls_attempted"] = 5
         st["usage"]["discussion_calls_attempted"] = 4
         st["usage"]["no_progress_streak"] = 2
+        st["usage"]["host_test_seconds"] = 60.0
         st["usage"]["participants"]["claude"]["tokens"]["unmeasured_calls"] = 1
         st["usage"]["participants"]["claude"]["tokens"]["input_tokens"] = 1200
         pf_bad = check_preflight_budgets(st, "claude", "discuss", now_ts=1200.0)

@@ -78,13 +78,21 @@ from .engine_state import (
 )
 from .engine_step import (  # noqa: F401  (re-export)
     _active_call_is_stale,
+    _active_workflow_blocks,
+    _available_independent_reviewer,
     _awaiting_implementation_approval,
     _build_closing_recommendation,
     _closing_commands,
     _decision_suggested_command,
     _discussion_convergence,
+    _failed_test_seq,
+    _halt_action,
+    _implementation_scope_required,
+    _passing_test_on_snapshot,
+    _pending_host_tool_turn,
     _pending_user_directive,
     _read_consistent_view,
+    _review_followup,
     _step_sub_cli_turn,
     _suggest_command,
     _unresolved_questions,
@@ -162,9 +170,8 @@ from .usage import (
     check_preflight_budgets,
     get_participant_total_tokens,
     init_usage_state,
-    pause_clock,
+    mark_pause_boundary,
     record_call_usage,
-    resume_clock,
 )
 
 
@@ -393,7 +400,7 @@ def _apply_review_cycle_outcome(state: dict[str, Any]) -> dict[str, Any]:
         rev["rework_pending"] = False
         return agg
     rev["approved_snapshot_id"] = None
-    if agg["closed"] and agg["verdict"] == "REQUEST_CHANGES":
+    if state["mode"] == "full" and agg["closed"] and agg["verdict"] == "REQUEST_CHANGES":
         key = cycle_key(agg["decision_recorded_seq"], agg["snapshot_id"], agg["review_cycle"])
         counted = rev.setdefault("revision_counted_keys", [])
         if key not in counted:
@@ -405,7 +412,7 @@ def _apply_review_cycle_outcome(state: dict[str, Any]) -> dict[str, Any]:
                 state["halt_reason"] = (
                     f"MAX_REVISIONS_EXCEEDED ({state['usage']['revisions_used']}/{state['limits']['max_revisions']})"
                 )
-                pause_clock(state)
+                mark_pause_boundary(state)
             else:
                 rev["rework_pending"] = True
     elif agg["closed"] and agg["verdict"] == "REDESIGN":
@@ -667,7 +674,6 @@ def init_session(
         initial_phase = "review" if eff_mode == "review" else "discuss"
         now_iso = utc_now()
         usage = init_usage_state(configured)
-        usage["clock_running_since"] = unix_now()
 
         config_snapshot = {
             "files": resolved_cfg["files"],
@@ -991,7 +997,6 @@ def _apply_speech_act_effects(
         if meta["resumed"] and state["status"] == "paused":
             state["status"] = "active"
             state["halt_reason"] = None
-            resume_clock(state)
         state["effects_applied_seq"] = seq
         return
     if etype == "DEGRADE" and meta.get("degraded_participant") in state["participants"]:
@@ -1048,8 +1053,19 @@ def _apply_speech_act_effects(
                     item for item in state["queue"]
                     if not (item.get("kind") == "USER_DIRECTIVE" and item.get("ref_seq") == entry["reply_to"])
                 ]
-            _pop_queue_for_speaker(state, MODERATOR_SPEAKER)
-            _pop_queue_for_speaker(state, HOST_SPEAKER)
+            if state["phase"] in ("implement", "review"):
+                reply_to = entry.get("reply_to")
+                state["queue"] = [
+                    item for item in state["queue"]
+                    if not (
+                        item.get("kind") == "REQUEST_TOOL"
+                        and item.get("speaker") == HOST_SPEAKER
+                        and reply_to is not None and item.get("ref_seq") == reply_to
+                    )
+                ]
+            else:
+                _pop_queue_for_speaker(state, MODERATOR_SPEAKER)
+                _pop_queue_for_speaker(state, HOST_SPEAKER)
 
     # Structured idempotent knowledge updates + derived knowledge.md rendering
     k_updates = entry.get("knowledge_updates") or []
@@ -1177,6 +1193,7 @@ def _apply_speech_act_effects(
             if reviewers_source is not None:
                 state["reviewers_source"] = reviewers_source
         state["implementation"]["allowed_paths"] = list(dec.get("allowed_paths") or [])
+        state["implementation"].pop("test_rework_seq", None)
         _write_decision_md(session_id, dec_record, seq)
 
     # Embedded review record (idempotent against replay!); history is the single source of truth.
@@ -1612,6 +1629,11 @@ def run_test_command(
             release_process_job(proc)
 
         elapsed = round(time.monotonic() - started, 3)
+        usage = state["usage"]
+        usage["host_test_seconds"] = round(float(usage.get("host_test_seconds", 0.0)) + elapsed, 3)
+        # Commit the elapsed work before snapshot and result processing can fail.
+        _save_state(session_id, state)
+
         after_snap = capture_git_snapshot(active_root)
         mutated_tree = before_snap["snapshot_id"] != after_snap["snapshot_id"]
 
@@ -1659,6 +1681,7 @@ def run_test_command(
                 "effects": False,
             },
         )
+        test_rec["recorded_seq"] = committed["seq"]
         state["last_seq"] = committed["seq"]
         state["effects_applied_seq"] = max(int(state.get("effects_applied_seq", 0)), committed["seq"])
         _save_state(session_id, state)
@@ -1750,7 +1773,7 @@ def record_review(
             if "SNAPSHOT_MISMATCH" in str(exc):
                 state["status"] = "paused"
                 state["halt_reason"] = str(exc)
-                pause_clock(state)
+                mark_pause_boundary(state)
                 _save_state(session_id, state)
             raise
 
@@ -1809,6 +1832,15 @@ def _transition_phase_locked(
     active_root = work_root(state)
     if effective_approval_mode(state) == "auto" and (allow_dirty or allow_drift_override) and not user_approved:
         raise RuntimeError("USER_APPROVAL_REQUIRED: confirm dirty checkout or drift overrides explicitly")
+    if allow_drift_override:
+        if not user_approved or approval_ref is None:
+            raise RuntimeError("USER_APPROVAL_REQUIRED: drift overrides require --user-approved and a USER_INPUT --approval-ref")
+        approval_boundary = max(
+            current_decision_seq(state),
+            int(state.get("last_pause_seq") or 0),
+            int((state.get("implementation") or {}).get("impl_approval_seq") or 0),
+        )
+        _validate_approval_ref(session_id, approval_ref, min_seq=approval_boundary + 1)
 
     if state.get("active_call"):
         ac = state["active_call"]
@@ -1819,6 +1851,8 @@ def _transition_phase_locked(
         raise RuntimeError("RECOVERY_REQUIRED: stale active_call exists; run recover first")
 
     active_blocks = [b for b in state.get("blocks", []) if not b.get("resolved")]
+    completed_verdict = None
+    test_rework_seq = None
 
     if new_phase == "implement":
         if state["mode"] in ("discuss", "plan", "review"):
@@ -1826,9 +1860,9 @@ def _transition_phase_locked(
         dec = state.get("decision")
         if not dec:
             raise RuntimeError("DECISION_REQUIRED: record a moderator DECISION before entering implement phase")
-        if active_blocks and not user_approved:
+        if active_blocks:
             raise RuntimeError(
-                f"UNRESOLVED_BLOCK: resolve BLOCK #{active_blocks[0]['seq']} (or pass --user-approved) before implementation"
+                f"UNRESOLVED_BLOCK: resolve BLOCK #{active_blocks[0]['seq']} with roundtable unblock before implementation"
             )
         impl = state.get("implementer")
         if not impl:
@@ -1846,14 +1880,13 @@ def _transition_phase_locked(
         dec_seq = current_decision_seq(state)
         impl_meta = state["implementation"]
         already_approved_for_dec = implementation_decision_approved(state)
+        decision_paths = list(dec.get("allowed_paths") or [])
+        if _implementation_scope_required(state):
+            scope_error = "AUTO_SCOPE_REQUIRED" if automatic else "SCOPE_REQUIRED"
+            raise RuntimeError(f"{scope_error}: the decision must name restricted allowed_paths")
+        if not _available_independent_reviewer(state):
+            raise RuntimeError("INDEPENDENT_REVIEW_MISSING: implementation needs an available independent reviewer")
         if automatic:
-            decision_paths = list(dec.get("allowed_paths") or [])
-            if not decision_paths or set(validate_allowed_paths(decision_paths)) & {".", "*"}:
-                raise RuntimeError("AUTO_SCOPE_REQUIRED: the decision must name restricted allowed_paths")
-            if not usable_revs or not any(
-                not state["participants"][reviewer].get("needs_recovery") for reviewer in usable_revs
-            ):
-                raise RuntimeError("INDEPENDENT_REVIEW_MISSING: automatic implementation needs an available independent reviewer")
             if state["participants"][impl].get("needs_recovery"):
                 raise RuntimeError("IMPLEMENTER_NEEDS_RECOVERY: replace or recover the implementer session first")
             previous_scope = impl_meta.get("approved_allowed_paths") or []
@@ -1881,13 +1914,17 @@ def _transition_phase_locked(
                     f"MAX_REVISIONS_EXCEEDED ({state['usage']['revisions_used']}/{state['limits']['max_revisions']})"
                 )
             if not rev_state.get("rework_pending"):
+                cycle = aggregate_review_cycle(state)
+                if cycle["closed"] and cycle["verdict"] == "APPROVE":
+                    test_rework_seq = _failed_test_seq(state, cycle["snapshot_id"])
                 if state["usage"]["revisions_used"] >= state["limits"]["max_revisions"]:
                     raise RuntimeError(
                         f"MAX_REVISIONS_EXCEEDED ({state['usage']['revisions_used']}/{state['limits']['max_revisions']}; final rework pass already consumed)"
                     )
-                raise RuntimeError(
-                    "REWORK_NOT_AUTHORIZED: re-entering implement after review requires an unconsumed REQUEST_CHANGES verdict"
-                )
+                if test_rework_seq is None:
+                    raise RuntimeError(
+                        "REWORK_NOT_AUTHORIZED: re-entering implement after review requires an unconsumed REQUEST_CHANGES verdict or a fresh failed host TEST_RESULT"
+                    )
 
         # Enforce cross-session single writer lock on the active checkout (A05)
         acquire_worktree_write_lock(active_root, session_id, impl)
@@ -1900,12 +1937,12 @@ def _transition_phase_locked(
                     drift = detect_drift(read_json(baseline_path(session_id)), snap)
                     if drift["drifted"]:
                         raise RuntimeError("EXTERNAL_DRIFT_DETECTED: " + "; ".join(drift["reasons"]))
-                if impl_meta.get("pre_impl_snapshot") is not None:
-                    violations = check_allowed_paths(
-                        scope_changed_files(impl_meta["pre_impl_snapshot"], snap), decision_paths,
-                    )
-                    if violations:
-                        raise RuntimeError(f"ALLOWED_PATHS_VIOLATION: {', '.join(violations)}")
+            if impl_meta.get("pre_impl_snapshot") is not None:
+                violations = check_allowed_paths(
+                    scope_changed_files(impl_meta["pre_impl_snapshot"], snap), decision_paths,
+                )
+                if violations:
+                    raise RuntimeError(f"ALLOWED_PATHS_VIOLATION: {', '.join(violations)}")
             if state["implementation"].get("pre_impl_snapshot") is None:
                 if is_working_tree_dirty(snap) and not allow_dirty:
                     dirty_count = len(snap.get("files") or {})
@@ -1922,7 +1959,7 @@ def _transition_phase_locked(
                 if drift["drifted"] and not allow_drift_override:
                     state["status"] = "paused"
                     state["halt_reason"] = "EXTERNAL_DRIFT_DETECTED: " + "; ".join(drift["reasons"])
-                    pause_clock(state)
+                    mark_pause_boundary(state)
                     _save_state(session_id, state)
                     raise RuntimeError(state["halt_reason"])
         except BaseException:
@@ -1969,12 +2006,15 @@ def _transition_phase_locked(
 
         if rev_state.get("rework_pending"):
             state["review"]["rework_pending"] = False
+        if test_rework_seq is not None:
+            state["usage"]["revisions_used"] += 1
+            impl_meta["last_test_rework_seq"] = test_rework_seq
+            impl_meta["test_rework_seq"] = test_rework_seq
         state["implementation"]["pass_active"] = True
         state["implementation"]["last_known_snapshot"] = snap
         state["writer"] = impl
         state["status"] = "active"
         state["halt_reason"] = None
-        resume_clock(state)
 
     elif new_phase == "review":
         snap = capture_git_snapshot(active_root)
@@ -1985,7 +2025,7 @@ def _transition_phase_locked(
                 if drift["drifted"]:
                     state["status"] = "paused"
                     state["halt_reason"] = "EXTERNAL_DRIFT_DETECTED: " + "; ".join(drift["reasons"])
-                    pause_clock(state)
+                    mark_pause_boundary(state)
                     _save_state(session_id, state)
                     raise RuntimeError(state["halt_reason"])
         # Review cycle boundary: a completed implement pass (or the first entry for this decision)
@@ -2002,7 +2042,7 @@ def _transition_phase_locked(
                 )
         pre_impl = state["implementation"].get("pre_impl_snapshot")
         allowed = (state.get("implementation") or {}).get("allowed_paths") or []
-        if pre_impl and allowed and not allow_drift_override:
+        if pre_impl and allowed:
             violations = check_allowed_paths(scope_changed_files(pre_impl, snap), allowed)
             if violations:
                 if state.get("writer"):
@@ -2012,7 +2052,7 @@ def _transition_phase_locked(
                 state["halt_reason"] = (
                     f"ALLOWED_PATHS_VIOLATION: implementation modified out-of-scope file(s): {', '.join(violations)}"
                 )
-                pause_clock(state)
+                mark_pause_boundary(state)
                 _save_state(session_id, state)
                 raise RuntimeError(state["halt_reason"])
 
@@ -2021,6 +2061,7 @@ def _transition_phase_locked(
             release_worktree_write_lock(active_root, session_id)
             state["writer"] = None
         state["implementation"]["pass_active"] = False
+        state["implementation"].pop("test_rework_seq", None)
         state["implementation"]["last_known_snapshot"] = snap
         if open_new_cycle:
             _open_review_cycle(state, snap["snapshot_id"])
@@ -2031,7 +2072,6 @@ def _transition_phase_locked(
             diff_info = compute_meeting_diff(session_id, active_root, pre_impl, snap)
             _write_implementation_report_md(session_id, state, diff_info)
         state["status"] = "active"
-        resume_clock(state)
 
     elif new_phase == "complete":
         if state.get("writer"):
@@ -2078,67 +2118,74 @@ def _transition_phase_locked(
                     f"expected designated reviewer(s) {', '.join(assigned_revs)!r}"
                 )
             negatives = {r: v["verdict"] for r, v in agg["verdicts"].items() if v["verdict"] != "APPROVE"}
-            if negatives:
+            if state["mode"] == "full" and negatives:
                 raise RuntimeError(
                     f"REVIEW_NOT_APPROVED: current review verdict is {agg['verdict']!r} "
                     f"(negative verdicts: {', '.join(f'{k}={v}' for k, v in sorted(negatives.items()))})"
                 )
             missing = [r for r in assigned_revs if r not in agg["verdicts"]]
-            if agg["pending"] or missing or not agg["closed"]:
+            if state["mode"] == "full" and (agg["pending"] or missing or not agg["closed"]):
                 raise RuntimeError(
                     "REVIEW_NOT_APPROVED: unanimous APPROVE required; pending reviewer(s): "
                     f"{', '.join(dict.fromkeys([*agg['pending'], *missing])) or '-'}"
                 )
-            if agg["verdict"] != "APPROVE" or not rev.get("approved_snapshot_id"):
+            review_snapshot_id = agg["snapshot_id"]
+            if not agg["closed"] or not review_snapshot_id or (
+                state["mode"] == "full"
+                and (agg["verdict"] != "APPROVE" or rev.get("approved_snapshot_id") != review_snapshot_id)
+            ):
                 raise RuntimeError(
                     f"REVIEW_NOT_APPROVED: current review verdict is {rev.get('verdict')!r}"
                 )
-            stale = [r for r, v in agg["verdicts"].items() if v.get("snapshot_id") != rev["approved_snapshot_id"]]
+            stale = [r for r, v in agg["verdicts"].items() if v.get("snapshot_id") != review_snapshot_id]
             if stale:
                 raise RuntimeError(
-                    f"REVIEW_NOT_APPROVED: approvals from {', '.join(stale)!r} target a different snapshot"
+                    f"REVIEW_NOT_APPROVED: verdicts from {', '.join(stale)!r} target a different snapshot"
                 )
             cur_snap = capture_git_snapshot(active_root)
             pre_impl = (state.get("implementation") or {}).get("pre_impl_snapshot")
             allowed = (state.get("implementation") or {}).get("allowed_paths") or []
-            if pre_impl and allowed and not allow_drift_override:
+            if pre_impl and allowed:
                 violations = check_allowed_paths(scope_changed_files(pre_impl, cur_snap), allowed)
                 if violations:
                     state["status"] = "paused"
                     state["halt_reason"] = (
                         f"ALLOWED_PATHS_VIOLATION: out-of-scope file(s) present at completion: {', '.join(violations)}"
                     )
-                    pause_clock(state)
+                    mark_pause_boundary(state)
                     _save_state(session_id, state)
                     raise RuntimeError(state["halt_reason"])
-            if cur_snap["snapshot_id"] != rev["approved_snapshot_id"]:
+            if cur_snap["snapshot_id"] != review_snapshot_id:
                 state["status"] = "paused"
+                action = "review approval" if state["mode"] == "full" else "review"
                 state["halt_reason"] = (
-                    f"POST_REVIEW_DRIFT: worktree changed after review approval "
-                    f"({rev['approved_snapshot_id']} -> {cur_snap['snapshot_id']})"
+                    f"POST_REVIEW_DRIFT: worktree changed after {action} "
+                    f"({review_snapshot_id} -> {cur_snap['snapshot_id']})"
                 )
-                pause_clock(state)
+                mark_pause_boundary(state)
                 _save_state(session_id, state)
                 raise RuntimeError(state["halt_reason"])
 
             last_test = (state.get("implementation") or {}).get("last_test") or {}
-            if state["mode"] == "full" and last_test.get("status") != "pass":
-                raise RuntimeError(
-                    f"TESTS_NOT_PASSED: cannot mark complete with test status={last_test.get('status', 'not_run')!r}"
-                )
-            if state["mode"] == "full" and (not last_test.get("observed") or last_test.get("exit_code") != 0):
-                raise RuntimeError(
-                    "TESTS_NOT_OBSERVED: full-mode completion requires host-executed `roundtable run-test` with exit_code=0"
-                )
-            if state["mode"] == "full" and last_test.get("snapshot_id") != cur_snap["snapshot_id"]:
+            if state["mode"] == "full" and not _passing_test_on_snapshot(last_test, cur_snap["snapshot_id"]):
+                if last_test.get("status") != "pass":
+                    raise RuntimeError(
+                        f"TESTS_NOT_PASSED: cannot mark complete with test status={last_test.get('status', 'not_run')!r}"
+                    )
+                if not last_test.get("observed") or last_test.get("exit_code") != 0:
+                    raise RuntimeError(
+                        "TESTS_NOT_OBSERVED: full-mode completion requires host-executed `roundtable run-test` with exit_code=0"
+                    )
+                if last_test.get("mutated_tree"):
+                    raise RuntimeError("TEST_MUTATED_TREE: completion requires a test that leaves the snapshot unchanged")
                 raise RuntimeError(
                     f"TESTS_STALE: passing test was on snapshot {last_test.get('snapshot_id')}, "
                     f"current snapshot is {cur_snap['snapshot_id']}"
                 )
+            completed_verdict = agg["verdict"]
 
         state["status"] = "completed"
         state["halt_reason"] = None
-        pause_clock(state)
 
     elif new_phase == "paused":
         if state.get("writer"):
@@ -2147,7 +2194,7 @@ def _transition_phase_locked(
         state["status"] = "paused"
         if reason:
             state["halt_reason"] = reason
-        pause_clock(state)
+        mark_pause_boundary(state)
 
     elif new_phase == "aborted":
         if state.get("writer"):
@@ -2155,7 +2202,6 @@ def _transition_phase_locked(
             state["writer"] = None
         state["status"] = "aborted"
         state["halt_reason"] = reason or "Aborted by user"
-        pause_clock(state)
 
     else:
         # discuss / decide
@@ -2163,7 +2209,6 @@ def _transition_phase_locked(
             release_worktree_write_lock(active_root, session_id)
             state["writer"] = None
         state["status"] = "active"
-        resume_clock(state)
 
     rounds = blind_discussion_state(state)
     if rounds is not None and new_phase not in ("discuss", "paused"):
@@ -2177,7 +2222,7 @@ def _transition_phase_locked(
             "type": "PHASE_CHANGE",
             "summary": f"Phase change: {old_phase} -> {new_phase}",
             "content": reason or f"Phase changed from {old_phase} to {new_phase}",
-            "evidence": [],
+            "evidence": [f"#{test_rework_seq}"] if test_rework_seq is not None else [],
             **({"meta": automatic_metadata(state)} if automatic else {}),
             "effects": False,
         },
@@ -2193,6 +2238,7 @@ def _transition_phase_locked(
         "writer": state.get("writer"),
         "work_root": work_root(state),
         "entry": committed,
+        **({"verdict": completed_verdict} if completed_verdict is not None else {}),
     }
 
 
@@ -2356,10 +2402,18 @@ def recover_session(session_id: str) -> dict[str, Any]:
                     matched = entry
                     break
 
+            meta = (matched or {}).get("meta") or {}
+            elapsed = meta.get("elapsed_seconds")
+            if elapsed is None and (matched is not None or pid is not None):
+                now = time.time()
+                elapsed = min(
+                    max(0.0, now - float(ac.get("started_epoch", now))),
+                    state["limits"]["max_call_seconds"],
+                )
+
             if matched is not None:
                 # Crash happened AFTER transcript append, BEFORE state save!
                 p_state = state["participants"][participant]
-                meta = matched.get("meta") or {}
                 if meta.get("native_session_id"):
                     p_state["native_session_id"] = meta["native_session_id"]
                     p_state["needs_recovery"] = False
@@ -2370,7 +2424,7 @@ def recover_session(session_id: str) -> dict[str, Any]:
                     invocation_id=inv_id,
                     participant=participant,
                     succeeded=True,
-                    elapsed_seconds=float(meta.get("elapsed_seconds", 0.0)),
+                    elapsed_seconds=float(elapsed),
                     prompt_bytes=int(ac.get("prompt_bytes", 0)),
                     token_report=meta.get("token_report"),
                     native_session_id=p_state.get("native_session_id"),
@@ -2383,13 +2437,12 @@ def recover_session(session_id: str) -> dict[str, Any]:
                     _refund_reserved_attempt(state, ac)
                     note = "Spawn was unconfirmed. Refunded the reservation and preserved the cursor."
                 else:
-                    elapsed = max(0.0, time.time() - float(ac.get("started_epoch", time.time())))
                     record_call_usage(
                         state,
                         invocation_id=inv_id,
                         participant=participant,
                         succeeded=False,
-                        elapsed_seconds=elapsed,
+                        elapsed_seconds=float(elapsed),
                         prompt_bytes=int(ac.get("prompt_bytes", 0)),
                         token_report=None,
                     )
@@ -2418,7 +2471,7 @@ def recover_session(session_id: str) -> dict[str, Any]:
                             f"PARTIAL_WRITE_RECOVERY_REQUIRED: interrupted write call {inv_id} altered worktree "
                             f"({pre_snap_id} -> {cur_snap['snapshot_id']}); inspect diff before resuming writes"
                         )
-                        pause_clock(state)
+                        mark_pause_boundary(state)
                         actions.append("Detected partial write after crash; paused writes for user inspection")
 
             state["active_call"] = None
@@ -2486,9 +2539,6 @@ def resume_session(
         if state["status"] == "paused" and (not halt or availability_halt):
             state["status"] = "active"
             state["halt_reason"] = None
-            resume_clock(state)
-        elif state["status"] == "active":
-            resume_clock(state)
 
         _save_state(session_id, state)
         transcript = read_transcript(session_id)
@@ -2585,10 +2635,20 @@ def override_limit(
         }
         state.setdefault("limit_overrides", []).append(rec)
         halt = state.get("halt_reason") or ""
-        if state.get("status") == "paused" and halt and not halt.startswith("SESSION_STATE_TAMPERED"):
+        revision_hold = halt.startswith("MAX_REVISIONS_EXCEEDED")
+        resume_rework = (
+            revision_hold and limit_name == "max_revisions" and new_value >= state["usage"]["revisions_used"]
+        )
+        if resume_rework and state["mode"] == "full" and state["phase"] == "review":
+            cycle = aggregate_review_cycle(state)
+            if cycle["closed"] and cycle["verdict"] == "REQUEST_CHANGES":
+                state["review"]["rework_pending"] = True
+        if (
+            state.get("status") == "paused" and halt and not halt.startswith("SESSION_STATE_TAMPERED")
+            and (not revision_hold or resume_rework)
+        ):
             state["status"] = "active"
             state["halt_reason"] = None
-            resume_clock(state)
         committed = append_transcript_entry(
             session_id,
             {
@@ -2684,7 +2744,7 @@ def snapshot_action(session_id: str, kind: str = "check") -> dict[str, Any]:
                 state["halt_reason"] = (
                     f"ALLOWED_PATHS_VIOLATION: host implementation modified out-of-scope file(s): {', '.join(violations)}"
                 )
-                pause_clock(state)
+                mark_pause_boundary(state)
                 _save_state(session_id, state)
                 raise RuntimeError(state["halt_reason"])
             state["implementation"]["last_known_snapshot"] = snap
@@ -2721,7 +2781,7 @@ def snapshot_action(session_id: str, kind: str = "check") -> dict[str, Any]:
                 state["halt_reason"] = (
                     f"ALLOWED_PATHS_VIOLATION: cannot publish review target with out-of-scope file(s): {', '.join(violations)}"
                 )
-                pause_clock(state)
+                mark_pause_boundary(state)
                 _save_state(session_id, state)
                 raise RuntimeError(state["halt_reason"])
             state["implementation"]["last_known_snapshot"] = snap
@@ -3009,7 +3069,7 @@ def invoke_participant(
                     if drift["drifted"]:
                         state["status"] = "paused"
                         state["halt_reason"] = "EXTERNAL_DRIFT_DETECTED: " + "; ".join(drift["reasons"])
-                        pause_clock(state)
+                        mark_pause_boundary(state)
                         _save_state(session_id, state)
                         raise RuntimeError(state["halt_reason"])
 
@@ -3020,7 +3080,7 @@ def invoke_participant(
                 reason = "; ".join(preflight["reasons"])
                 state["status"] = "paused"
                 state["halt_reason"] = reason
-                pause_clock(state)
+                mark_pause_boundary(state)
                 _save_state(session_id, state)
                 return {
                     "ok": False,
@@ -3143,6 +3203,7 @@ def invoke_participant(
                 # Optional activity must not fail or prolong the underlying turn.
                 return
 
+        call_started = time.monotonic()
         try:
             result = run_sub_cli(
                 participant=participant,
@@ -3157,6 +3218,7 @@ def invoke_participant(
                 on_event=_record_activity,
             )
         except BaseException:
+            elapsed = time.monotonic() - call_started
             # Clean up active_call and lock PID ONLY if we still own inv_id!
             with session_lock(session_id):
                 st_cleanup = _load_state(session_id)
@@ -3169,7 +3231,7 @@ def invoke_participant(
                             invocation_id=inv_id,
                             participant=participant,
                             succeeded=False,
-                            elapsed_seconds=0.0,
+                            elapsed_seconds=elapsed,
                             prompt_bytes=prompt_pkg["prompt_bytes"],
                             token_report=None,
                             native_session_id=native_sid,
@@ -3215,7 +3277,7 @@ def invoke_participant(
                     trusted["active_call"] = None
                     trusted["status"] = "paused"
                     trusted["halt_reason"] = "SESSION_STATE_TAMPERED: " + "; ".join(tamper_reasons)
-                    pause_clock(trusted)
+                    mark_pause_boundary(trusted)
                     write_diagnostic_log(
                         session_id,
                         f"session-tampered-{participant}",
@@ -3303,11 +3365,11 @@ def invoke_participant(
                             f"ALLOWED_PATHS_VIOLATION: {participant} modified out-of-scope file(s): {', '.join(path_violations)} "
                             f"(and policy error: {exc})"
                         )
-                        pause_clock(state)
+                        mark_pause_boundary(state)
                     elif "SNAPSHOT_MISMATCH" in str(exc):
                         state["status"] = "paused"
                         state["halt_reason"] = str(exc)
-                        pause_clock(state)
+                        mark_pause_boundary(state)
                     warnings.extend(check_80pct_warnings(state))
                     _save_state(session_id, state)
                     return {
@@ -3386,7 +3448,7 @@ def invoke_participant(
                     state["halt_reason"] = (
                         f"ALLOWED_PATHS_VIOLATION: {participant} modified out-of-scope file(s): {', '.join(path_violations)}"
                     )
-                    pause_clock(state)
+                    mark_pause_boundary(state)
 
                 tb = (state.get("token_budgets") or {}).get(participant)
                 if tb:
@@ -3462,7 +3524,7 @@ def invoke_participant(
             elif err_type in ("AUTH_EXPIRED", "QUOTA_EXCEEDED", "CLI_UNAVAILABLE"):
                 state["status"] = "paused"
                 state["halt_reason"] = f"{err_type} ({participant}): {err_msg}"
-                pause_clock(state)
+                mark_pause_boundary(state)
 
             if mode == "write" and pre_turn_snapshot is not None:
                 cur_snap = capture_git_snapshot(active_root)
@@ -3477,7 +3539,7 @@ def invoke_participant(
                         f"PARTIAL_WRITE_AFTER_FAILURE: {participant} failed ({err_type}) after modifying worktree "
                         f"({pre_turn_snapshot['snapshot_id']} -> {cur_snap['snapshot_id']}){viol_suffix}; inspect diff before resuming"
                     )
-                    pause_clock(state)
+                    mark_pause_boundary(state)
 
             _save_state(session_id, state)
             can_degrade = (
@@ -3565,7 +3627,6 @@ def _apply_degrade(session_id: str, state: dict[str, Any], participant: str) -> 
     if state.get("status") == "paused" and halt_str.startswith(safe_degrade_prefixes):
         state["status"] = "active"
         state["halt_reason"] = None
-        resume_clock(state)
 
 
 def degrade_participant(
@@ -3694,22 +3755,9 @@ def _apply_automatic_limits(
 
 
 def _automatic_review_transition(state: dict[str, Any]) -> tuple[str, str] | None:
-    cycle = aggregate_review_cycle(state)
-    if not cycle["closed"]:
-        return None
-    if cycle["verdict"] == "APPROVE":
-        last_test = state["implementation"]["last_test"] or {}
-        if state["mode"] != "full" or (
-            last_test.get("status") == "pass" and last_test.get("observed")
-            and last_test.get("exit_code") == 0
-            and last_test.get("snapshot_id") == state["review"]["approved_snapshot_id"]
-        ):
-            return "complete", "Complete after review and any required host test"
-    elif state["mode"] == "full":
-        if cycle["verdict"] == "REDESIGN":
-            return "discuss", "Reopen discussion for the requested redesign"
-        if state["review"]["rework_pending"]:
-            return "implement", "Address the current review cycle's requested changes"
+    followup = _review_followup(state, aggregate_review_cycle(state))
+    if followup and followup[0] in ("complete", "implement", "discuss"):
+        return followup
     return None
 
 
@@ -3721,7 +3769,7 @@ def _advance_automatic_gate(session_id: str) -> dict[str, Any] | None:
         if (
             effective_approval_mode(state) != "auto" or state.get("active_call")
             or state["status"] not in ("active", "paused")
-            or any(not block.get("resolved") for block in state["blocks"])
+            or _active_workflow_blocks(state)
         ):
             return None
         transcript = read_transcript(session_id)
@@ -3729,6 +3777,13 @@ def _advance_automatic_gate(session_id: str) -> dict[str, Any] | None:
             raise RuntimeError("RECOVERY_REQUIRED: reconcile the transcript before automatic actions")
         if pending_auto_input(state, transcript) is not None or _pending_user_directive(state, active_participants(state)):
             return None
+        if state["phase"] in ("implement", "review") and _pending_host_tool_turn(state):
+            return None
+        if state["status"] == "active" and state["mode"] == "review" and state["phase"] == "review":
+            transition = _automatic_review_transition(state)
+            if transition and not _unresolved_questions(state, transcript):
+                result = _transition_phase_locked(session_id, state, *transition, automatic=True)
+                return {"action": "phase", **result}
 
         now_ts = time.time()
         increases, ceiling_reason = automatic_limit_plan(state, now_ts)
@@ -3759,10 +3814,11 @@ def _advance_automatic_gate(session_id: str) -> dict[str, Any] | None:
         meeting_mode = state["mode"]
         next_phase = None
         reason = ""
-        if _awaiting_implementation_approval(state):
+        # Validate scope and reviewers in the transition so explicit auto steps still return the gate error.
+        if _awaiting_implementation_approval(state, check_scope_and_reviewer=False):
             next_phase = "implement"
             reason = "Enter implementation for the current decision"
-        elif phase == "review":
+        elif phase == "review" and meeting_mode == "full":
             transition = _automatic_review_transition(state)
             if transition:
                 next_phase, reason = transition
@@ -3791,12 +3847,13 @@ def step_session(
     executed_turn = _step_sub_cli_turn(st) if execute and automatic_action is None else None
     invocation_res = None
     if executed_turn:
+        scheduled_task = st["next_turn"].get("task")
         invocation_res = invoke_participant(
             session_id=session_id,
             participant=executed_turn["speaker"],
             role=executed_turn["role"],
             mode=executed_turn["mode"],
-            task=task,
+            task="\n".join(text for text in (scheduled_task, task) if text),
         )
         st = get_status(session_id)
 
@@ -3818,6 +3875,7 @@ def step_session(
         "invocation": invocation_res,
         "closing_recommendation": closing,
         "status_summary": st["formatted"],
+        **({"halt_action": st["halt_action"]} if "halt_action" in st else {}),
     }
 
 
@@ -3827,6 +3885,13 @@ def get_status(session_id: str) -> dict[str, Any]:
     transcript = read_transcript(session_id, ignore_corrupt_tail=True)
     nxt = compute_next_turn(state, transcript)
     status = build_readonly_status(session_id, next_turn_info=nxt, state=state, transcript=transcript)
+    if (
+        state["mode"] == "discuss" and not state.get("recipe") and nxt.get("role") == "moderator"
+        and 0 < int(state.get("summary_watermark_seq", 0)) >= state["last_seq"]
+        and (not transcript or transcript[-1]["seq"] == state["last_seq"])
+        and not status["active_blocks"] and not _unresolved_questions(state, transcript)
+    ):
+        nxt["discussion_summary_current"] = True
     status["target_snapshot_id"] = (state.get("review") or {}).get("target_snapshot_id")
     status["reviewers"] = state_reviewers(state)
     if review_cycle_is_current(state):
@@ -3844,9 +3909,10 @@ def get_status(session_id: str) -> dict[str, Any]:
     status["approval_mode_source"] = (state.get("approval") or {}).get("source", "default")
     if (
         status["approval_mode"] == "auto" and state["status"] in ("active", "paused")
-        and not state.get("active_call") and not status["active_blocks"]
+        and not state.get("active_call") and not _active_workflow_blocks(state)
         and pending_auto_input(state, transcript) is None
         and _pending_user_directive(state, active_participants(state)) is None
+        and not (state["phase"] in ("implement", "review") and _pending_host_tool_turn(state))
     ):
         increases, _ = automatic_limit_plan(state, time.time())
         status["automatic_budget"] = bool(increases)
@@ -3854,7 +3920,16 @@ def get_status(session_id: str) -> dict[str, Any]:
             transition = _automatic_review_transition(state)
             if transition:
                 nxt["automatic_phase"] = transition[0]
+    if state["status"] == "paused":
+        status["halt_action"] = _halt_action(
+            session_id, state.get("halt_reason"), automatic_budget=status.get("automatic_budget", False),
+        )
     status["awaiting_user_approval"] = bool(nxt.get("awaiting_user_approval")) or (
-        status["approval_mode"] == "manual" and _awaiting_implementation_approval(state)
+        status["approval_mode"] == "manual"
+        and not (state["phase"] == "implement" and _pending_host_tool_turn(state))
+        and (
+            _awaiting_implementation_approval(state)
+            or (nxt.get("review_action") == "implement" and not implementation_decision_approved(state))
+        )
     )
     return status

@@ -16,7 +16,7 @@ from roundtable_rt import config, engine
 from roundtable_rt.approval_mode import automatic_limit_plan, pending_auto_input
 from roundtable_rt.cli import main as cli_main
 from roundtable_rt.config import render_config_template, validate_config_dict
-from roundtable_rt.constants import AUTO_AUTHORIZATION_SOURCE, DEFAULT_LIMITS
+from roundtable_rt.constants import AUTO_AUTHORIZATION_SOURCE, DEFAULT_LIMITS, STATE_SCHEMA_VERSION
 from roundtable_rt.engine import (
     degrade_participant,
     get_status,
@@ -86,13 +86,13 @@ class ApprovalPolicyUnitTests(unittest.TestCase):
             "phase": "discuss", "status": "active", "approval": {"initial_limits": initial},
             "limits": {**initial, "max_no_progress": 3},
             "usage": {"total_calls_attempted": 5, "discussion_calls_attempted": 6,
-                      "active_seconds_accumulated": 40.0, "no_progress_streak": 0},
+                      "host_test_seconds": 40.0, "no_progress_streak": 0},
         }
         updates, hold = automatic_limit_plan(state, 1)
         self.assertIsNone(hold)
         self.assertEqual(updates, {"max_total_calls": 8, "max_total_seconds": 60, "max_discussion_calls": 9})
         state["limits"].update(updates)
-        state["usage"].update(total_calls_attempted=8, active_seconds_accumulated=79.5)
+        state["usage"].update(total_calls_attempted=8, host_test_seconds=79.5)
         self.assertEqual(
             automatic_limit_plan(state, 1),
             ({"max_total_calls": 10, "max_total_seconds": 80}, None),
@@ -127,6 +127,7 @@ class AutomaticGateUnitTests(unittest.TestCase):
         self.entries = [{"seq": 1, "type": "USER_INPUT", "speaker": "user"}, {"seq": 2, "type": "DECISION"}]
         self.state = {
             "id": self.sid, "repo_root": ".", "mode": "full", "phase": "discuss", "status": "active",
+            "schema_version": STATE_SCHEMA_VERSION, "title": "Test gates",
             "last_seq": 2, "blocks": [], "queue": [], "active_call": None, "limit_overrides": [],
             "participants": {name: {} for name in participants}, "configured_participants": participants,
             "implementer": "codex", "reviewers": ["claude"],
@@ -137,11 +138,13 @@ class AutomaticGateUnitTests(unittest.TestCase):
         }
         instrument = ExitStack()
         self.addCleanup(instrument.close)
+        instrument.enter_context(mock.patch("roundtable_rt.usage.assert_safe_runtime_location"))
+        instrument.enter_context(mock.patch("roundtable_rt.usage.read_recent_live_events", return_value=[]))
         for name, replacement in {
             "_load_state": mock.Mock(return_value=self.state),
             "_save_state": mock.Mock(),
             "session_lock": lambda _: nullcontext(),
-            "read_transcript": lambda _: self.entries,
+            "read_transcript": lambda _, **kwargs: self.entries,
             "baseline_path": mock.Mock(),
             "read_json": mock.Mock(return_value=self.snapshot),
             "capture_git_snapshot": mock.Mock(return_value=self.snapshot),
@@ -161,6 +164,262 @@ class AutomaticGateUnitTests(unittest.TestCase):
         committed = {**entry, "seq": self.entries[-1]["seq"] + 1, "ts": "test-time"}
         self.entries.append(committed)
         return committed
+
+    def emit(self, entry_type, speaker, role, **fields):
+        entry = self.append(self.sid, {
+            "type": entry_type, "speaker": speaker, "role": role,
+            "summary": entry_type, "content": entry_type, **fields,
+        })
+        self.state["last_seq"] = entry["seq"]
+        engine._apply_speech_act_effects(self.sid, self.state, entry)
+        return entry["seq"]
+
+    def test_manual_scope_reviewer_and_explicit_block_release(self):
+        self.state["approval"]["mode"] = "manual"
+        for paths in ([], ["."], ["*"]):
+            with self.subTest(paths=paths):
+                self.state["decision"]["allowed_paths"] = paths
+                self.assertFalse(get_status(self.sid)["awaiting_user_approval"])
+                with self.assertRaisesRegex(RuntimeError, r"^SCOPE_REQUIRED:"):
+                    transition_phase(self.sid, "implement", user_approved=True)
+
+        self.state["decision"]["allowed_paths"] = ["src"]
+        self.state["participants"]["claude"]["needs_recovery"] = True
+        self.assertFalse(get_status(self.sid)["awaiting_user_approval"])
+        with self.assertRaisesRegex(RuntimeError, "INDEPENDENT_REVIEW_MISSING"):
+            transition_phase(self.sid, "implement", user_approved=True)
+        self.state["participants"]["claude"]["needs_recovery"] = False
+        block = self.emit("BLOCK", "claude", "participant", block_reason="Hold", unblock_condition="Resolve")
+        approval_ref = self.emit("USER_INPUT", "user", "user")
+        with self.assertRaisesRegex(RuntimeError, "UNRESOLVED_BLOCK"):
+            transition_phase(self.sid, "implement", user_approved=True, approval_ref=approval_ref)
+        self.assertFalse(get_status(self.sid)["awaiting_user_approval"])
+        self.assertEqual(engine.unblock_issue(self.sid, block, "user", "Release")["entry"]["speaker"], "user")
+        self.assertTrue(get_status(self.sid)["awaiting_user_approval"])
+        self.assertEqual(
+            transition_phase(self.sid, "implement", user_approved=True, approval_ref=approval_ref)["new_phase"],
+            "implement",
+        )
+
+    def test_auto_preserves_scope_and_reviewer_errors_without_suggesting_a_transition(self):
+        self.state["decision"]["allowed_paths"] = []
+        self.assertNotIn("phase", step_session(self.sid)["suggested_command"])
+        with self.assertRaisesRegex(RuntimeError, "AUTO_SCOPE_REQUIRED"):
+            step_session(self.sid, execute=True)
+        self.state["decision"]["allowed_paths"] = ["src"]
+        self.state["reviewers"] = []
+        with self.assertRaisesRegex(RuntimeError, "INDEPENDENT_REVIEW_MISSING"):
+            step_session(self.sid, execute=True)
+
+    def test_plain_discuss_closes_after_current_summary_and_resolved_question(self):
+        self.state.update(mode="discuss", decision=None)
+        self.state["approval"]["mode"] = "manual"
+        self.state["usage"]["discussion_calls_attempted"] = self.state["limits"]["max_discussion_calls"]
+        summary = f"roundtable summary {self.sid}"
+        self.assertTrue(step_session(self.sid)["suggested_command"].startswith(summary))
+        self.state["summary_watermark_seq"] = self.state["last_seq"]
+        self.assertIn(" complete ", step_session(self.sid)["suggested_command"])
+
+        question = self.emit("QUESTION", "claude", "participant", target="user")
+        self.state["summary_watermark_seq"] = question
+        self.assertTrue(step_session(self.sid)["suggested_command"].startswith(summary))
+        answer = self.emit("USER_INPUT", "user", "user", reply_to=question)
+        self.assertTrue(step_session(self.sid)["suggested_command"].startswith(summary))
+        self.state["summary_watermark_seq"] = answer
+        self.assertIn(" complete ", step_session(self.sid)["suggested_command"])
+
+    def test_standalone_review_closes_after_all_verdicts_and_preserves_snapshot_guard(self):
+        self.state.update(mode="review", decision=None, implementer=None, reviewers=["claude", "codex"])
+        self.state["approval"]["mode"] = "manual"
+        transition_phase(self.sid, "review")
+        snapshot_id = self.snapshot["snapshot_id"]
+        record_review(self.sid, "claude", "REQUEST_CHANGES", snapshot_id, "low", "Fix", "Fix")
+        self.assertEqual(step_session(self.sid)["next_turn"]["next_speaker"], "codex")
+        with self.assertRaisesRegex(RuntimeError, "REVIEW_NOT_APPROVED"):
+            transition_phase(self.sid, "complete")
+        record_review(self.sid, "codex", "APPROVE", snapshot_id, "none", "OK", "OK")
+        self.assertIn(" complete ", step_session(self.sid)["suggested_command"])
+        self.assertEqual(self.state["usage"]["revisions_used"], 0)
+        engine.capture_git_snapshot.return_value = {**self.snapshot, "snapshot_id": "changed"}
+        with self.assertRaisesRegex(RuntimeError, "POST_REVIEW_DRIFT"):
+            transition_phase(self.sid, "complete")
+        engine.capture_git_snapshot.return_value = self.snapshot
+        self.assertEqual(transition_phase(self.sid, "complete")["verdict"], "REQUEST_CHANGES")
+
+    def test_standalone_redesign_block_closes_early_in_auto(self):
+        self.state.update(mode="review", decision=None, implementer=None, reviewers=["claude", "codex"])
+        transition_phase(self.sid, "review")
+        self.emit("BLOCK", "claude", "reviewer", review={
+            "verdict": "REDESIGN", "snapshot_id": self.snapshot["snapshot_id"], "severity": "high",
+        })
+        self.state["usage"]["total_calls_attempted"] = self.state["limits"]["max_total_calls"]
+        self.assertEqual(step_session(self.sid)["suggested_command"], f"roundtable step {self.sid} --execute")
+        result = step_session(self.sid, execute=True)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["automatic_action"]["verdict"], "REDESIGN")
+        self.assertEqual(self.state["usage"]["revisions_used"], 0)
+
+    def test_pause_suggestions_distinguish_resume_inspection_and_stop(self):
+        self.state["approval"]["mode"] = "manual"
+        for reason, command, needs_user in (
+            ("CLI_UNAVAILABLE (claude): missing", f"roundtable resume {self.sid}", False),
+            ("QUOTA_EXCEEDED (claude): limit", f"roundtable resume {self.sid}", False),
+            ("PARTIAL_WRITE_AFTER_FAILURE: changed", f"roundtable snapshot {self.sid} --kind check", True),
+            ("PARTIAL_WRITE_RECOVERY_REQUIRED: interrupted", f"roundtable snapshot {self.sid} --kind check", True),
+            ("EXTERNAL_DRIFT_DETECTED: changed", f"roundtable snapshot {self.sid} --kind check", True),
+            ("ALLOWED_PATHS_VIOLATION: unexpected", None, True),
+            ("PARTIAL_WRITE_AFTER_FAILURE: changed; ALLOWED_PATHS_VIOLATION: unexpected", None, True),
+            ("SESSION_STATE_TAMPERED: changed", None, True),
+        ):
+            with self.subTest(reason=reason):
+                self.state.update(status="paused", halt_reason=reason)
+                action = get_status(self.sid)["halt_action"]
+                self.assertEqual(action, {
+                    "code": reason.split()[0].rstrip(":"), "command": command, "needs_user": needs_user,
+                })
+                step = step_session(self.sid)
+                self.assertEqual(step["halt_action"], action)
+                self.assertEqual(step["suggested_command"], f"roundtable status {self.sid}")
+        self.state["halt_reason"] = "MAX_REVISIONS_EXCEEDED (2/2)"
+        self.assertIn("--limit max_revisions", step_session(self.sid)["halt_action"]["command"])
+
+    def test_paused_suggest_command_prioritizes_stale_call_and_automatic_budget(self):
+        self.state.update(status="paused", halt_reason="MAX_TOTAL_CALLS_REACHED (36/36)")
+        self.state["usage"]["total_calls_attempted"] = self.state["limits"]["max_total_calls"]
+        step = step_session(self.sid)
+        self.assertEqual(step["suggested_command"], f"roundtable step {self.sid} --execute")
+        self.assertEqual(step["halt_action"]["command"], f"roundtable step {self.sid} --execute")
+        self.assertFalse(step["halt_action"]["needs_user"])
+        self.state["active_call"] = {"participant": "codex", "pid": None, "host_pid": None}
+        self.assertEqual(step_session(self.sid)["suggested_command"], f"roundtable recover {self.sid}")
+
+    def test_drift_override_requires_user_input_after_the_latest_pause(self):
+        self.state["approval"]["mode"] = "manual"
+        original_approval = self.emit("USER_INPUT", "user", "user")
+        transition_phase(self.sid, "implement", user_approved=True, approval_ref=original_approval)
+        earlier_input = self.emit("USER_INPUT", "user", "user")
+        engine.capture_git_snapshot.return_value = {
+            **self.snapshot, "snapshot_id": "changed",
+            "files": {"src/app.py": {"worktree_sha256": "changed"}},
+        }
+        with self.assertRaisesRegex(RuntimeError, "EXTERNAL_DRIFT_DETECTED"):
+            transition_phase(self.sid, "implement")
+        for ref in (original_approval, earlier_input):
+            with self.subTest(ref=ref), self.assertRaisesRegex(RuntimeError, "STALE_APPROVAL_REF"):
+                transition_phase(
+                    self.sid, "implement", user_approved=True, allow_drift_override=True, approval_ref=ref,
+                )
+        drift_approval = self.emit("USER_INPUT", "user", "user")
+        result = transition_phase(
+            self.sid, "implement", user_approved=True, allow_drift_override=True, approval_ref=drift_approval,
+        )
+        self.assertEqual(result["status"], "active")
+
+    def test_review_scope_distinguishes_dirty_baseline_from_later_drift(self):
+        self.state["approval"]["mode"] = "manual"
+        self.state["implementation"]["allowed_paths"] = ["src"]
+        baseline_file = {"worktree_sha256": "baseline", "xy": "??"}
+        self.snapshot["files"]["user_notes.txt"] = baseline_file
+        self.snapshot["untracked_files"].append("user_notes.txt")
+        transition_phase(self.sid, "implement", user_approved=True, allow_dirty=True)
+        engine.capture_git_snapshot.return_value = {
+            **self.snapshot, "snapshot_id": "changed",
+            "files": {"user_notes.txt": {**baseline_file, "worktree_sha256": "changed"}},
+        }
+        with self.assertRaisesRegex(RuntimeError, r"ALLOWED_PATHS_VIOLATION: .*user_notes\.txt"):
+            transition_phase(self.sid, "review")
+        engine.capture_git_snapshot.return_value = self.snapshot
+        self.assertEqual(transition_phase(self.sid, "review")["new_phase"], "review")
+
+    def test_revision_override_releases_an_unserved_review_rework_pass(self):
+        self.state["limits"]["max_revisions"] = 1
+        self.state["usage"]["revisions_used"] = 1
+        step_session(self.sid, execute=True)
+        transition_phase(self.sid, "review")
+        record_review(self.sid, "claude", "REQUEST_CHANGES", self.snapshot["snapshot_id"], "low", "Fix", "Fix")
+        self.assertEqual(step_session(self.sid)["status"], "paused")
+        engine.override_limit(self.sid, "max_revisions", 2, "Allow the requested rework", user_approved=True)
+        self.assertEqual(step_session(self.sid, execute=True)["phase"], "implement")
+        self.assertEqual(self.state["usage"]["revisions_used"], 2)
+
+    def test_host_tool_turn_survives_unrelated_host_entries_in_implement_and_review(self):
+        step_session(self.sid, execute=True)
+        for phase, participant, role in (("implement", "codex", "implementer"), ("review", "claude", "reviewer")):
+            with self.subTest(phase=phase):
+                if phase == "review":
+                    transition_phase(self.sid, phase)
+                seq = self.emit("REQUEST_TOOL", participant, role, requested_action="Read-only check", review=None)
+                self.emit("PROPOSE", "host", "host")
+                step = step_session(self.sid, execute=True)
+                self.assertFalse(step["executed"])
+                self.assertEqual(step["next_turn"]["next_speaker"], "host")
+                self.assertIn(f"--reply-to {seq}", step["suggested_command"])
+                self.emit("PROPOSE", "host", "host", reply_to=seq)
+                self.assertEqual(step_session(self.sid)["next_turn"]["next_speaker"], participant)
+
+    def test_full_mode_observed_test_rework_is_single_use_and_requires_fresh_review(self):
+        self.state["limits"]["max_revisions"] = 1
+        step_session(self.sid, execute=True)
+        transition_phase(self.sid, "review")
+        snapshot_id = self.snapshot["snapshot_id"]
+        record_review(self.sid, "claude", "APPROVE", snapshot_id, "none", "OK", "OK")
+        self.assertIn(" run-test ", step_session(self.sid)["suggested_command"])
+        failure = self.append(self.sid, {"type": "TEST_RESULT"})
+        self.state["last_seq"] = failure["seq"]
+        self.state["implementation"]["last_test"] = {
+            "observed": True, "status": "fail", "exit_code": 1, "snapshot_id": snapshot_id,
+            "mutated_tree": False, "recorded_seq": failure["seq"],
+        }
+        self.state["approval"]["mode"] = "manual"
+        self.assertIn(f" implement --reason 'Address failed host TEST_RESULT #{failure['seq']}'",
+                      step_session(self.sid)["suggested_command"])
+        self.state["approval"]["mode"] = "auto"
+        result = step_session(self.sid, execute=True)
+        self.assertEqual(result["phase"], "implement")
+        self.assertEqual(result["automatic_action"]["entry"]["evidence"], [f"#{failure['seq']}"])
+        self.assertIn(f"TEST_RESULT #{failure['seq']}", result["next_turn"]["task"])
+        self.assertEqual(self.state["usage"]["revisions_used"], 1)
+        transition_phase(self.sid, "implement")
+        self.assertEqual(self.state["usage"]["revisions_used"], 1)
+        transition_phase(self.sid, "review")
+        with self.assertRaisesRegex(RuntimeError, "REVIEW_NOT_APPROVED"):
+            transition_phase(self.sid, "complete")
+        record_review(self.sid, "claude", "APPROVE", snapshot_id, "none", "OK", "OK")
+        self.assertIn(" run-test ", step_session(self.sid)["suggested_command"])
+
+        fresh_failure = self.append(self.sid, {"type": "TEST_RESULT"})
+        self.state["last_seq"] = fresh_failure["seq"]
+        self.state["implementation"]["last_test"]["recorded_seq"] = fresh_failure["seq"]
+        step = step_session(self.sid, execute=True)
+        self.assertFalse(step["executed"])
+        self.assertIn("MAX_REVISIONS_EXCEEDED", step["next_turn"]["reason"])
+        self.assertIn("--limit max_revisions", step["suggested_command"])
+
+        test = self.state["implementation"]["last_test"]
+        test.update(status="pass", exit_code=0, observed=False)
+        self.assertIn(" run-test ", step_session(self.sid)["suggested_command"])
+        test.update(observed=True, snapshot_id="old-snapshot")
+        self.assertIn(" run-test ", step_session(self.sid)["suggested_command"])
+        test.update(snapshot_id=snapshot_id, mutated_tree=True, before_snapshot_id=snapshot_id)
+        self.assertIn(" snapshot ", step_session(self.sid)["suggested_command"])
+        test["mutated_tree"] = False
+        result = step_session(self.sid, execute=True)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["automatic_action"]["verdict"], "APPROVE")
+
+    def test_failed_test_before_review_reaches_implementer_without_charging_rework(self):
+        step_session(self.sid, execute=True)
+        failure = self.append(self.sid, {"type": "TEST_RESULT"})
+        self.state["last_seq"] = failure["seq"]
+        self.state["implementation"]["last_test"] = {
+            "observed": True, "status": "fail", "snapshot_id": self.snapshot["snapshot_id"],
+            "mutated_tree": False, "recorded_seq": failure["seq"],
+        }
+        with mock.patch.object(engine, "invoke_participant", return_value={"ok": True}) as invoke:
+            self.assertEqual(step_session(self.sid, execute=True)["phase"], "implement")
+        self.assertEqual(invoke.call_args.kwargs["role"], "implementer")
+        self.assertIn(f"TEST_RESULT #{failure['seq']}", invoke.call_args.kwargs["task"])
+        self.assertEqual(self.state["usage"]["revisions_used"], 0)
 
     def test_initial_gate_records_approval_and_revalidates_on_new_decision(self):
         result = engine._advance_automatic_gate(self.sid)

@@ -149,6 +149,8 @@ class RoundtableConfigTests(unittest.TestCase):
         self.assertIn("[effort]", repo_tpl)
         self.assertIn("[approval]", repo_tpl)
         self.assertIn("allowed: manual; default: \"manual\"; repo: may require manual approval", repo_tpl)
+        for template in (generated, repo_tpl):
+            self.assertIn("participant calls and host run-test commands. Excludes idle time and user waits.", template)
 
         # Optional tomllib parity check on Python 3.11+
         if sys.version_info >= (3, 11):

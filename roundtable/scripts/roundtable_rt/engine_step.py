@@ -17,12 +17,14 @@ from .constants import (
     active_participants,
     is_moderator_speaker,
 )
+from .git_ops import validate_allowed_paths
 from .security import assert_safe_runtime_location
 from .platform_compat import is_pid_alive
 from .storage import (
     aggregate_review_cycle,
     blind_discussion_state,
     blind_round_pending_participants,
+    current_decision_seq,
     has_review_for_current_decision,
     implementation_decision_approved,
     read_json,
@@ -60,7 +62,34 @@ def _has_unapproved_full_decision(state: dict[str, Any]) -> bool:
     return not implementation_decision_approved(state)
 
 
-def _awaiting_implementation_approval(state: dict[str, Any]) -> bool:
+def _implementation_scope_required(state: dict[str, Any]) -> bool:
+    paths = validate_allowed_paths((state.get("decision") or {}).get("allowed_paths"))
+    return not paths or "." in paths or "*" in paths
+
+
+def _available_independent_reviewer(state: dict[str, Any]) -> bool:
+    active = active_participants(state)
+    return any(
+        reviewer != state.get("implementer")
+        and reviewer in active
+        and not state["participants"][reviewer].get("needs_recovery")
+        for reviewer in state_reviewers(state)
+    )
+
+
+def _active_workflow_blocks(state: dict[str, Any]) -> list[dict[str, Any]]:
+    blocks = [block for block in state.get("blocks", []) if not block.get("resolved")]
+    if blocks and state.get("mode") == "review" and state["phase"] == "review":
+        # A standalone REDESIGN may be expressed as BLOCK. The recorded verdict is the deliverable.
+        redesign_seqs = {
+            verdict["seq"] for verdict in aggregate_review_cycle(state)["verdicts"].values()
+            if verdict["verdict"] == "REDESIGN"
+        }
+        return [block for block in blocks if block["seq"] not in redesign_seqs]
+    return blocks
+
+
+def _awaiting_implementation_approval(state: dict[str, Any], *, check_scope_and_reviewer: bool = True) -> bool:
     """Return True when a recorded DECISION is ready for implementation authorization."""
     if state.get("status") != "active" or state.get("active_call"):
         return False
@@ -86,7 +115,9 @@ def _awaiting_implementation_approval(state: dict[str, Any]) -> bool:
     reviewers = state_reviewers(state)
     if impl in reviewers:
         return False
-    if reviewers and not [r for r in reviewers if r in active_p]:
+    if check_scope_and_reviewer and (
+        not _available_independent_reviewer(state) or _implementation_scope_required(state)
+    ):
         return False
     impl_state = state.get("implementation") or {}
     # Mirror transition_phase(..., "implement") rework gate so we never suggest an unauthorized transition.
@@ -138,6 +169,77 @@ def _automatic_input_turn(state: dict[str, Any], transcript: list[dict[str, Any]
     return None
 
 
+def _pending_host_tool_turn(state: dict[str, Any]) -> dict[str, Any] | None:
+    for item in state.get("queue") or []:
+        if item.get("kind") == "REQUEST_TOOL" and item.get("speaker") == HOST_SPEAKER:
+            return {
+                "next_speaker": HOST_SPEAKER, "role": "host", "priority": item["priority"],
+                "ref_seq": item["ref_seq"], "reason": item["reason"],
+            }
+    return None
+
+
+def _observed_test_on_snapshot(test: dict[str, Any], snapshot_id: str | None) -> bool:
+    return bool(
+        snapshot_id and test.get("snapshot_id") == snapshot_id
+        and test.get("observed") and not test.get("mutated_tree")
+    )
+
+
+def _passing_test_on_snapshot(test: dict[str, Any], snapshot_id: str | None) -> bool:
+    return (
+        _observed_test_on_snapshot(test, snapshot_id)
+        and test.get("status") == "pass" and test.get("exit_code") == 0
+    )
+
+
+def _failed_test_seq(state: dict[str, Any], snapshot_id: str | None) -> int | None:
+    impl = state.get("implementation") or {}
+    test = impl.get("last_test") or {}
+    seq = test.get("recorded_seq") or 0
+    if (
+        seq > max(int(impl.get("last_test_rework_seq") or 0), current_decision_seq(state))
+        and _observed_test_on_snapshot(test, snapshot_id)
+        and test.get("status") == "fail"
+    ):
+        return seq
+    return None
+
+
+def _review_rework_followup(state: dict[str, Any], reason: str) -> tuple[str, str]:
+    if _implementation_scope_required(state) or not _available_independent_reviewer(state):
+        return "hold", "Rework needs restricted paths and an available independent reviewer"
+    return "implement", reason
+
+
+def _review_followup(state: dict[str, Any], cycle: dict[str, Any]) -> tuple[str, str] | None:
+    if not cycle["closed"]:
+        return None
+    verdict = cycle["verdict"]
+    if state.get("mode") == "review":
+        return "complete", f"Review delivered: {verdict}"
+    if state.get("mode") != "full":
+        return None
+    if verdict == "REDESIGN":
+        return "discuss", "Reopen discussion for the requested redesign"
+    if verdict == "REQUEST_CHANGES":
+        if state["review"].get("rework_pending"):
+            return _review_rework_followup(state, "Address the current review cycle's requested changes")
+        return None
+    test = (state.get("implementation") or {}).get("last_test") or {}
+    snapshot_id = cycle["snapshot_id"]
+    if _passing_test_on_snapshot(test, snapshot_id):
+        return "complete", "Complete after review and required host test"
+    if test.get("mutated_tree") and test.get("before_snapshot_id") == snapshot_id:
+        return "inspect", "Host test changed the reviewed snapshot. Inspect the worktree."
+    failure_seq = _failed_test_seq(state, snapshot_id)
+    if failure_seq is not None:
+        if state["usage"]["revisions_used"] >= state["limits"]["max_revisions"]:
+            return "limit", f"MAX_REVISIONS_EXCEEDED: no rework slot for TEST_RESULT #{failure_seq}"
+        return _review_rework_followup(state, f"Address failed host TEST_RESULT #{failure_seq}")
+    return "test", "Run the agreed tests on the approved snapshot"
+
+
 def _next_review_turn(state: dict[str, Any]) -> dict[str, Any]:
     """Sequential blind review scheduler: one pending reviewer at a time, moderator once the cycle closes."""
     active_p = active_participants(state)
@@ -153,18 +255,13 @@ def _next_review_turn(state: dict[str, Any]) -> dict[str, Any]:
         "review_verdict": agg["verdict"],
         "pending_reviewers": list(agg["pending"]),
     }
-    if agg["verdict"] == "REDESIGN":
-        return {
-            "next_speaker": MODERATOR_SPEAKER,
-            "role": "moderator",
-            "reason": f"Review cycle {agg['review_cycle']} closed early with REDESIGN — moderator to reopen discussion",
-            **cycle_meta,
-        }
     if agg["closed"]:
+        followup = _review_followup(state, agg)
         return {
             "next_speaker": MODERATOR_SPEAKER,
             "role": "moderator",
-            "reason": f"Review cycle {agg['review_cycle']} closed with {agg['verdict']} from all designated reviewers",
+            "reason": followup[1] if followup else f"Review cycle {agg['review_cycle']} closed with {agg['verdict']}",
+            "review_action": followup[0] if followup else None,
             **cycle_meta,
         }
     runnable = [r for r in agg["pending"] if r in active_p and r != impl]
@@ -202,6 +299,21 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
     if status == "paused":
         return {"next_speaker": "user", "role": "user", "reason": state.get("halt_reason") or "Paused — user confirmation required"}
 
+    active_blocks = _active_workflow_blocks(state)
+    if active_blocks and (phase == "implement" or (phase == "review" and state.get("mode") == "review")):
+        return {
+            "next_speaker": MODERATOR_SPEAKER,
+            "role": "moderator",
+            "reason": f"Unresolved BLOCK #{active_blocks[0]['seq']} must be resolved",
+        }
+    if phase in ("implement", "review"):
+        host_turn = _pending_host_tool_turn(state)
+        if host_turn:
+            return host_turn
+    review_turn = _next_review_turn(state) if phase == "review" else None
+    if state.get("mode") == "review" and review_turn and review_turn.get("review_action") == "complete":
+        return review_turn
+
     # Budget / time exhaustion guard
     elapsed = current_active_seconds(state)
     if usage["total_calls_attempted"] >= limits["max_total_calls"]:
@@ -209,21 +321,18 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
     if elapsed >= limits["max_total_seconds"]:
         return {"next_speaker": "user", "role": "user", "reason": "Meeting time limit reached — user decision required"}
 
-    active_blocks = [b for b in state.get("blocks", []) if not b.get("resolved")]
-
     if phase == "implement":
-        if active_blocks:
-            return {
-                "next_speaker": MODERATOR_SPEAKER,
-                "role": "moderator",
-                "reason": f"Unresolved BLOCK #{active_blocks[0]['seq']} must be resolved",
-            }
         auto = approval_mode(state) == "auto"
         if auto:
             input_turn = _automatic_input_turn(state, transcript)
             if input_turn:
                 return input_turn
         if state.get("decision") and not implementation_decision_approved(state):
+            if not _available_independent_reviewer(state) or _implementation_scope_required(state):
+                return {
+                    "next_speaker": MODERATOR_SPEAKER, "role": "moderator",
+                    "reason": "The current decision needs restricted paths and an available independent reviewer",
+                }
             return {
                 "next_speaker": HOST_SPEAKER if auto else "user",
                 "role": "host" if auto else "user",
@@ -232,11 +341,17 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
             }
         impl = state.get("implementer")
         if impl:
-            return {"next_speaker": impl, "role": "implementer", "reason": "Designated single implementer proceeds"}
+            impl_state = state.get("implementation") or {}
+            snapshot_id = (impl_state.get("last_known_snapshot") or {}).get("snapshot_id")
+            failure_seq = _failed_test_seq(state, snapshot_id) or impl_state.get("test_rework_seq")
+            turn = {"next_speaker": impl, "role": "implementer", "reason": "Designated single implementer proceeds"}
+            if failure_seq is not None:
+                turn["task"] = f"Address failed host TEST_RESULT #{failure_seq} within the approved scope."
+            return turn
         return {"next_speaker": MODERATOR_SPEAKER, "role": "moderator", "reason": "Implementer must be assigned"}
 
-    if phase == "review":
-        return _next_review_turn(state)
+    if review_turn is not None:
+        return review_turn
 
     if phase in ("discuss", "decide") and _awaiting_implementation_approval(state):
         dec_id = (state.get("decision") or {}).get("decision_id", "")
@@ -405,6 +520,42 @@ def _active_call_is_stale(active_call: dict[str, Any] | None) -> bool:
     return True
 
 
+def _override_limit_command(session_id: str, limit: str) -> str:
+    return f"roundtable override-limit {session_id} --limit {limit} --value <VALUE> --reason '<REASON>' --user-approved"
+
+
+def _halt_action(session_id: str, reason: str | None, *, automatic_budget: bool = False) -> dict[str, Any]:
+    code = (reason or "").partition(":")[0].partition(" ")[0] or "PAUSED"
+    limits = {
+        "MAX_REVISIONS_EXCEEDED": "max_revisions",
+        "MAX_TOTAL_CALLS_REACHED": "max_total_calls",
+        "MAX_DISCUSSION_CALLS_REACHED": "max_discussion_calls",
+        "MAX_TOTAL_TIME_REACHED": "max_total_seconds",
+        "DISCUSSION_STALLED": "max_no_progress",
+    }
+    needs_user = True
+    if not reason or code in ("AUTH_EXPIRED", "QUOTA_EXCEEDED", "CLI_UNAVAILABLE"):
+        command = f"roundtable resume {session_id}"
+        needs_user = False
+    elif code == "SESSION_STATE_TAMPERED" or "ALLOWED_PATHS_VIOLATION" in reason:
+        command = None
+    elif code in (
+        "PARTIAL_WRITE_AFTER_FAILURE", "PARTIAL_WRITE_RECOVERY_REQUIRED",
+        "EXTERNAL_DRIFT_DETECTED", "POST_REVIEW_DRIFT", "SNAPSHOT_MISMATCH",
+    ):
+        command = f"roundtable snapshot {session_id} --kind check"
+    elif code in limits:
+        needs_user = not automatic_budget
+        command = (
+            f"roundtable step {session_id} --execute"
+            if automatic_budget else _override_limit_command(session_id, limits[code])
+        )
+    else:
+        command = f"roundtable status {session_id}"
+        code = "PAUSED" if not code.isupper() else code
+    return {"code": code, "command": command, "needs_user": needs_user}
+
+
 def _suggest_command(session_id: str, status: dict[str, Any]) -> str | None:
     status_command = f"roundtable status {session_id}"
     if status.get("active_call"):
@@ -445,16 +596,19 @@ def _suggest_command(session_id: str, status: dict[str, Any]) -> str | None:
                 f"--type PROPOSE --reply-to {ref_seq} --summary '...' --content '...'"
             )
         if phase == "review" and turn.get("review_verdict"):
-            verdict = turn["review_verdict"]
-            if verdict == "APPROVE":
-                if mode == "full":
-                    return f"roundtable run-test {session_id} --command '<TEST_COMMAND>'"
-                return f"roundtable phase {session_id} complete --reason '<REASON>'"
-            if verdict == "REQUEST_CHANGES" and mode == "full":
-                return f"roundtable phase {session_id} implement --reason 'Address review cycle findings'"
-            if verdict == "REDESIGN":
-                return f"roundtable phase {session_id} discuss --reason 'Reviewer requested REDESIGN'"
+            action = turn.get("review_action")
+            if action in ("complete", "implement", "discuss"):
+                return f"roundtable phase {session_id} {action} --reason '{turn['reason']}'"
+            if action == "test":
+                return f"roundtable run-test {session_id} --command '<TEST_COMMAND>'"
+            if action == "inspect":
+                return f"roundtable snapshot {session_id} --kind check"
+            if action == "limit":
+                return _override_limit_command(session_id, "max_revisions")
+            return None
         if mode == "discuss":
+            if turn.get("discussion_summary_current"):
+                return f"roundtable phase {session_id} complete --reason 'Discussion summarized'"
             return f"roundtable summary {session_id} --content '<SUMMARY>'"
         if mode == "plan":
             return (
@@ -470,9 +624,10 @@ def _suggest_command(session_id: str, status: dict[str, Any]) -> str | None:
 
     sub_cli_turn = _step_sub_cli_turn(status)
     if sub_cli_turn:
+        task_flag = f" --task '{turn['task']}'" if turn.get("task") else ""
         return (
             f"roundtable invoke {session_id} --participant {speaker} --role {role} "
-            f"--mode {sub_cli_turn['mode']}"
+            f"--mode {sub_cli_turn['mode']}{task_flag}"
         )
     return status_command if speaker == "user" else None
 

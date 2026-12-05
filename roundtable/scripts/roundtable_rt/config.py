@@ -337,7 +337,10 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         name="max_total_seconds",
         value_type="int",
         default=None,
-        description="Maximum active meeting runtime in seconds (unset inherits from profile; balanced=2700).",
+        description=(
+            "Maximum recorded work time in seconds for participant calls and host run-test commands. "
+            "Excludes idle time and user waits. Unset inherits from the profile (balanced=2700)."
+        ),
         repo_policy="lower_only",
         min_value=1,
         example=DEFAULT_LIMITS["max_total_seconds"],

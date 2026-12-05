@@ -6,13 +6,15 @@ Participants follow the primary language of the meeting agenda and user messages
 
 ## Profiles & Budgets
 
-| Profile | Total Calls | Discussion Calls | Moderator Checks | Revisions | No-Progress Limit | Active Time | Per-Call Timeout | Prompt Cap |
+| Profile | Total Calls | Discussion Calls | Moderator Checks | Revisions | No-Progress Limit | Work Time | Per-Call Timeout | Prompt Cap |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `fast` | 18 | 8 | 6 | 2 | 2 | 15 min | 3 min | 24 KiB |
 | `balanced` (default) | 36 | 18 | 10 | 3 | 3 | 45 min | 8 min | 32 KiB |
 | `deep` | 54 | 28 | 15 | 4 | 3 | 75 min | 10 min | 32 KiB |
 
 Warnings emit once at 80% of each numeric budget. Optional per-sub-CLI token caps (`--token-budget claude:50000:strict` or `[token_budgets.*]`) apply uniformly to all configured participants and block the next call once reported usage reaches the cap.
+
+`limits.max_total_seconds` counts recorded participant call and host `run-test` durations, including failed attempts that ran. Status reports the budget usage as `elapsed_seconds` in JSON and as `work time` in text. Idle time and waits for user input are excluded. Saved sessions use their recorded participant durations and any test time recorded under this accounting.
 
 ## Approval mode
 
@@ -604,7 +606,7 @@ Sample output:
 
 ### `roundtable pause` & `roundtable resume`
 
-Pause a session (stopping its active runtime clock) or resume a paused session with the same host. Use `--host-conversation` to bind a conversation for any host. Replacing an existing conversation binding requires `--force-rebind`.
+Pause a session or resume a paused session with the same host. Use `--host-conversation` to bind a conversation for any host. Replacing an existing conversation binding requires `--force-rebind`.
 
 ```bash
 roundtable pause RT-20261130-101012-a8c4 --reason "Waiting for user input"
@@ -760,11 +762,25 @@ roundtable step RT-20261130-101012-a8c4
 roundtable step RT-20261130-101012-a8c4 --execute --task "Respond to #2"
 ```
 
-`executed_turn` describes the turn that step attempted. `next_turn` and `suggested_command` describe the resulting state. The interactive host handles any `REQUEST_TOOL` (`next_speaker: "host"`) and moderator actions (`next_speaker: "moderator"`) before stepping again.
+`executed_turn` describes the attempted turn. `next_turn` and `suggested_command` describe the resulting state. The host handles `REQUEST_TOOL` in discussion, implementation, and review by recording a host reply with `--reply-to <REQUEST_SEQ>`. The host also handles moderator actions before stepping again.
+
+In a plain discussion, a summary covering the latest entry lets the moderator close once blocks and questions are resolved. Standalone review closes with the current cycle's verdict. After full-mode approval, step suggests completion when the required host test already passed on the reviewed snapshot, a test when evidence is missing, or bounded implementation rework for a fresh host-observed failure.
+
+While paused, `suggested_command` prioritizes stale call recovery and eligible automatic budget extensions, then defaults to `roundtable status <ID>`. Both `step` and `status --json` return `halt_action` with a `code`, a recovery `command` (which can be null), and `needs_user`. Report the failure and use `resume` after availability returns. Offer degradation only if `invocation.can_degrade` is true and the user approves. Inspect the snapshot after a partial write or drift. Stop and report when an edit is out of scope or session state was tampered with. Limits beyond automatic adjustment suggest `override-limit` for user approval. Check the resulting status even when step exits 0.
+
+For example, a partial write can return this action.
+
+```json
+{
+  "code": "PARTIAL_WRITE_AFTER_FAILURE",
+  "command": "roundtable snapshot RT-20261130-101012-a8c4 --kind check",
+  "needs_user": true
+}
+```
 
 Use `--task` for a short instruction written by the host and cite transcript entries by `#seq` when referring to external or participant text. Long tasks may be truncated to make room for transcript updates. A response from an invocation reports this in `task_truncated`.
 
-A failed invocation returns exit 2 and an `invocation.error_type` in stdout JSON. A command exception returns exit 1 and an error in stderr JSON. A paused session suggests `roundtable status`. Use `roundtable status <ID> --watch` from another terminal to follow a long call.
+A failed invocation returns exit 2 and an `invocation.error_type` in stdout JSON. A command exception returns exit 1 and an error in stderr JSON. Use `roundtable status <ID> --watch` from another terminal to follow a long call.
 
 When a CLI fails before its process starts (missing binary, bad interpreter, sandbox denial), the attempt is refunded. `invocation.error_message` and `halt_reason` keep the raw error, and `invocation.remediation_hint` explains what to check. A child that started and then failed is counted and has `remediation_hint: null`.
 
@@ -889,7 +905,9 @@ Sample output (`decide`, excerpt):
 
 ### `roundtable phase`
 
-Transition between `discuss`, `decide`, `implement`, `review`, `complete`, `paused`, and `aborted`. Manual implementation uses `--user-approved --approval-ref <USER_INPUT_SEQ>`. Use `--allow-dirty` for an explicitly accepted dirty checkout or `--allow-drift-override` for explicitly accepted drift. See [Implementation and completion gates](workflows.md#implementation-and-completion-gates).
+Transition between `discuss`, `decide`, `implement`, `review`, `complete`, `paused`, and `aborted`. Manual implementation uses `--user-approved --approval-ref <USER_INPUT_SEQ>`. Both approval modes reject an unresolved block (`UNRESOLVED_BLOCK`), an unrestricted scope (`SCOPE_REQUIRED` in manual and `AUTO_SCOPE_REQUIRED` in auto), or a missing available independent reviewer (`INDEPENDENT_REVIEW_MISSING`). Record a user release with `unblock --by user`.
+
+Use `--allow-dirty` for an explicitly accepted dirty checkout. For in-scope drift, record the user's explicit approval and pass `--allow-drift-override --user-approved --approval-ref <USER_INPUT_SEQ>`. A successful review closeout includes `verdict`. See [Implementation and completion gates](workflows.md#implementation-and-completion-gates).
 
 ```bash
 roundtable phase RT-20261130-101012-a8c4 implement --user-approved --approval-ref 8
@@ -934,6 +952,8 @@ Sample output:
 
 `run-test` takes a required `--command`, an optional `--timeout` in seconds, and an explicit `--shell` opt-in. It records a host-observed test for a snapshot. See [Host test execution](security.md#host-test-execution) and [Implementation and completion gates](workflows.md#implementation-and-completion-gates).
 
+`run-test` uses its own timeout and can take the meeting past its work time budget. The next scheduling check applies the updated total.
+
 ```bash
 roundtable run-test RT-20261130-101012-a8c4 \
   --command "python3 -B -m unittest discover -s tests -v"
@@ -954,7 +974,7 @@ Sample output (`run-test`, excerpt):
 }
 ```
 
-`record-test` records an unobserved attestation. It replaces the last test result, including a previous host-observed result.
+`record-test` records an unobserved attestation and adds no work time. It replaces the last test result, including a previous host-observed result.
 
 ```bash
 roundtable record-test RT-20261130-110500-plan \

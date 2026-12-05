@@ -63,8 +63,7 @@ def init_usage_state(participants: tuple[str, ...] = PARTICIPANTS) -> dict[str, 
         "moderator_checks": 0,
         "no_progress_streak": 0,
         "revisions_used": 0,
-        "active_seconds_accumulated": 0.0,
-        "clock_running_since": None,
+        "host_test_seconds": 0.0,
         "warnings_emitted": [],
         "recorded_invocation_ids": [],
         "participants": per_p,
@@ -72,32 +71,18 @@ def init_usage_state(participants: tuple[str, ...] = PARTICIPANTS) -> dict[str, 
 
 
 def current_active_seconds(state: dict[str, Any], now_ts: float | None = None) -> float:
-    now = time.time() if now_ts is None else now_ts
-    usage = state["usage"]
-    total = float(usage.get("active_seconds_accumulated", 0.0))
-    running_since = usage.get("clock_running_since")
-    if running_since is not None and state.get("status") == "active":
-        total += max(0.0, now - float(running_since))
-    return total
+    """Return recorded work time. The legacy clock and now_ts are ignored."""
+    usage = state.get("usage", {})
+    participant_seconds = sum(
+        float(participant.get("elapsed_seconds", 0.0))
+        for participant in usage.get("participants", {}).values()
+    )
+    return round(participant_seconds + float(usage.get("host_test_seconds", 0.0)), 3)
 
 
-def pause_clock(state: dict[str, Any], now_ts: float | None = None) -> None:
-    now = time.time() if now_ts is None else now_ts
-    usage = state["usage"]
-    running_since = usage.get("clock_running_since")
-    if running_since is not None:
-        usage["active_seconds_accumulated"] = round(
-            float(usage.get("active_seconds_accumulated", 0.0)) + max(0.0, now - float(running_since)),
-            3,
-        )
-        usage["clock_running_since"] = None
-
-
-def resume_clock(state: dict[str, Any], now_ts: float | None = None) -> None:
-    now = time.time() if now_ts is None else now_ts
-    usage = state["usage"]
-    if usage.get("clock_running_since") is None:
-        usage["clock_running_since"] = now
+def mark_pause_boundary(state: dict[str, Any]) -> None:
+    """Capture the transcript boundary even when a pause has no transcript entry."""
+    state["last_pause_seq"] = int(state.get("last_seq") or 0)
 
 
 def get_participant_total_tokens(p_usage: dict[str, Any]) -> int:
@@ -191,6 +176,7 @@ def check_80pct_warnings(state: dict[str, Any], now_ts: float | None = None) -> 
     pending = active_call.get("pid") is None and reserved_in_discussion is not None
     total_calls = usage["total_calls_attempted"] - int(pending)
     discussion_calls = usage["discussion_calls_attempted"] - int(pending and reserved_in_discussion)
+    elapsed = current_active_seconds(state, now_ts)
 
     checks = [
         (
@@ -219,9 +205,9 @@ def check_80pct_warnings(state: dict[str, Any], now_ts: float | None = None) -> 
         ),
         (
             "total_time",
-            current_active_seconds(state, now_ts),
+            elapsed,
             limits["max_total_seconds"],
-            f"Meeting time at 80% ({int(current_active_seconds(state, now_ts) // 60)}/{int(limits['max_total_seconds'] // 60)} min)",
+            f"Work time at 80% ({int(elapsed // 60)}/{int(limits['max_total_seconds'] // 60)} min)",
         ),
     ]
 
@@ -467,7 +453,7 @@ def build_readonly_status(
     lines.append(
         f"total calls {usage['total_calls_attempted']}/{limits['max_total_calls']} · "
         f"discussion {usage['discussion_calls_attempted']}/{limits['max_discussion_calls']} · "
-        f"runtime {int(elapsed_sec // 60)}/{int(limits['max_total_seconds'] // 60)} min · "
+        f"work time {int(elapsed_sec // 60)}/{int(limits['max_total_seconds'] // 60)} min · "
         f"revisions {usage['revisions_used']}/{limits['max_revisions']} · "
         f"no-progress checks {usage['no_progress_streak']}/{limits['max_no_progress']}"
     )

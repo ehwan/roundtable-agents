@@ -284,7 +284,7 @@ class ReviewFindingRegressionTests(HermeticUnitTestCase):
         self.assertLess(pkg["delivered_up_to_seq"], rc_seq)
         self.assertNotIn("hidden peer verdict", pkg["prompt"])
 
-    def test_f4_standalone_review_mode_requires_unanimous_approval(self) -> None:
+    def test_f4_standalone_review_waits_for_all_reviewers_without_early_redesign(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "f4")
         sid = init_session(
             repo=str(repo), title="Standalone", agenda="Review", mode="review", reviewers=["claude", "agy"],

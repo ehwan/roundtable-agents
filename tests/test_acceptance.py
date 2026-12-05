@@ -404,13 +404,15 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 "codex",
                 "--reviewer",
                 "claude",
+                "--allowed-path",
+                "src/app.py",
                 "--dissent",
                 "Codex preferred Option A for speed",
             ],
         )
 
         # Cannot enter implement while BLOCK unresolved
-        rc, _, err = self._run(self.meeting_sh, ["phase", sid, "implement"], expect_ok=False)
+        rc, _, err = self._run(self.meeting_sh, ["phase", sid, "implement", "--user-approved"], expect_ok=False)
         self.assertNotEqual(rc, 0)
         self.assertIn("UNRESOLVED_BLOCK", err)
 
@@ -575,6 +577,8 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 "Keep user line1",
                 "--scope",
                 "shared.py",
+                "--allowed-path",
+                "shared.py",
                 "--implementer",
                 "codex",
                 "--reviewer",
@@ -621,7 +625,15 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("EXTERNAL_DRIFT_DETECTED", err)
 
-        # Now test post-review drift blocks completion!
+        # The new out-of-scope edit blocks review. Preserve it until the user restores their own baseline.
+        rc, _, err = self._run(self.meeting_sh, ["phase", sid, "review"], expect_ok=False)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("ALLOWED_PATHS_VIOLATION", err)
+        self.assertIn("user_notes.txt", err)
+        self.assertEqual((repo / "user_notes.txt").read_text(encoding="utf-8"), "user edited mid-meeting\n")
+        (repo / "user_notes.txt").write_text("do not touch\n", encoding="utf-8")
+
+        # The unchanged dirty baseline permits review. Later drift still blocks completion.
         self._json(self.meeting_sh, ["phase", sid, "review"])
         snap_rev = self._json(self.meeting_sh, ["snapshot", sid])["snapshot"]["snapshot_id"]
         self._json(self.meeting_sh, ["run-test", sid, "--command", f"{TEST_PYTHON} -c pass"])
@@ -651,6 +663,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertIn("POST_REVIEW_DRIFT", err)
         # Staged file & user_notes untouched by roundtable
         self.assertEqual((repo / "staged.txt").read_text(encoding="utf-8"), "user staged edit\n")
+        self.assertEqual((repo / "user_notes.txt").read_text(encoding="utf-8"), "do not touch\n")
 
     # A07: Timeout, invalid JSON, torn JSONL tail, crash between transcript & state, partial write
     def test_A07_failure_recovery_and_idempotency(self) -> None:
@@ -1572,6 +1585,8 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 "경로 안전성 검증",
                 "--scope",
                 "src/모듈 파일.py",
+                "--allowed-path",
+                "src/모듈 파일.py",
                 "--implementer",
                 "codex",
                 "--reviewer",
@@ -1825,7 +1840,17 @@ class RoundtableAcceptanceTests(unittest.TestCase):
 
         # Resume and make valid src/ edit, enter review
         (repo / "src" / "app.py").write_text("def add(a, b):\n    return a + b  # v1\n", encoding="utf-8")
-        self._json(self.meeting_sh, ["phase", sid_sym, "review", "--allow-drift-override"])
+        override_args = ["phase", sid_sym, "review", "--allow-drift-override", "--user-approved"]
+        _, _, error = self._run(self.meeting_sh, override_args, expect_ok=False)
+        self.assertIn("USER_APPROVAL_REQUIRED", error)
+        approval_seq = self._json(
+            self.meeting_sh,
+            [
+                "record", sid_sym, "--speaker", "user", "--role", "user", "--type", "USER_INPUT",
+                "--summary", "Accept drift", "--content", "Accept the inspected in-scope changes.",
+            ],
+        )["entry"]["seq"]
+        self._json(self.meeting_sh, [*override_args, "--approval-ref", str(approval_seq)])
         self._json(self.meeting_sh, ["run-test", sid_sym, "--command", f"{TEST_PYTHON} -c pass"])
         snap_rev1 = self._json(self.meeting_sh, ["snapshot", sid_sym])["snapshot"]["snapshot_id"]
 
@@ -2433,6 +2458,8 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 self.assertEqual(step["status"], "paused")
                 self.assertEqual(step["next_turn"]["next_speaker"], "user")
                 self.assertEqual(step["suggested_command"], f"roundtable status {sid}")
+                self.assertEqual(step["halt_action"]["code"], "CLI_UNAVAILABLE")
+                self.assertEqual(step["halt_action"]["command"], f"roundtable resume {sid}")
 
                 next_step = self._json(self.meeting_sh, ["step", sid, "--execute"])
                 self.assertFalse(next_step["executed"])

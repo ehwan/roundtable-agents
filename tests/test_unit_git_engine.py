@@ -21,6 +21,7 @@ from roundtable_rt.engine import (  # noqa: E402
     degrade_participant,
     delete_session,
     display_text,
+    get_status,
     init_session,
     invoke_participant,
     moderator_check,
@@ -310,7 +311,7 @@ class EngineUnitTests(HermeticUnitTestCase):
             "phase": "discuss",
             "status": "active",
             "limits": {"max_total_calls": 36, "max_discussion_calls": 18, "max_total_seconds": 2700, "max_no_progress": 3},
-            "usage": {"total_calls_attempted": 1, "discussion_calls_attempted": 1, "no_progress_streak": 0, "active_seconds_accumulated": 0.0, "clock_running_since": None},
+            "usage": {"total_calls_attempted": 1, "discussion_calls_attempted": 1, "no_progress_streak": 0, "host_test_seconds": 0.0},
             "blocks": [],
             "queue": [],
             "participants": {
@@ -797,10 +798,44 @@ class EngineUnitTests(HermeticUnitTestCase):
             transition_phase(sid, "complete")
         self.assertIn("POST_REVIEW_DRIFT", str(ctx_drift.exception))
 
-    def test_invocation_exception_refunds_only_before_spawn_and_saves_bounded_task(self) -> None:
-        repo = init_hermetic_git_repo(self.tmp / "spawn-repo")
+    def test_run_test_charges_elapsed_work_even_if_result_recording_fails(self) -> None:
+        repo = self.tmp / "test-work"
+        repo.mkdir()
         sid = init_session(
-            repo=str(repo), title="Launch", agenda="Account only launched calls",
+            repo=str(repo), title="Tests", agenda="Account for tests", mode="discuss",
+            limits_override={"max_total_seconds": 3},
+        )["session_id"]
+        command = f"{TEST_PYTHON} -c \"raise SystemExit(3)\""
+        with mock.patch("roundtable_rt.engine.time", monotonic=mock.Mock(side_effect=[1.0, 3.25])):
+            result = run_test_command(sid, command)
+        self.assertEqual(result["test"]["exit_code"], 3)
+        self.assertEqual(result["test"]["elapsed_seconds"], 2.25)
+        self.assertEqual(get_status(sid)["elapsed_seconds"], 2.25)
+
+        record_test_result(sid, "manual", "pass")
+        self.assertEqual(get_status(sid)["elapsed_seconds"], 2.25)
+
+        with (
+            mock.patch("roundtable_rt.engine.time", monotonic=mock.Mock(side_effect=[10.0, 11.5])),
+            mock.patch("roundtable_rt.engine.capture_git_snapshot", side_effect=[{}, OSError("snapshot failed")]),
+        ):
+            with self.assertRaisesRegex(OSError, "snapshot failed"):
+                run_test_command(sid, command)
+
+        state = read_json(state_path(sid))
+        self.assertEqual(state["usage"]["host_test_seconds"], 3.75)
+        self.assertEqual(state["implementation"]["last_test"]["command"], "manual")
+        self.assertEqual(get_status(sid)["next_turn"]["next_speaker"], "user")
+        self.assertEqual(
+            check_preflight_budgets(state, "codex", "discuss")["reasons"],
+            ["MAX_TOTAL_TIME_REACHED (3s/3s)"],
+        )
+
+    def test_invocation_exception_refunds_only_before_spawn_and_saves_bounded_task(self) -> None:
+        repo = self.tmp / "spawn-repo"
+        repo.mkdir()
+        sid = init_session(
+            repo=str(repo), title="Launch", agenda="Account only launched calls", mode="discuss",
             token_budgets={"codex": {"max_tokens": 500, "strict": True}},
         )["session_id"]
         task = "Respond to #1 " + "가" * 4000
@@ -819,7 +854,10 @@ class EngineUnitTests(HermeticUnitTestCase):
                         kwargs["on_spawn"](12345)
                     raise OSError("runner setup failed")
 
-                with mock.patch("roundtable_rt.engine.run_sub_cli", side_effect=fail_runner):
+                with (
+                    mock.patch("roundtable_rt.engine.run_sub_cli", side_effect=fail_runner),
+                    mock.patch("roundtable_rt.engine.time", monotonic=mock.Mock(side_effect=[1.0, 3.25])),
+                ):
                     with self.assertRaisesRegex(OSError, "runner setup failed"):
                         invoke_participant(sid, "codex", "participant", task=task)
                 state = read_json(state_path(sid))
@@ -830,6 +868,7 @@ class EngineUnitTests(HermeticUnitTestCase):
                     self.assertEqual(usage["discussion_calls_attempted"], 1)
                     participant = usage["participants"]["codex"]
                     self.assertEqual((participant["attempts"], participant["failed"]), (1, 1))
+                    self.assertEqual(participant["elapsed_seconds"], 2.25)
                     self.assertGreater(participant["prompt_bytes_sent"], 0)
                     self.assertEqual(participant["tokens"]["unmeasured_calls"], 1)
                     self.assertEqual(len(usage["recorded_invocation_ids"]), 1)
@@ -870,8 +909,12 @@ class EngineUnitTests(HermeticUnitTestCase):
                 self.assertTrue(check_preflight_budgets(final, "codex", "discuss")["allowed"])
 
     def test_crash_recovery_before_and_after_commit_is_idempotent(self) -> None:
-        repo = init_hermetic_git_repo(self.tmp / "rec-repo")
-        sid = init_session(repo=str(repo), title="Recovery", agenda="Test crash recovery")["session_id"]
+        repo = self.tmp / "rec-repo"
+        repo.mkdir()
+        sid = init_session(
+            repo=str(repo), title="Recovery", agenda="Test crash recovery", mode="discuss",
+            limits_override={"max_call_seconds": 10},
+        )["session_id"]
         add_knowledge(sid, "Verified fact 1", "agy")
 
         # Case A: crash BEFORE transcript commit -> cursors remain at 0, active_call cleared
@@ -883,6 +926,7 @@ class EngineUnitTests(HermeticUnitTestCase):
             "mode": "read-only",
             "pid": 99999999,
             "host_pid": 99999998,
+            "started_epoch": 1.0,
             "delivered_up_to_seq": 1,
             "delivered_knowledge_seq": 1,
             "truncated_remaining": 0,
@@ -898,6 +942,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         self.assertEqual(st_after_a["participants"]["codex"]["knowledge_cursor"], 0)
         failed_usage = st_after_a["usage"]["participants"]["codex"]
         self.assertEqual(failed_usage["failed"], 1)
+        self.assertEqual(failed_usage["elapsed_seconds"], 10.0)
         self.assertEqual(failed_usage["prompt_bytes_sent"], 100)
         self.assertEqual(failed_usage["tokens"]["unmeasured_calls"], 1)
 
@@ -913,6 +958,7 @@ class EngineUnitTests(HermeticUnitTestCase):
                 "summary": "Committed before crash",
                 "content": "Body",
                 "effects": True,
+                "meta": {"elapsed_seconds": 2.5},
             },
         )
         st_b = read_json(state_path(sid))
@@ -924,6 +970,7 @@ class EngineUnitTests(HermeticUnitTestCase):
             "pid": None,
             "reserved_in_discussion": True,
             "host_pid": 99999998,
+            "started_epoch": 1.0,
             "delivered_up_to_seq": 1,
             "delivered_knowledge_seq": 1,
             "truncated_remaining": 0,
@@ -938,14 +985,15 @@ class EngineUnitTests(HermeticUnitTestCase):
         self.assertEqual(st_after_b1["participants"]["codex"]["cursor"], 1)
         self.assertEqual(st_after_b1["participants"]["codex"]["knowledge_cursor"], 1)
         self.assertEqual(st_after_b1["usage"]["participants"]["codex"]["succeeded"], 1)
+        self.assertEqual(st_after_b1["usage"]["participants"]["codex"]["elapsed_seconds"], 12.5)
 
         # Running recover_session again produces zero duplicate transcript entries or usage counts
         recover_session(sid)
         st_after_b2 = read_json(state_path(sid))
         self.assertEqual(len(read_transcript(sid)), tr_len_1)
         self.assertEqual(
-            st_after_b2["usage"]["participants"]["codex"]["succeeded"],
-            st_after_b1["usage"]["participants"]["codex"]["succeeded"],
+            st_after_b2["usage"]["participants"]["codex"],
+            st_after_b1["usage"]["participants"]["codex"],
         )
 
     def test_degrade_restore_unblock_moderator_check_override_replace_and_delete(self) -> None:

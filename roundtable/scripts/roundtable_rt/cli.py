@@ -244,7 +244,7 @@ def _resolve_text_file_args(args: argparse.Namespace) -> None:
             setattr(args, dest, _read_text_file_arg(value, flag, stdin_used))
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="roundtable", description="Roundtable Agent Skill engine")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -590,6 +590,11 @@ def main(argv: list[str] | None = None) -> int:
     p_self_rb.add_argument("--bin-dir", default=None)
     p_self_rb.add_argument("--json", dest="as_json", action="store_true")
 
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
     args = parser.parse_args(argv)
     # `step` and `next-turn` render transcript-derived summaries and queue text that a sub-CLI must not
     # see outside its frozen prompt (e.g. same-round peer replies during a blind opening). Check the
