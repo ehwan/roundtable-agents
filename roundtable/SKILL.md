@@ -14,7 +14,7 @@ description: >-
 
 You are the **interactive host**: the orchestrator and moderator of a local meeting. You set up the session, call the configured sub-CLI participants (`agy`, `codex`, `claude`) through the user-space `roundtable` CLI, mediate `REQUEST_TOOL` and tests, record `DECISION`s, and run phase transitions. Every participant, including one matching the host CLI, runs as a separate non-interactive sub-CLI with its own models, sandbox, and token accounting, and can discuss, implement, or review. The runtime tells you what to do next through `next_turn`, `suggested_command`, and `closing_recommendation`. Run what it suggests instead of rebuilding flags yourself.
 
-Load [moderator.md](./prompts/moderator.md) and consult [discussion](./rules/discussion.md), [consensus](./rules/consensus.md), and [authentication](./rules/authentication.md) on demand. See the [command reference](https://github.com/ehwan/roundtable-agents/blob/main/docs/commands.md).
+Consult [discussion](./rules/discussion.md), [consensus](./rules/consensus.md), and [authentication](./rules/authentication.md) when needed. See the [command reference](https://github.com/ehwan/roundtable-agents/blob/main/docs/commands.md).
 
 ## Running Commands
 
@@ -77,7 +77,7 @@ Pass your own CLI as `--host` (`agy`, `codex`, or `claude`). All three participa
 ### 2. Run Dynamic Discussion
 
 1. Store verified repository facts: `roundtable knowledge <ID> --add "Entry point: src/app.py:L10-L45" --source "<HOST>"`.
-2. Run one turn at a time with `roundtable step <ID> --execute` (omit `--execute` to inspect). Read `executed_turn` and `invocation`, then follow `next_turn`, `awaiting_user_approval`, and `suggested_command`. When `next_speaker` is `host` (a `REQUEST_TOOL`) or `moderator` (a `BLOCK`, a moderator-directed `QUESTION`, `summary`, or `decide`), act as the host, then step again.
+2. Run one turn at a time with `roundtable step <ID> --execute` (omit `--execute` to inspect). Read `executed_turn` and `invocation`, then follow `next_turn`, `awaiting_user_approval`, and `suggested_command`. Handle a host-directed `REQUEST_TOOL` as the host. When `next_speaker` is `moderator`, load [moderator.md](./prompts/moderator.md), handle the pending action, then step again.
 3. `--task` is a trusted instruction field for a short host-written instruction such as `--task "Respond to #42"`. Refer to participant or external text by transcript `#seq` and never copy it into `--task`.
 4. Blind opening rounds (one by default) need no special handling. Keep same-round submissions out of tasks, and update the summary only after blind discussion ends.
 5. Read errors where the runtime puts them:
@@ -91,7 +91,7 @@ Pass your own CLI as `--host` (`agy`, `codex`, or `claude`). All three participa
 
 1. Resolve any `BLOCK` with `roundtable unblock <ID> --block-seq <N> --by moderator --reason "<REASON>"` (use `--by user` for an explicit user release), then record the decision:
    ```bash
-   roundtable decide <ID> --decision-id D-1 --chosen "<OPTION>" --rationale "<WHY>" --scope "<SCOPE>" --implementer "<IMPL>" --reviewer "<REV>" --allowed-path "src/" --criteria "<CRITERION>"
+   roundtable decide <ID> --decision-id D-1 --chosen "<OPTION>" --rationale "<WHY>" --scope "<SCOPE>" --implementer "<IMPL>" --reviewers "<REV>" --allowed-path "src/" --criteria "<CRITERION>"
    ```
    With `review_policy=all`, omit reviewer flags to assign every other active participant.
 2. Follow `suggested_command`. In auto, step to enter implementation. In manual, use a native choice when `awaiting_user_approval` is true and include the `$roundtable` reminder on Codex. Record the answer as `USER_INPUT` and enter `roundtable phase <ID> implement --user-approved --approval-ref <USER_INPUT_SEQ>`. Add `--allow-dirty` only if the user accepts the dirty checkout.
@@ -102,11 +102,11 @@ Pass your own CLI as `--host` (`agy`, `codex`, or `claude`). All three participa
 
 ### 4. Status, Diagnostics, and Recovery
 
-- `roundtable status [<ID>] [--watch] [--json]` reports the current call, next turn, last statement, and budgets. After context compaction, use `roundtable status <ID>` to recover the meeting context. `roundtable view <ID> --all --tail 10` (or `--transcript`, `--summary`, `--decision`, `--review`, or `--repo <REPO_ROOT> --list`) reads the record. Both are read-only.
-- Run `roundtable export <ID> --to-repo` only when the user asks. It writes redacted copies under `<REPO_ROOT>/.roundtable/sessions/<ID>/`.
+- `roundtable status [<ID>] [--watch] [--json]` reports the current call, next turn, last statement, and budgets. After context compaction, use `roundtable status <ID>` and `roundtable view <ID> --tail 10` for recent context. Use `view <ID> --summary`, `--decision`, or `--review` for the relevant record, and `view --repo <REPO_ROOT> --list` to find the meeting.
+- Run `roundtable export <ID>` only when the user asks. It writes redacted copies under `<REPO_ROOT>/.roundtable/sessions/<ID>/`.
 - `roundtable pause <ID> --reason "<REASON>"` stops the active clock. `roundtable recover <ID>` repairs an interrupted command. `roundtable replace-session <ID> --participant <CLI> --reason "<WHY>"` replaces a lost native session.
 - By default, participant calls time out after 600 seconds with no stdout or stderr. Any output resets the timer. Work time is uncapped by default.
-- In auto, step adds half the starting limit to exhausted call or configured work time budgets, up to twice that limit and within the platform wait ceiling for time. Use `override-limit --user-approved` after explicit confirmation.
+- In auto, step adds half the starting limit to an exhausted call budget, up to twice the starting limit. Use `override-limit --user-approved` after explicit confirmation.
 - On a new host or sandbox, or after a participant `TIMEOUT`, run `roundtable verify --host-access --repo "<REPO_ROOT>" --participants <LIST> --json` from the shell that launches participants, before any charged call. Report every confirmed failure, and for a confirmed `network` denial ask the user to allow network for the host instead of retrying. Socket checks do not prove provider reachability, login, or quota. Treat `advisory` entries and the `unverified` list as not checked, not as passed. [Verdict details](https://github.com/ehwan/roundtable-agents/blob/main/docs/commands.md#roundtable-verify)
 - Tell the user about phase transitions, 80% budget warnings, blocks or drift pauses, and completion.
 
@@ -116,7 +116,7 @@ Invoke a recipe right after the skill name (`/roundtable <recipe> ...`, or `$rou
 
 | Recipe | Applied settings | Intended workflow |
 | --- | --- | --- |
-| `review` | `mode=review` | Independent review against `HEAD` by default, including uncommitted and untracked files. Use `--base <ref>` for a branch diff. With `review_policy=single`, choose `--reviewer <PARTICIPANT>`. Put any red-team checklist in the review task. |
+| `review` | `mode=review` | Independent review against `HEAD` by default, including uncommitted and untracked files. Use `--base <ref>` for a branch diff. With `review_policy=single`, choose `--reviewers <PARTICIPANT>`. Put any red-team checklist in the review task. |
 | `plan` | `mode=plan` | Read-only design ending in a `DECISION` with `allowed_paths` and acceptance criteria. Relay material ambiguities to the user before deciding. |
 | `brainstorm` | `mode=discuss`, `profile=fast` | Fast read-only comparison of options, trade-offs, and validation questions. |
 

@@ -360,20 +360,13 @@ class UsageUnitTests(HermeticUnitTestCase):
         self.assertEqual(usage.pop("host_test_seconds"), 0.0)
         usage.update(active_seconds_accumulated=5000.0, clock_running_since=1000.0)
         record_call_usage(st, "inv-legacy", "codex", True, 65.0, 100, None)
-        self.assertEqual(current_active_seconds(st, now_ts=1000.0), 65.0)
-        self.assertEqual(current_active_seconds(st, now_ts=5000.0), 65.0)
+        self.assertEqual(current_active_seconds(st), 65.0)
         atomic_write_json(state_path(st["id"]), st)
         snap = build_readonly_status(st["id"], next_turn_info={"next_speaker": "user", "reason": "Awaiting approval"})
         self.assertEqual(snap["elapsed_seconds"], 65.0)
-        self.assertIsNone(st["limits"]["max_total_seconds"])
         self.assertIn("work time 1 min", snap["formatted"])
-        st["limits"]["max_total_seconds"] = 2700
-        atomic_write_json(state_path(st["id"]), st)
-        capped = build_readonly_status(st["id"])
-        self.assertEqual(capped["elapsed_seconds"], 65.0)
-        self.assertIn("work time 1/45 min", capped["formatted"])
         st["active_call"] = {"started_epoch": 5000.0, "pid": 12345}
-        self.assertEqual(current_active_seconds(st, now_ts=5100.0), 65.0)
+        self.assertEqual(current_active_seconds(st), 65.0)
 
     def test_token_and_call_accounting(self) -> None:
         st = self._make_state()
@@ -445,35 +438,30 @@ class UsageUnitTests(HermeticUnitTestCase):
 
     def test_preflight_budgets_all_gates_and_80pct_emit_once(self) -> None:
         st = self._make_state(
-            limits_override={"max_total_calls": 5, "max_discussion_calls": 4, "max_no_progress": 2, "max_total_seconds": 100, "max_call_seconds": 60},
+            limits_override={"max_total_calls": 5, "max_discussion_calls": 4, "max_no_progress": 2, "max_call_seconds": 60},
             token_budgets={"claude": {"max_tokens": 1000, "strict": True}},
         )
-        # Healthy preflight clamps call timeout to remaining session seconds
+        # Healthy preflight permits the next call.
         record_call_usage(st, "inv-1", "codex", True, 40.0, 100, None)
         st["usage"]["host_test_seconds"] = 30.0
-        pf_ok = check_preflight_budgets(st, "claude", "discuss", now_ts=1070.0)
+        pf_ok = check_preflight_budgets(st, "claude", "discuss")
         self.assertTrue(pf_ok["allowed"])
-        self.assertEqual(pf_ok["effective_call_timeout_seconds"], 30)
-        self.assertEqual(check_80pct_warnings(st), [])
-        st["usage"]["host_test_seconds"] = 40.0
-        self.assertEqual(check_80pct_warnings(st), ["Work time at 80% (1/1 min)"])
         self.assertEqual(check_80pct_warnings(st), [])
 
-        # Trigger all 6 preflight failure reasons simultaneously
+        # Trigger the remaining preflight holds together.
         st["usage"]["total_calls_attempted"] = 5
         st["usage"]["discussion_calls_attempted"] = 4
         st["usage"]["no_progress_streak"] = 2
         st["usage"]["host_test_seconds"] = 60.0
         st["usage"]["participants"]["claude"]["tokens"]["unmeasured_calls"] = 1
         st["usage"]["participants"]["claude"]["tokens"]["input_tokens"] = 1200
-        pf_bad = check_preflight_budgets(st, "claude", "discuss", now_ts=1200.0)
+        pf_bad = check_preflight_budgets(st, "claude", "discuss")
         self.assertFalse(pf_bad["allowed"])
         joined = "\n".join(pf_bad["reasons"])
         for marker in (
             "MAX_TOTAL_CALLS_REACHED",
             "MAX_DISCUSSION_CALLS_REACHED",
             "DISCUSSION_STALLED",
-            "MAX_TOTAL_TIME_REACHED",
             "TOKEN_BUDGET_UNMEASURED",
             "TOKEN_BUDGET_REACHED",
         ):
@@ -482,8 +470,8 @@ class UsageUnitTests(HermeticUnitTestCase):
         # 80% warnings emit at most once per limit
         st2 = self._make_state(limits_override={"max_total_calls": 10})
         st2["usage"]["total_calls_attempted"] = 8
-        w1 = check_80pct_warnings(st2, now_ts=1000.0)
-        w2 = check_80pct_warnings(st2, now_ts=1000.0)
+        w1 = check_80pct_warnings(st2)
+        w2 = check_80pct_warnings(st2)
         self.assertEqual(len(w1), 1)
         self.assertEqual(w2, [])
 
@@ -495,17 +483,17 @@ class UsageUnitTests(HermeticUnitTestCase):
                 usage["total_calls_attempted"] = usage["discussion_calls_attempted"] = 4
                 state["active_call"] = {"pid": None, "reserved_in_discussion": in_discussion}
 
-                before = check_80pct_warnings(state, now_ts=1000.0)
+                before = check_80pct_warnings(state)
                 self.assertEqual(len(before), 0 if in_discussion else 1)
                 self.assertEqual(usage["warnings_emitted"], [] if in_discussion else ["discussion_calls"])
                 self.assertEqual((usage["total_calls_attempted"], usage["discussion_calls_attempted"]), (4, 4))
 
                 state["active_call"]["pid"] = 12345
-                after = check_80pct_warnings(state, now_ts=1000.0)
+                after = check_80pct_warnings(state)
                 self.assertEqual(len(after), 2 if in_discussion else 1)
                 self.assertTrue(all("4/5" in warning for warning in after))
                 self.assertEqual(usage["warnings_emitted"], ["discussion_calls", "total_calls"])
-                self.assertEqual(check_80pct_warnings(state, now_ts=1000.0), [])
+                self.assertEqual(check_80pct_warnings(state), [])
 
     def test_usage_parsers_and_readonly_status(self) -> None:
         codex_cum = parse_codex_usage(

@@ -16,7 +16,7 @@ from tests._support import HermeticUnitTestCase, TEST_PYTHON, init_hermetic_git_
 from roundtable_rt import config, engine
 from roundtable_rt.approval_mode import automatic_limit_plan, pending_auto_input
 from roundtable_rt.cli import main as cli_main
-from roundtable_rt.config import render_config_template, validate_config_dict
+from roundtable_rt.config import validate_config_dict
 from roundtable_rt.constants import AUTO_AUTHORIZATION_SOURCE, DEFAULT_LIMITS, STATE_SCHEMA_VERSION
 from roundtable_rt.engine import (
     degrade_participant,
@@ -37,60 +37,19 @@ from roundtable_rt.usage import check_80pct_warnings, check_preflight_budgets, i
 
 
 class ApprovalPolicyUnitTests(unittest.TestCase):
-    def test_time_config_defaults_and_repository_precedence(self):
-        user_path = mock.Mock()
-        user_path.exists.return_value = True
-        repo_path = mock.Mock()
-        repo_path.exists.return_value = True
-        repo_path.is_file.return_value = True
-        repo_path.read_text.return_value = '[defaults]\ntest_timeout = 120\n[limits]\nmax_total_seconds = 300\n'
-        with (
-            mock.patch.object(config, "assert_safe_runtime_location"),
-            mock.patch.object(config, "get_user_config_path", return_value=user_path),
-            mock.patch.object(config, "get_repo_config_path", return_value=repo_path),
-            mock.patch.object(config, "load_config_file", return_value={}) as load_user,
-            mock.patch.object(config, "lstat_is_link_like", return_value=False),
-            mock.patch.object(config, "resolve_default_state_root", return_value=(Path.cwd(), "default", False)),
-            mock.patch.object(config, "probe_state_root_writability", return_value={"writable": True, "error": None}),
-        ):
-            for profile in ("fast", "balanced", "deep"):
-                with self.subTest(profile=profile):
-                    defaults = config.resolve_effective_config(cli_overrides={"defaults.profile": profile})
-                    self.assertIsNone(defaults["values"]["defaults.test_timeout"])
-                    self.assertIsNone(defaults["effective_limits"]["max_total_seconds"])
-                    self.assertEqual(defaults["effective_limits"]["max_call_seconds"], 600)
-            for user_timeout, user_work_limit in ((60, 200), (180, 400)):
-                with self.subTest(user_timeout=user_timeout, user_work_limit=user_work_limit):
-                    load_user.return_value = {
-                        "defaults.test_timeout": user_timeout,
-                        "limits.max_total_seconds": user_work_limit,
-                    }
-                    resolved = config.resolve_effective_config(repo_root=".")
-                    self.assertEqual(resolved["values"]["defaults.test_timeout"], 120)
-                    self.assertEqual(resolved["sources"]["defaults.test_timeout"], "repo")
-                    self.assertEqual(resolved["effective_limits"]["max_total_seconds"], 300)
-                    self.assertEqual(resolved["limit_sources"]["max_total_seconds"], "repo")
-
     def test_config_rejects_time_limits_above_platform_wait_ceiling(self):
-        for key in ("defaults.test_timeout", "limits.max_call_seconds", "limits.max_total_seconds"):
-            with self.subTest(key=key):
-                self.assertEqual(config.validate_config_entry(key, MAX_WAIT_SECONDS), MAX_WAIT_SECONDS)
-                with self.assertRaisesRegex(ValueError, f"must be <= {MAX_WAIT_SECONDS}"):
-                    config.validate_config_entry(key, MAX_WAIT_SECONDS + 1)
+        key = "limits.max_call_seconds"
+        self.assertEqual(config.validate_config_entry(key, MAX_WAIT_SECONDS), MAX_WAIT_SECONDS)
+        with self.assertRaisesRegex(ValueError, f"must be <= {MAX_WAIT_SECONDS}"):
+            config.validate_config_entry(key, MAX_WAIT_SECONDS + 1)
 
-    def test_repo_config_only_accepts_manual_even_when_trusted(self):
-        for trusted in (True, False):
-            with self.subTest(trusted=trusted):
-                accepted, errors = validate_config_dict(
-                    {"approval.mode": "auto"}, is_repo_config=True, trust_repo_config=trusted,
-                )
-                self.assertEqual(accepted, {})
-                self.assertIn("REPO_CONFIG_FORBIDDEN_VALUE", errors[0])
+    def test_repo_config_only_accepts_manual(self):
+        accepted, errors = validate_config_dict({"approval.mode": "auto"}, is_repo_config=True)
+        self.assertEqual(accepted, {})
+        self.assertIn("REPO_CONFIG_FORBIDDEN_VALUE", errors[0])
         accepted, errors = validate_config_dict({"approval.mode": "manual"}, is_repo_config=True)
         self.assertEqual(accepted, {"approval.mode": "manual"})
         self.assertEqual(errors, [])
-        self.assertIn("[approval]", render_config_template("user"))
-        self.assertIn("repo: may require manual approval", render_config_template("repo"))
 
     def test_config_resolution_only_enables_auto_from_user_or_init(self):
         repo_file = mock.Mock()
@@ -118,34 +77,34 @@ class ApprovalPolicyUnitTests(unittest.TestCase):
             self.assertEqual((explicit["values"]["approval.mode"], explicit["sources"]["approval.mode"]), ("manual", "flag"))
             repo_file.read_text.return_value = '[approval]\nmode = "auto"'
             with self.assertRaisesRegex(ValueError, "REPO_CONFIG_FORBIDDEN_VALUE"):
-                config.resolve_effective_config(repo_root=".", trust_repo_config=True)
+                config.resolve_effective_config(repo_root=".")
             user_path.return_value.resolve.return_value = Path.cwd() / "repo-config.toml"
             with self.assertRaisesRegex(ValueError, "REPO_CONFIG_FORBIDDEN_VALUE"):
                 config.resolve_effective_config(repo_root=".", use_repo_config=False)
 
     def test_limit_plan_uses_initial_limits_and_holds_on_any_ceiling(self):
-        initial = {"max_total_calls": 5, "max_total_seconds": 40, "max_discussion_calls": 6}
+        initial = {"max_total_calls": 5, "max_discussion_calls": 6}
         state = {
             "phase": "discuss", "status": "active", "approval": {"initial_limits": initial},
             "limits": {**initial, "max_no_progress": 3},
             "usage": {"total_calls_attempted": 5, "discussion_calls_attempted": 6,
                       "host_test_seconds": 40.0, "no_progress_streak": 0},
         }
-        updates, hold = automatic_limit_plan(state, 1)
+        updates, hold = automatic_limit_plan(state)
         self.assertIsNone(hold)
-        self.assertEqual(updates, {"max_total_calls": 8, "max_total_seconds": 60, "max_discussion_calls": 9})
+        self.assertEqual(updates, {"max_total_calls": 8, "max_discussion_calls": 9})
         state["limits"].update(updates)
         state["usage"].update(total_calls_attempted=8, host_test_seconds=79.5)
         self.assertEqual(
-            automatic_limit_plan(state, 1),
-            ({"max_total_calls": 10, "max_total_seconds": 80}, None),
+            automatic_limit_plan(state),
+            ({"max_total_calls": 10}, None),
         )
         state["usage"]["total_calls_attempted"] = 10
-        updates, hold = automatic_limit_plan(state, 1)
+        updates, hold = automatic_limit_plan(state)
         self.assertEqual(updates, {})
         self.assertIn("AUTO_BUDGET_CEILING", hold)
         state.update(status="paused", halt_reason="SESSION_STATE_TAMPERED: state changed")
-        self.assertEqual(automatic_limit_plan(state, 1), ({}, None))
+        self.assertEqual(automatic_limit_plan(state), ({}, None))
 
     def test_pending_input_requires_host_disposition(self):
         state = {"decision": {"recorded_seq": 3}, "approval": {"user_input_ref": 6}}
@@ -224,14 +183,72 @@ class AutomaticGateUnitTests(unittest.TestCase):
         self.assertIn("work time 1440 min", status["formatted"])
         preflight = check_preflight_budgets(self.state, "codex", "discuss")
         self.assertTrue(preflight["allowed"])
-        self.assertIsNone(preflight["remaining_session_seconds"])
         self.assertEqual(check_80pct_warnings(self.state), [])
-        self.assertEqual(automatic_limit_plan(self.state, 0), ({}, None))
+        self.assertEqual(automatic_limit_plan(self.state), ({}, None))
 
     def test_override_rejects_time_limits_above_platform_wait_ceiling(self):
-        for key in ("max_call_seconds", "max_total_seconds"):
-            with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"must be <= {MAX_WAIT_SECONDS}"):
-                engine.override_limit(self.sid, key, MAX_WAIT_SECONDS + 1, "Test platform bound", True)
+        with self.assertRaisesRegex(ValueError, f"must be <= {MAX_WAIT_SECONDS}"):
+            engine.override_limit(self.sid, "max_call_seconds", MAX_WAIT_SECONDS + 1, "Test platform bound", True)
+
+    def test_status_and_step_ignore_stale_state_limits(self):
+        from roundtable_rt import engine_state
+
+        self.state["limits"]["max_total_seconds"] = 1
+        self.state["usage"]["host_test_seconds"] = 100.0
+        self.state["previous_host_field"] = "stale"
+        with (
+            mock.patch.object(engine_state, "state_path"),
+            mock.patch.object(engine_state, "read_json", return_value=self.state),
+            mock.patch.object(engine_state, "assert_safe_runtime_location"),
+            mock.patch.object(engine, "_load_state", wraps=engine_state._load_state),
+        ):
+            status = get_status(self.sid)
+            result = step_session(self.sid)
+            self.state["limits"]["max_total_seconds"] = 2
+            self.state["active_call"] = {"mode": "write"}
+            self.assertIn("max_total_seconds", engine_state._load_state(self.sid)["limits"])
+        self.assertEqual(status["elapsed_seconds"], 100.0)
+        self.assertNotIn("max_total_seconds", status["limits"])
+        self.assertEqual(result["next_turn"], status["next_turn"])
+        self.assertNotIn("closing_recommendation", result)
+        self.assertNotIn("approval_mode_source", result)
+        self.assertNotIn("Last committed entry", result["status_summary"])
+
+    def test_step_compacts_invocation_without_losing_attempted_mode(self):
+        status = {
+            "phase": "discuss", "status": "active", "approval_mode": "manual", "formatted": "Meeting status",
+            "active_participants": ["codex", "claude"],
+            "next_turn": {"next_speaker": "codex", "role": "participant"},
+        }
+        success = {"ok": True, "entry": {"content": "Reply", "meta": {"token_report": {}}}, "usage": {}}
+        failure = {"ok": False, "warnings": ["Warning"], "remediation_hint": "Inspect", "log_file": "fixture"}
+        with (
+            mock.patch.object(engine, "get_status", return_value=status),
+            mock.patch.object(engine, "_suggest_command"),
+            mock.patch.object(engine, "invoke_participant", side_effect=[success, failure]),
+        ):
+            successful_step = step_session(self.sid, execute=True)
+            failed_step = step_session(self.sid, execute=True)
+        self.assertEqual(successful_step["invocation"], {"ok": True, "entry": {"content": "Reply"}})
+        self.assertEqual(failed_step["invocation"], failure)
+        self.assertEqual(failed_step["executed_turn"]["mode"], "read-only")
+        self.assertIn("meta", success["entry"])
+
+    def test_removed_automatic_limit_does_not_resume_during_replay(self):
+        self.state.update(status="paused", halt_reason="Old budget exhausted")
+        seq = self.emit(
+            "BUDGET_OVERRIDE", "system", "system",
+            meta={
+                "authorization_source": AUTO_AUTHORIZATION_SOURCE,
+                "limits": [{"limit": "max_total_seconds", "new_value": 120}],
+                "resumed": True,
+            },
+        )
+        self.assertEqual(self.state["status"], "paused")
+        self.assertNotIn("max_total_seconds", self.state["limits"])
+        self.assertEqual(self.state["effects_applied_seq"], seq)
+        with self.assertRaisesRegex(ValueError, "Unknown limit: max_total_seconds"):
+            engine.override_limit(self.sid, "max_total_seconds", 120, "Removed limit", True)
 
     def test_run_test_has_no_default_deadline_and_keeps_both_timeout_tails(self):
         proc = mock.Mock(returncode=0)
@@ -642,7 +659,7 @@ class ApprovalFlowTests(HermeticUnitTestCase):
         self.assertEqual(self.start(approval_mode="auto", use_repo_config=False)["approval_mode_source"], "flag")
         repo_config.write_text('[approval]\nmode = "auto"\n', encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "REPO_CONFIG_FORBIDDEN_VALUE"):
-            self.start(trust_repo_config=True)
+            self.start()
 
     def test_only_explicit_roundtable_setting_enables_auto(self):
         with mock.patch.dict(os.environ, {"ROUNDTABLE_APPROVAL_MODE": "auto", "CODEX_APPROVAL_POLICY": "never"}):
@@ -711,7 +728,7 @@ class ApprovalFlowTests(HermeticUnitTestCase):
 
     def test_budget_extends_at_exhaustion_then_stops_and_preserves_other_pauses(self):
         sid = self.start(
-            approval_mode="auto", limits_override={"max_total_calls": 4, "max_discussion_calls": 4, "max_total_seconds": 60},
+            approval_mode="auto", limits_override={"max_total_calls": 4, "max_discussion_calls": 4},
         )["session_id"]
         for used, expected in ((4, 6), (6, 8)):
             state = _load_state(sid)

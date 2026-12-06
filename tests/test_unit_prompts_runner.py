@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -848,7 +848,125 @@ class CliRunnerUnitTests(HermeticUnitTestCase):
         )
 
 
-class CliDispatcherUnitTests(HermeticUnitTestCase):
+class PromptKnowledgeUnitTests(unittest.TestCase):
+    def test_inline_knowledge_matches_only_visible_structured_facts(self) -> None:
+        state = {
+            "id": "fixture", "title": "Knowledge", "agenda": "Check delivery",
+            "mode": "full", "phase": "discuss", "repo_root": "fixture",
+            "configured_participants": ["agy", "codex"],
+            "participants": {"agy": {}, "codex": {}}, "limits": {"max_input_bytes": 8192},
+        }
+        patches = (
+            mock.patch("roundtable_rt.prompts.session_dir", return_value=Path("fixture")),
+            mock.patch("roundtable_rt.prompts.load_role_prompt_text", side_effect=role_text_fixture),
+        )
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        matching = "MATCHING_FACT"
+        inline_only = "INLINE_ONLY_FACT"
+        state["knowledge_entries"] = [{"k_seq": 1, "source": "#2/agy", "text": matching}]
+        state["last_seq"] = 2
+        transcript = [{
+            "seq": 2, "speaker": "agy", "role": "participant", "type": "PROPOSE",
+            "knowledge_updates": [matching, inline_only],
+        }]
+        visible = build_participant_prompt(state, transcript, "codex", "participant", "read-only")
+        self.assertEqual(visible["delivered_knowledge_seq"], 1)
+        self.assertEqual(visible["prompt"].count(matching), 1)
+        self.assertIn("Knowledge: " + inline_only, visible["prompt"])
+
+        state["knowledge_entries"][0]["source"] = "#1/agy"
+        unrelated = build_participant_prompt(state, transcript, "codex", "participant", "read-only")
+        self.assertEqual(unrelated["prompt"].count(matching), 2)
+
+        state["knowledge_entries"][0].update(k_seq=2, source="#2/agy")
+        state["knowledge_entries"].insert(0, {"k_seq": 1, "source": "host", "text": "x" * 8192})
+        over_budget = build_participant_prompt(state, transcript, "codex", "participant", "read-only")
+        self.assertEqual(over_budget["delivered_knowledge_seq"], 0)
+        self.assertIn("Knowledge: " + matching, over_budget["prompt"])
+        self.assertNotIn("K#2", over_budget["prompt"])
+
+
+class CliDispatcherUnitTests(unittest.TestCase):
+    def setUp(self) -> None:
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("ROUNDTABLE_SUBCLI", None)
+
+    def test_watch_emits_on_change_and_heartbeat(self) -> None:
+        from roundtable_rt import cli
+
+        base = {"session_id": "fixture", "phase": "discuss", "last_seq": 1}
+        status = [
+            {**base, "formatted": str(index), "inflight_seconds": index, "last_seq": seq}
+            for index, seq in enumerate((1, 1, 2, 2, 2))
+        ]
+        out = io.StringIO()
+        with (
+            mock.patch.object(cli, "resolve_session_id", return_value="fixture"),
+            mock.patch.object(cli, "get_status", side_effect=status) as polls,
+            mock.patch.object(cli.time, "monotonic", side_effect=[0, 1, 2, 31, 32]),
+            mock.patch.object(cli.time, "sleep", side_effect=[None] * 4 + [KeyboardInterrupt]) as sleep,
+            redirect_stdout(out),
+        ):
+            self.assertEqual(cli_main(["status", "fixture", "--watch", "--json"]), 0)
+        self.assertEqual([json.loads(line) for line in out.getvalue().splitlines()], [status[0], status[2], status[4]])
+        self.assertEqual(polls.call_count, 5)
+        self.assertEqual(sleep.call_args_list, [mock.call(1)] * 5)
+
+    def test_removed_flags_and_budget_suffix_are_rejected(self) -> None:
+        cases = [
+            ["init", "--repo", ".", "--title", "Test", "--agenda", "Test", "--reviewer", "claude"],
+            ["status", "fixture", "--watch", "--interval", "1"],
+            ["config", "init", "--user"],
+            ["view", "fixture", "--transcript"],
+        ]
+        for args in cases:
+            with self.subTest(args=args), redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as caught:
+                cli_main(args)
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn("unrecognized arguments", err.getvalue())
+            self.assertNotIn("Traceback", err.getvalue())
+        with self.assertRaisesRegex(ValueError, "Expected cli:max_tokens"):
+            _parse_token_budgets(["codex:1000:strict"])
+
+    def test_init_excerpt_reads_stdin_with_shared_bound(self) -> None:
+        from roundtable_rt import cli
+
+        args = ["init", "--repo", "fixture", "--title", "Test", "--agenda", "Test", "--excerpt-file", "-"]
+        with (
+            mock.patch.object(cli, "init_session", return_value={}) as start,
+            mock.patch.object(sys, "stdin", mock.Mock(buffer=io.BytesIO(b"Excerpt"))),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(cli_main(args), 0)
+        self.assertEqual(start.call_args.kwargs["excerpt"], "Excerpt")
+
+        with (
+            mock.patch.object(cli, "MAX_TEXT_FILE_BYTES", 2),
+            mock.patch.object(sys, "stdin", mock.Mock(buffer=io.BytesIO(b"Excerpt"))),
+            redirect_stderr(io.StringIO()) as err,
+            self.assertRaises(SystemExit) as caught,
+        ):
+            cli_main(args)
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("exceeds 2 bytes", err.getvalue())
+
+    def test_run_test_stdout_has_one_excerpt(self) -> None:
+        from roundtable_rt import cli
+
+        out = io.StringIO()
+        result = {
+            "test": {"status": "pass", "output_excerpt": "test output"},
+            "entry": {"seq": 42, "content": "test output"},
+        }
+        with mock.patch.object(cli, "run_test_command", return_value=result), redirect_stdout(out):
+            self.assertEqual(cli_main(["run-test", "fixture", "--command", "test"]), 0)
+        self.assertEqual(out.getvalue().count("test output"), 1)
+        self.assertEqual(json.loads(out.getvalue()), {"test": result["test"], "entry_seq": 42})
+
     def test_parsers_and_subcli_host_only_guards(self) -> None:
         self.assertEqual(
             _parse_participant_models(["agy:gemini-4-neon-high", "codex:gpt-5.4", "claude:claude-sonnet-4-6"]),
@@ -859,11 +977,11 @@ class CliDispatcherUnitTests(HermeticUnitTestCase):
             {"agy": "high", "codex": "medium", "claude": "high"},
         )
         self.assertEqual(
-            _parse_token_budgets(["agy:40000", "codex:50000:strict", "claude:20000"]),
+            _parse_token_budgets(["agy:40000", "codex:50000", "claude:20000"]),
             {
-                "agy": {"max_tokens": 40000, "strict": False},
-                "codex": {"max_tokens": 50000, "strict": True},
-                "claude": {"max_tokens": 20000, "strict": False},
+                "agy": {"max_tokens": 40000},
+                "codex": {"max_tokens": 50000},
+                "claude": {"max_tokens": 20000},
             },
         )
 
@@ -896,7 +1014,7 @@ class _FakeClock:
 
 
 class CallDeadlineTests(unittest.TestCase):
-    """Inactivity and work-budget deadlines driven by a fake clock (no real waiting)."""
+    """Inactivity deadlines driven by a fake clock (no real waiting)."""
 
     def setUp(self) -> None:
         self.clock = _FakeClock()
@@ -905,7 +1023,7 @@ class CallDeadlineTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def test_output_resets_the_inactivity_deadline(self) -> None:
-        deadline = cli_runner_module._CallDeadline(mock.Mock(args=["codex"]), 10, None)
+        deadline = cli_runner_module._CallDeadline(mock.Mock(args=["codex"]), 10)
         self.clock.now = 108.0
         self.assertEqual(deadline.remaining(), 2.0)
         deadline.note_output()
@@ -914,25 +1032,12 @@ class CallDeadlineTests(unittest.TestCase):
         self.clock.now = 118.0
         with self.assertRaises(subprocess.TimeoutExpired) as caught:
             deadline.remaining()
-        self.assertNotIsInstance(caught.exception, cli_runner_module._WorkTimeBudgetExpired)
         self.assertEqual(caught.exception.timeout, 10)
-
-    def test_work_budget_caps_the_wait_even_with_steady_output(self) -> None:
-        deadline = cli_runner_module._CallDeadline(mock.Mock(args=["codex"]), 10, 12.0)
-        self.clock.now = 105.0
-        deadline.note_output()
-        self.clock.now = 111.5
-        deadline.note_output()
-        self.assertEqual(deadline.remaining(), 0.5)
-        self.clock.now = 112.0
-        with self.assertRaises(cli_runner_module._WorkTimeBudgetExpired) as caught:
-            deadline.remaining()
-        self.assertEqual(caught.exception.timeout, 12.0)
 
     def test_wait_for_exit_polls_until_exit_or_deadline(self) -> None:
         proc = mock.Mock(args=["codex"])
         proc.wait.side_effect = [subprocess.TimeoutExpired(["codex"], 1), None]
-        cli_runner_module._CallDeadline(proc, 10, None).wait_for_exit()
+        cli_runner_module._CallDeadline(proc, 10).wait_for_exit()
         self.assertEqual(proc.wait.call_count, 2)
         self.assertEqual(proc.wait.call_args_list[0], mock.call(timeout=10.0))
 
@@ -943,7 +1048,7 @@ class CallDeadlineTests(unittest.TestCase):
         stuck = mock.Mock(args=["codex"])
         stuck.wait.side_effect = expire
         with self.assertRaises(subprocess.TimeoutExpired):
-            cli_runner_module._CallDeadline(stuck, 10, None).wait_for_exit()
+            cli_runner_module._CallDeadline(stuck, 10).wait_for_exit()
         self.assertEqual(stuck.wait.call_count, 1)
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -129,43 +130,34 @@ class RoundtableConfigTests(unittest.TestCase):
     def test_template_matches_schema_and_contributes_zero_overrides(self) -> None:
         # `config init` renders the template from CONFIG_SCHEMA; there is no checked-in copy to drift.
         self.assertFalse((SKILL_SRC / "templates").exists(), "static config template was retired")
-        generated = render_config_template("user")
+        for scope in ("user", "repo"):
+            with self.subTest(scope=scope):
+                options = [opt for opt in CONFIG_SCHEMA if scope == "user" or opt.repo_policy != "forbidden"]
+                template = render_config_template(scope)
+                self.assertEqual(parse_toml_subset(template), {})
 
-        # Untouched template parses cleanly and pins zero overrides
-        self.assertEqual(parse_toml_subset(generated), {})
-
-        # Every schema option must appear documented in the template
-        for opt in CONFIG_SCHEMA:
-            self.assertIn(f"[{opt.section}]", generated)
-            self.assertIn(f"# {opt.name} = ", generated)
-
-        # Repo template excludes forbidden keys
-        repo_tpl = render_config_template("repo")
-        self.assertEqual(parse_toml_subset(repo_tpl), {})
-        self.assertNotIn("[storage]", repo_tpl)
-        self.assertNotIn("[cli]", repo_tpl)
-        self.assertIn("[defaults]", repo_tpl)
-        self.assertIn("[models]", repo_tpl)
-        self.assertIn("[effort]", repo_tpl)
-        self.assertIn("[approval]", repo_tpl)
-        self.assertIn("allowed: manual; default: \"manual\"; repo: may require manual approval", repo_tpl)
-        for template in (generated, repo_tpl):
-            self.assertIn("participant calls and host run-test commands. Excludes idle time and user waits.", template)
+                lines = template.splitlines()
+                sections = {line for line in lines if line.startswith("[")}
+                self.assertEqual(sections, {f"[{opt.section}]" for opt in options})
+                examples = parse_toml_subset("\n".join(
+                    line[2:] if re.fullmatch(r"# [A-Za-z0-9_]+ = .+", line) else line
+                    for line in lines
+                ))
+                self.assertEqual(examples.keys(), {opt.key for opt in options})
+                self.assertEqual(examples["approval.mode"], "manual")
 
         # Optional tomllib parity check on Python 3.11+
         if sys.version_info >= (3, 11):
             import tomllib  # type: ignore[import-not-found]
 
             sample = (
-                '[defaults]\nprofile = "fast"\nreview_policy = "all"\ntest_timeout = 120\n'
-                'status_interval = 0.5\nparticipants = ["agy", "codex"]\n'
+                '[defaults]\nprofile = "fast"\nreview_policy = "all"\n'
+                'participants = ["agy", "codex"]\n'
                 '[token_budgets.codex]\nstrict = true\n'
             )
             ours = parse_toml_subset(sample)
             stdlib = tomllib.loads(sample)
             self.assertEqual(ours["defaults.profile"], stdlib["defaults"]["profile"])
-            self.assertEqual(ours["defaults.test_timeout"], stdlib["defaults"]["test_timeout"])
-            self.assertEqual(ours["defaults.status_interval"], stdlib["defaults"]["status_interval"])
             self.assertEqual(ours["defaults.participants"], stdlib["defaults"]["participants"])
             self.assertEqual(ours["token_budgets.codex.strict"], stdlib["token_budgets"]["codex"]["strict"])
 
@@ -177,7 +169,6 @@ class RoundtableConfigTests(unittest.TestCase):
             "claude = 'claude-sonnet-4-6'\n"
             '[defaults]\n'
             'participants = ["agy", "codex"]\n'
-            'status_interval = 2.5\n'
             '[token_budgets.codex]\n'
             'strict = true\n'
         )
@@ -185,12 +176,11 @@ class RoundtableConfigTests(unittest.TestCase):
         self.assertEqual(parsed["models.codex"], "gpt-5.4")
         self.assertEqual(parsed["models.claude"], "claude-sonnet-4-6")
         self.assertEqual(parsed["defaults.participants"], ["agy", "codex"])
-        self.assertEqual(parsed["defaults.status_interval"], 2.5)
         self.assertTrue(parsed["token_budgets.codex.strict"])
 
         # Strings containing `#` must not truncate
-        with_hash = '[defaults]\nreview_base = "feat#123"\n'
-        self.assertEqual(parse_toml_subset(with_hash)["defaults.review_base"], "feat#123")
+        with_hash = '[models]\ncodex = "feat#123"\n'
+        self.assertEqual(parse_toml_subset(with_hash)["models.codex"], "feat#123")
 
         # Unsupported or malformed constructs must raise ValueError
         bad_cases = [
@@ -213,21 +203,21 @@ class RoundtableConfigTests(unittest.TestCase):
         before_mode = stat.S_IMODE(repo.stat().st_mode)
 
         # User config init + set + unset preserves comments and uses 0600/0700
-        self._run(self.config_sh, ["init", "--user"])
+        self._run(self.config_sh, ["init"])
         assert_private_mode(self, self.user_cfg, 0o600)
         assert_private_mode(self, self.user_cfg.parent, 0o700)
+        user_comment = "# User note preserved by config edits"
+        with self.user_cfg.open("a", encoding="utf-8") as config_file:
+            config_file.write(f"\n{user_comment}\n")
 
-        self._run(self.config_sh, ["set", "models.codex", "gpt-5.4", "--user"])
+        self._run(self.config_sh, ["set", "models.codex", "gpt-5.4"])
         self._run(self.config_sh, ["set", "effort.claude", "high"])
         self._run(self.config_sh, ["set", "defaults.profile", "fast"])
         content = self.user_cfg.read_text(encoding="utf-8")
-        self.assertIn("# Roundtable Agents Configuration File", content)
-        self.assertIn('codex = "gpt-5.4"', content)
-        self.assertIn('claude = "high"', content)
-        self.assertIn('profile = "fast"', content)
-
-        # Commented template description lines remain intact
-        self.assertIn("Explicit Codex sub-CLI model", content)
+        self.assertEqual(parse_toml_subset(content), {
+            "models.codex": "gpt-5.4", "effort.claude": "high", "defaults.profile": "fast",
+        })
+        self.assertIn(user_comment, content.splitlines())
 
         # get / show / validate
         _, out, _ = self._run(self.config_sh, ["get", "models.codex"])
@@ -237,15 +227,10 @@ class RoundtableConfigTests(unittest.TestCase):
         self._run(self.config_sh, ["validate"])
 
         # unset comments key back out without stripping comments
-        self._run(self.config_sh, ["unset", "models.codex", "--user"])
-        self.assertNotIn("models.codex", parse_toml_subset(self.user_cfg.read_text(encoding="utf-8")))
-        self.assertIn("Explicit Codex sub-CLI model", self.user_cfg.read_text(encoding="utf-8"))
-
-        for args in (["init"], ["set", "defaults.profile", "deep"], ["unset", "defaults.profile"]):
-            with self.subTest(command=args[0]):
-                rc, _, err = self._run(self.config_sh, [*args, "--user", "--repo", str(repo)], expect_ok=False)
-                self.assertNotEqual(rc, 0)
-                self.assertIn("not allowed with argument", err)
+        self._run(self.config_sh, ["unset", "models.codex"])
+        content = self.user_cfg.read_text(encoding="utf-8")
+        self.assertNotIn("models.codex", parse_toml_subset(content))
+        self.assertIn(user_comment, content.splitlines())
 
         # Repo config init + set must NOT chmod the repo root
         self._run(self.config_sh, ["init", "--repo", str(repo)])
@@ -263,7 +248,7 @@ class RoundtableConfigTests(unittest.TestCase):
         repo = _init_git_repo(self.tmp / "sec-repo")
 
         # Secret pattern rejected in config set
-        rc, _, err = self._run(self.config_sh, ["set", "defaults.review_base", "sk-1234567890abcdef123456"], expect_ok=False)
+        rc, _, err = self._run(self.config_sh, ["set", "models.codex", "sk-1234567890abcdef123456"], expect_ok=False)
         self.assertNotEqual(rc, 0)
         self.assertIn("SECRET_VALUE_FORBIDDEN", err)
 
@@ -315,7 +300,7 @@ class RoundtableConfigTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("STATE_DIR_INSIDE_REPO", err)
 
-    def test_precedence_repo_limits_profile_and_trust(self) -> None:
+    def test_precedence_repo_limits_and_profile(self) -> None:
         repo = _init_git_repo(self.tmp / "prec-repo")
 
         self.user_cfg.parent.mkdir(parents=True, exist_ok=True)
@@ -340,7 +325,6 @@ class RoundtableConfigTests(unittest.TestCase):
             '[defaults]\n'
             'profile = "deep"\n'
             'review_policy = "all"\n'
-            'host = "codex"\n'
             '[models]\n'
             'codex = "repo-codex"\n'
             '[effort]\n'
@@ -365,10 +349,6 @@ class RoundtableConfigTests(unittest.TestCase):
         self.assertEqual(init_res["participant_models"]["codex"], "repo-codex")
         self.assertEqual(init_res["participant_efforts"]["codex"], "low")
         self.assertEqual(init_res["participant_efforts"]["claude"], "medium")
-        self.assertEqual(init_res["repo_config_skipped"], [
-            {"key": "defaults.host", "reason": "requires --trust-repo-config"},
-        ])
-
         state = json.loads((self.state_dir / "sessions" / init_res["session_id"] / "state.json").read_text(encoding="utf-8"))
         self.assertEqual(state["limits"]["max_total_calls"], 50)
         self.assertEqual(state["limits"]["max_discussion_calls"], 10)
@@ -382,15 +362,15 @@ class RoundtableConfigTests(unittest.TestCase):
                 self.assertEqual(state["token_budgets"][participant]["max_tokens"], cap)
                 self.assertEqual(state["config_snapshot"]["sources"][f"token_budgets.{participant}.max_tokens"], "repo")
 
-        # Trust allows the host override. Explicit flags still win over repository defaults.
+        # Explicit flags win over repository defaults.
         _, out2, _ = self._run(
             self.meeting_sh,
             [
                 "init",
                 "--repo", str(repo),
-                "--title", "Trusted Repo",
-                "--agenda", "Check trusted mode",
-                "--trust-repo-config",
+                "--title", "Explicit Flags",
+                "--agenda", "Check precedence",
+                "--host", "codex",
                 "--model", "codex:flag-codex",
                 "--effort", "codex:high",
                 "--max-total-calls", "40",
@@ -470,11 +450,11 @@ class RoundtableConfigTests(unittest.TestCase):
         self.assertIn("model_reasoning_effort=low", calls[0]["args"])
         self.assertIn("model_reasoning_effort=high", calls[1]["args"])
 
-    def test_removed_auto_export_key_warns_and_manual_export_uses_dir(self) -> None:
+    def test_stale_export_keys_warn_and_export_uses_default(self) -> None:
         repo = _init_git_repo(self.tmp / "export-repo")
         custom_state = self.tmp / "cfg-custom-state"
 
-        # The legacy export.auto_to_repo key is ignored. The repository sets the manual export directory.
+        # Removed export settings warn in both configuration layers.
         self.user_cfg.parent.mkdir(parents=True, exist_ok=True)
         self.user_cfg.write_text(
             f"[storage]\nstate_dir = '{custom_state}'\n"
@@ -506,21 +486,22 @@ class RoundtableConfigTests(unittest.TestCase):
             any("UNKNOWN_CONFIG_KEY: export.auto_to_repo" in w for w in init_res["config_warnings"]),
             init_res["config_warnings"],
         )
+        self.assertEqual(sum("UNKNOWN_CONFIG_KEY: export.dir" in w for w in init_res["config_warnings"]), 2)
 
         # Completing the session never exports automatically.
         _, comp_out, _ = self._run(self.meeting_sh, ["phase", sid, "complete"], env=env_no_state)
         comp_res = json.loads(comp_out)
         self.assertNotIn("auto_export", comp_res)
-        exported_dir = repo / ".roundtable" / "archive" / sid
+        exported_dir = repo / ".roundtable" / "sessions" / sid
         self.assertFalse(exported_dir.exists())
 
         self._run(
-            self.meeting_sh, ["export", sid, "--to-repo", "--out", ".roundtable/one-off"], env=env_no_state,
+            self.meeting_sh, ["export", sid, "--out", ".roundtable/one-off"], env=env_no_state,
         )
         self.assertTrue((repo / ".roundtable" / "one-off" / "transcript.md").is_file())
         self.assertFalse(exported_dir.exists())
 
-        self._run(self.meeting_sh, ["export", sid, "--to-repo"], env=env_no_state)
+        self._run(self.meeting_sh, ["export", sid], env=env_no_state)
         self.assertTrue((exported_dir / "transcript.md").is_file())
         self.assertEqual((repo / ".roundtable" / ".gitignore").read_text(encoding="utf-8"), "*\n")
 
@@ -528,10 +509,9 @@ class RoundtableConfigTests(unittest.TestCase):
         from roundtable_rt.config import (
             load_config_file,
             validate_config_dict,
-            validate_export_dir,
         )
 
-        # 1) Trust policy matrix: forbidden keys fail even with trust_repo_config=True
+        # 1) Repository-forbidden settings are rejected
         for forbidden_key, sample_val, expected_hint in (
             ("storage.state_dir", "/tmp/evil", "set in user config or env instead"),
             ("cli.codex_bin", "/tmp/evil", "set in user config or env instead"),
@@ -541,23 +521,19 @@ class RoundtableConfigTests(unittest.TestCase):
             ("cli.codex_env", ["CODEX_HOME=/tmp/codex"], "set in user config instead"),
             ("cli.claude_env", ["CLAUDE_CONFIG_DIR=/tmp/claude"], "set in user config instead"),
         ):
-            _, errs = validate_config_dict({forbidden_key: sample_val}, is_repo_config=True, trust_repo_config=True)
-            self.assertTrue(any(forbidden_key in e for e in errs), f"{forbidden_key} must stay forbidden even when trusted")
+            _, errs = validate_config_dict({forbidden_key: sample_val}, is_repo_config=True)
+            self.assertTrue(any(forbidden_key in e for e in errs), f"{forbidden_key} must stay forbidden")
             self.assertTrue(any(expected_hint in e for e in errs), f"{forbidden_key} error should include {expected_hint!r}: {errs}")
 
-        # 2) trusted_only blocked untrusted, allowed trusted
+        # 2) The host, roster, and strict accounting are user-only
         for key, val in (
             ("defaults.host", "codex"),
             ("defaults.participants", ["codex", "claude"]),
             ("token_budgets.codex.strict", True),
         ):
-            _, errs_untrusted = validate_config_dict({key: val}, is_repo_config=True, trust_repo_config=False)
-            self.assertTrue(errs_untrusted, f"{key} should be blocked in untrusted repo config")
-            _, errs_trusted = validate_config_dict({key: val}, is_repo_config=True, trust_repo_config=True)
-            self.assertEqual(errs_trusted, [], f"{key} should pass in trusted repo config: {errs_trusted}")
-
-        export_config = {"export.dir": ".roundtable/custom"}
-        self.assertEqual(validate_config_dict(export_config, is_repo_config=True), (export_config, []))
+            _, repo_errors = validate_config_dict({key: val}, is_repo_config=True)
+            self.assertIn("REPO_CONFIG_FORBIDDEN_KEY", repo_errors[0])
+            self.assertEqual(validate_config_dict({key: val}), ({key: val}, []))
 
         # 3) Host does not need to be in participants; invalid participants fail validation while
         #    removed keys such as defaults.moderator are ignored with a warning.
@@ -576,13 +552,9 @@ class RoundtableConfigTests(unittest.TestCase):
         self.assertFalse(any("defaults.moderator" in e for e in errs_cross))
         self.assertTrue(any("UNKNOWN_CONFIG_KEY: defaults.moderator" in w for w in cross_warnings))
 
-        # 5) Escape sequences, export.dir traversal rejection, symlink config rejection, unset on missing file
-        escaped = parse_toml_subset('[defaults]\nreview_base = "line1\\nline2\\t\\"q\\"\\\\"\n')
-        self.assertEqual(escaped["defaults.review_base"], 'line1\nline2\t"q"\\')
-
-        for bad_export in ("", "/abs/.roundtable/x", ".roundtable", ".roundtable/../x", "other/x", ".roundtable/.git/x"):
-            with self.assertRaises(ValueError):
-                validate_export_dir(bad_export)
+        # 5) Escape sequences, symlink config rejection, and unset on missing file
+        escaped = parse_toml_subset('[models]\ncodex = "line1\\nline2\\t\\"q\\"\\\\"\n')
+        self.assertEqual(escaped["models.codex"], 'line1\nline2\t"q"\\')
 
         real_cfg = self.tmp / "real.toml"
         real_cfg.write_text('[defaults]\nreview_policy = "all"\n', encoding="utf-8")
@@ -663,12 +635,12 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self.config_file.parent.mkdir(parents=True, exist_ok=True)
         self.config_file.write_text("[token_budgets.codex]\nstrict = true\n", encoding="utf-8")
 
-        meeting = self._start_meeting(repo, "--token-budget", "codex:1000", "--token-budget", "claude:2000:strict")
+        meeting = self._start_meeting(repo, "--token-budget", "codex:1000", "--token-budget", "claude:2000")
         state_path = self.state_dir / "sessions" / meeting["session_id"] / "state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
         self.assertEqual(state["token_budgets"], {
             "codex": {"max_tokens": 1000, "strict": True},
-            "claude": {"max_tokens": 2000, "strict": True},
+            "claude": {"max_tokens": 2000, "strict": False},
         })
 
     def test_removed_cross_implement_key_is_ignored_and_decide_keeps_lead_proposer(self) -> None:
@@ -698,7 +670,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         result = self._run_meeting(
             repo, "decide", meeting["session_id"], "--decision-id", "D-1",
             "--chosen", "Example", "--rationale", "Exercise the decision flags", "--scope", "src",
-            "--lead-proposer", "codex", "--implementer", "codex", "--reviewer", "claude",
+            "--lead-proposer", "codex", "--implementer", "codex", "--reviewers", "claude",
         )
         decision = json.loads(result.stdout)
         self.assertEqual(decision["decision"]["lead_proposer"], "codex")
@@ -739,7 +711,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
             encoding="utf-8",
         )
         repo_config = repo / ".roundtable.toml"
-        repo_config.write_text('[defaults]\nreview_policy = "all"\nhost = "codex"\n', encoding="utf-8")
+        repo_config.write_text('[defaults]\nreview_policy = "all"\n', encoding="utf-8")
         preview = self._run_config(repo / "src", "show", "--setup", "--json")
         self.assertEqual(preview.returncode, 0, preview.stderr)
         payload = json.loads(preview.stdout)
@@ -758,14 +730,10 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         blind_rounds = payload["settings"]["defaults.blind_rounds"]
         self.assertEqual((blind_rounds["recommended"], blind_rounds["min"], blind_rounds["max"]), (1, 0, 4))
         self.assertNotIn("choices", blind_rounds)
-        self.assertEqual(payload["repo_skipped"][0]["key"], "defaults.host")
         self.assertNotIn("user-only-cli", preview.stdout)
         self.assertEqual(sorted(self.state_dir.rglob("*")), previous_state)
-        self.assertEqual(repo_config.read_text(), '[defaults]\nreview_policy = "all"\nhost = "codex"\n')
+        self.assertEqual(repo_config.read_text(), '[defaults]\nreview_policy = "all"\n')
 
-        trusted = self._run_config(repo, "show", "--setup", "--trust-repo-config", "--json")
-        self.assertEqual(trusted.returncode, 0, trusted.stderr)
-        self.assertEqual(json.loads(trusted.stdout)["repo_skipped"], [])
         self._start_meeting(repo)
         later = self._run_config(repo, "show", "--setup")
         self.assertEqual(later.returncode, 0, later.stderr)
@@ -827,7 +795,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self._run_meeting(
             repo, "decide", session_id, "--decision-id", "D-1",
             "--chosen", "Example", "--rationale", "Exercise direct checkout implementation", "--scope", "src",
-            "--implementer", "codex", "--reviewer", "claude", "--allowed-path", "src/",
+            "--implementer", "codex", "--reviewers", "claude", "--allowed-path", "src/",
         )
         entered = self._run_meeting(repo, "phase", session_id, "implement", "--user-approved")
         work_root_path = Path(json.loads(entered.stdout)["work_root"])
@@ -904,7 +872,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self._run_meeting(
             linked, "decide", sid, "--decision-id", "D-EXT",
             "--chosen", "External worktree edit", "--rationale", "First-class external worktree", "--scope", "src",
-            "--implementer", "codex", "--reviewer", "claude", "--allowed-path", "src/",
+            "--implementer", "codex", "--reviewers", "claude", "--allowed-path", "src/",
         )
         entered = json.loads(self._run_meeting(linked, "phase", sid, "implement", "--user-approved").stdout)
         self.assertEqual(Path(entered["work_root"]), linked.resolve())
@@ -944,7 +912,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         )
         repo_config = repo / ".roundtable.toml"
         repo_config.write_text(
-            '[defaults]\nmode = "full"\nreview_policy = "all"\nhost = "codex"\n',
+            '[defaults]\nmode = "full"\nreview_policy = "all"\n',
             encoding="utf-8",
         )
 
@@ -968,10 +936,9 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self.assertEqual(setup["base_settings"]["defaults.profile"], {"value": "deep", "source": "user"})
         self.assertEqual(setup["base_settings"]["defaults.mode"], {"value": "full", "source": "repo"})
         self.assertEqual(setup["base_settings"]["defaults.review_policy"], {"value": "all", "source": "repo"})
-        self.assertEqual(setup["repo_skipped"][0]["key"], "defaults.host")
         self.assertEqual(
             repo_config.read_text(encoding="utf-8"),
-            '[defaults]\nmode = "full"\nreview_policy = "all"\nhost = "codex"\n',
+            '[defaults]\nmode = "full"\nreview_policy = "all"\n',
         )
 
         # Without a recipe, base_settings matches settings and recipe_overrides is empty
@@ -987,18 +954,13 @@ class RoundtableSetupTests(HermeticUnitTestCase):
                 {"value": entry["value"], "source": entry["source"]},
             )
 
-        # --no-repo-config and --trust-repo-config apply identically to settings and base_settings
+        # The repo bypass applies to both setup and base settings.
         no_repo = self._run_config(repo, "show", "--setup", "--recipe", "brainstorm", "--no-repo-config", "--json")
         self.assertEqual(no_repo.returncode, 0, no_repo.stderr)
         no_repo_setup = json.loads(no_repo.stdout)
         self.assertEqual(no_repo_setup["settings"]["defaults.review_policy"]["value"], "single")
         self.assertEqual(no_repo_setup["base_settings"]["defaults.review_policy"], {"value": "single", "source": "user"})
         self.assertEqual(no_repo_setup["base_settings"]["defaults.mode"], {"value": "full", "source": "user"})
-
-        trusted_bs = self._run_config(repo, "show", "--setup", "--recipe", "brainstorm", "--trust-repo-config", "--json")
-        self.assertEqual(trusted_bs.returncode, 0, trusted_bs.stderr)
-        trusted_setup = json.loads(trusted_bs.stdout)
-        self.assertEqual(trusted_setup["repo_skipped"], [])
 
         text_preview = self._run_config(repo, "show", "--setup", "--recipe", "brainstorm")
         self.assertEqual(text_preview.returncode, 0, text_preview.stderr)
@@ -1020,20 +982,20 @@ class RoundtableSetupTests(HermeticUnitTestCase):
 
         # Unknown keys already present in a config file are ignored with a warning, never fatal.
         repo_config.write_text(
-            '[defaults]\nmode = "full"\nreview_policy = "all"\nhost = "codex"\nfuture_option = 1\n',
+            '[defaults]\nmode = "full"\nreview_policy = "all"\nfuture_option = 1\n',
             encoding="utf-8",
         )
         warn_preview = self._run_config(repo, "show", "--setup", "--json")
         self.assertEqual(warn_preview.returncode, 0, warn_preview.stderr)
         warn_setup = json.loads(warn_preview.stdout)
         self.assertTrue(any("UNKNOWN_CONFIG_KEY: defaults.future_option" in w for w in warn_setup["warnings"]))
-        validated = self._run_config(repo, "validate", "--repo", str(repo), "--trust-repo-config", "--json")
+        validated = self._run_config(repo, "validate", "--repo", str(repo), "--json")
         self.assertEqual(validated.returncode, 0, validated.stderr)
         validated_json = json.loads(validated.stdout)
         self.assertTrue(validated_json["ok"])
         self.assertTrue(any("defaults.future_option" in w for w in validated_json["warnings"]))
         repo_config.write_text(
-            '[defaults]\nmode = "full"\nreview_policy = "all"\nhost = "codex"\n',
+            '[defaults]\nmode = "full"\nreview_policy = "all"\n',
             encoding="utf-8",
         )
 
@@ -1067,7 +1029,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self.assertEqual(status_json["recipe"], "brainstorm")
         self.assertIn("recipe brainstorm", status_json["formatted"])
 
-        view_json = json.loads(self._run_meeting(repo, "view", sid, "--transcript", "--json").stdout)
+        view_json = json.loads(self._run_meeting(repo, "view", sid, "--json").stdout)
         self.assertEqual(view_json["recipe"], "brainstorm")
 
         listed = json.loads(self._run_meeting(repo, "list").stdout)["sessions"]
@@ -1075,7 +1037,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self.assertEqual(row["recipe"], "brainstorm")
 
         # Tier 1 review starts in review phase and defaults to HEAD in Git repos
-        review = self._start_meeting(repo, "--recipe", "review", "--reviewer", "claude")
+        review = self._start_meeting(repo, "--recipe", "review", "--reviewers", "claude")
         self.assertEqual(review["recipe"], "review")
         self.assertEqual(review["mode"], "review")
         self.assertEqual(review["phase"], "review")
@@ -1149,7 +1111,7 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self.assertEqual([row["id"] for row in listed], [sid])
         status_out = json.loads(self._run_meeting(other, "status", "--repo", str(repo), "--json").stdout)
         self.assertEqual(status_out["session_id"], sid)
-        view_out = json.loads(self._run_meeting(repo, "view", "--transcript", "--json").stdout)
+        view_out = json.loads(self._run_meeting(repo, "view", "--json").stdout)
         self.assertEqual(view_out["session_id"], sid)
 
         # Full mode works directly under default project-local state

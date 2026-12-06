@@ -86,7 +86,7 @@ class ConfigOption:
     value_type: str  # "str" | "int" | "float" | "bool" | "str_list"
     default: Any
     description: str
-    repo_policy: str  # "safe" | "manual_only" | "trusted_only" | "forbidden"
+    repo_policy: str  # "safe" | "manual_only" | "forbidden"
     choices: tuple[str, ...] | None = None
     min_value: int | float | None = None
     example: Any = None
@@ -124,20 +124,6 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         example="~/.local/state/roundtable",
         env_var="ROUNDTABLE_STATE_DIR",
     ),
-    # [export]
-    ConfigOption(
-        key="export.dir",
-        section="export",
-        name="dir",
-        value_type="str",
-        default=None,
-        description=(
-            "Optional default destination under <repo>/.roundtable/ for `roundtable export --to-repo` "
-            "(for example: .roundtable/archive). Must remain strictly inside .roundtable/."
-        ),
-        repo_policy="safe",
-        example=".roundtable/sessions",
-    ),
     # [defaults]
     ConfigOption(
         key="defaults.host",
@@ -146,7 +132,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         value_type="str",
         default=DEFAULT_HOST,
         description="Default interactive host CLI (orchestrator and moderator; agy, codex, or claude).",
-        repo_policy="trusted_only",
+        repo_policy="forbidden",
         choices=PARTICIPANTS,
         example="agy",
         nullable=False,
@@ -161,7 +147,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
             "Default sub-CLI meeting participant roster (at least 2 of agy, codex, claude). "
             "Unset defaults to [agy, codex, claude]."
         ),
-        repo_policy="trusted_only",
+        repo_policy="forbidden",
         choices=PARTICIPANTS,
         example=["agy", "codex", "claude"],
     ),
@@ -211,40 +197,6 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         description="Default reviewer assignment. Use all to assign every eligible participant when reviewers are omitted.",
         repo_policy="safe",
         choices=REVIEW_POLICIES,
-        nullable=False,
-    ),
-    ConfigOption(
-        key="defaults.review_base",
-        section="defaults",
-        name="review_base",
-        value_type="str",
-        default=None,
-        description="Default base ref for standalone review mode (for example: HEAD, main, or dirty).",
-        repo_policy="safe",
-        example="HEAD",
-    ),
-    ConfigOption(
-        key="defaults.test_timeout",
-        section="defaults",
-        name="test_timeout",
-        value_type="int",
-        default=None,
-        description="Timeout in seconds for host-executed `roundtable run-test` commands (unset allows any duration).",
-        repo_policy="safe",
-        min_value=1,
-        max_value=MAX_WAIT_SECONDS,
-        example=300,
-    ),
-    ConfigOption(
-        key="defaults.status_interval",
-        section="defaults",
-        name="status_interval",
-        value_type="float",
-        default=1.0,
-        description="Default polling interval in seconds for `roundtable status --watch`.",
-        repo_policy="safe",
-        min_value=0.1,
-        example=1.0,
         nullable=False,
     ),
     # [models]
@@ -333,21 +285,6 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         example=DEFAULT_LIMITS["max_no_progress"],
     ),
     ConfigOption(
-        key="limits.max_total_seconds",
-        section="limits",
-        name="max_total_seconds",
-        value_type="int",
-        default=None,
-        description=(
-            "Maximum recorded work time in seconds for participant calls and host run-test commands. "
-            "Excludes idle time and user waits. Unset disables the work time cap."
-        ),
-        repo_policy="safe",
-        min_value=1,
-        max_value=MAX_WAIT_SECONDS,
-        example=2700,
-    ),
-    ConfigOption(
         key="limits.max_call_seconds",
         section="limits",
         name="max_call_seconds",
@@ -369,17 +306,6 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         repo_policy="safe",
         min_value=512,
         example=DEFAULT_LIMITS["max_input_bytes"],
-    ),
-    ConfigOption(
-        key="limits.max_readonly_retries",
-        section="limits",
-        name="max_readonly_retries",
-        value_type="int",
-        default=None,
-        description="Transient retry count for read-only sub-CLI calls (unset inherits from profile; balanced=1).",
-        repo_policy="safe",
-        min_value=1,
-        example=DEFAULT_LIMITS["max_readonly_retries"],
     ),
     # [token_budgets.<adapter>]
     *(
@@ -404,7 +330,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
                 value_type="bool",
                 default=False,
                 description=adapter.token_budget_strict_description,
-                repo_policy="trusted_only",
+                repo_policy="forbidden",
                 example=False,
                 nullable=False,
             ),
@@ -476,7 +402,6 @@ SCHEMA_BY_KEY: dict[str, ConfigOption] = {opt.key: opt for opt in CONFIG_SCHEMA}
 
 SECTION_ORDER: tuple[str, ...] = (
     "storage",
-    "export",
     "approval",
     "defaults",
     "models",
@@ -488,7 +413,6 @@ SECTION_ORDER: tuple[str, ...] = (
 
 SECTION_HEADERS: dict[str, str] = {
     "storage": "Live session storage (trusted user config only)",
-    "export": "Redacted Markdown export to <repo>/.roundtable/",
     "approval": "Roundtable approval mode",
     "defaults": "Default session options (overridden by CLI flags on `roundtable init`)",
     "models": "Default sub-CLI models",
@@ -551,21 +475,6 @@ def validate_effort_level(cli: str, effort: str) -> str:
             f"INVALID_EFFORT_LEVEL: {cleaned!r} for {cli}; expected one of {', '.join(allowed)}"
         )
     return cleaned
-
-
-def validate_export_dir(export_dir: str) -> str:
-    if not isinstance(export_dir, str) or not export_dir.strip():
-        raise ValueError("export.dir must be a non-empty relative path under .roundtable/")
-    cleaned = export_dir.strip()
-    p = Path(cleaned)
-    if p.is_absolute() or cleaned.startswith("~"):
-        raise ValueError("export.dir must be a relative path under .roundtable/")
-    parts = p.parts
-    if not parts or parts[0] != ".roundtable" or len(parts) < 2:
-        raise ValueError("export.dir must be a subdirectory under .roundtable/ (for example: .roundtable/sessions)")
-    if any(part in ("..", ".", ".git") for part in parts):
-        raise ValueError("export.dir cannot contain '.', '..', or '.git' path components")
-    return "/".join(parts)
 
 
 def validate_state_root(
@@ -1328,8 +1237,6 @@ def validate_config_entry(key: str, value: Any) -> Any:
             return validate_model_name(key.split(".", 1)[1], cleaned)
         if key.startswith("effort."):
             return validate_effort_level(key.split(".", 1)[1], cleaned)
-        if key == "export.dir":
-            return validate_export_dir(cleaned)
         return cleaned
 
     if opt.value_type == "str_list":
@@ -1366,36 +1273,24 @@ def unknown_config_key_warning(key: str, path: Path | str | None = None) -> str:
     return redact_secrets(f"UNKNOWN_CONFIG_KEY: {key}{where} is not a known configuration key and was ignored")
 
 
-def _validate_repo_config_entry(
-    opt: ConfigOption,
-    raw_value: Any,
-    *,
-    trust_repo_config: bool,
-    effective: bool = False,
-) -> tuple[Any, str | None]:
-    """Return a normalized value and any skip reason for effective config."""
+def _validate_repo_config_entry(opt: ConfigOption, raw_value: Any) -> Any:
     key = opt.key
     if opt.repo_policy == "forbidden":
-        if effective:
-            raise ValueError(f"REPO_CONFIG_FORBIDDEN_KEY: {key} is never allowed in {REPO_CONFIG_FILENAME}")
         target = "user config or env" if opt.env_var else "user config"
-        raise ValueError(f"{key}: forbidden in repository config ({REPO_CONFIG_FILENAME}); set in {target} instead")
-
-    needs_trust = opt.repo_policy == "trusted_only" and not trust_repo_config
-    if needs_trust and not effective:
-        raise ValueError(f"{key}: blocked in untrusted repository config (pass --trust-repo-config or set in user config)")
-
+        raise ValueError(
+            f"REPO_CONFIG_FORBIDDEN_KEY: {key} is forbidden in repository config "
+            f"({REPO_CONFIG_FILENAME}); set in {target} instead"
+        )
     value = validate_config_entry(key, raw_value)
     if opt.repo_policy == "manual_only" and value != "manual":
         raise ValueError(f"REPO_CONFIG_FORBIDDEN_VALUE: {key} can only be manual in repository config")
-    return value, "requires --trust-repo-config" if needs_trust else None
+    return value
 
 
 def validate_config_dict(
     data: dict[str, Any],
     *,
     is_repo_config: bool = False,
-    trust_repo_config: bool = False,
     warnings: list[str] | None = None,
     source_path: Path | str | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
@@ -1415,7 +1310,7 @@ def validate_config_dict(
             continue
         try:
             if is_repo_config:
-                val, _ = _validate_repo_config_entry(opt, raw_val, trust_repo_config=trust_repo_config)
+                val = _validate_repo_config_entry(opt, raw_val)
             else:
                 val = validate_config_entry(key, raw_val)
         except ValueError as exc:
@@ -1438,7 +1333,6 @@ def load_config_file(
     path: Path,
     *,
     is_repo_config: bool = False,
-    trust_repo_config: bool = False,
     warnings: list[str] | None = None,
 ) -> dict[str, Any]:
     """Read, parse, and validate one config file. Returns {} when missing."""
@@ -1453,7 +1347,6 @@ def load_config_file(
     normalized, errors = validate_config_dict(
         parsed,
         is_repo_config=is_repo_config,
-        trust_repo_config=trust_repo_config,
         warnings=warnings,
         source_path=path,
     )
@@ -1512,7 +1405,6 @@ def resolve_effective_config(
     repo_root: str | Path | None = None,
     cli_overrides: dict[str, Any] | None = None,
     recipe: str | None = None,
-    trust_repo_config: bool = False,
     use_repo_config: bool = True,
 ) -> dict[str, Any]:
     """Resolve layered configuration with exact source attribution per key.
@@ -1536,7 +1428,6 @@ def resolve_effective_config(
 
     repo_path = get_repo_config_path(repo_root) if (repo_root and use_repo_config) else None
     repo_cfg: dict[str, Any] = {}
-    repo_skipped: list[dict[str, str]] = []
     if repo_path is not None and repo_path.exists():
         if lstat_is_link_like(repo_path):
             raise ValueError(f"CONFIG_SYMLINK_FORBIDDEN: repository config must not be a symlink ({repo_path})")
@@ -1548,13 +1439,7 @@ def resolve_effective_config(
             if opt is None:
                 config_warnings.append(unknown_config_key_warning(key, repo_path))
                 continue
-            val, skip_reason = _validate_repo_config_entry(
-                opt, raw_val, trust_repo_config=trust_repo_config, effective=True,
-            )
-            if skip_reason is not None:
-                repo_skipped.append({"key": key, "reason": skip_reason})
-                continue
-            repo_cfg[key] = val
+            repo_cfg[key] = _validate_repo_config_entry(opt, raw_val)
 
     values: dict[str, Any] = {opt.key: opt.default for opt in CONFIG_SCHEMA}
     sources: dict[str, str] = {opt.key: "default" for opt in CONFIG_SCHEMA}
@@ -1666,11 +1551,9 @@ def resolve_effective_config(
             "repo": {
                 "path": str(repo_path) if repo_path else None,
                 "exists": bool(repo_path and repo_path.exists()),
-                "trusted": trust_repo_config,
             },
         },
         "repo_applied": sorted(repo_cfg),
-        "repo_skipped": repo_skipped,
         "warnings": config_warnings,
     }
 
@@ -1722,7 +1605,6 @@ def render_config_template(scope: str = "user") -> str:
                 policy_note = {
                     "safe": "repo: auto-allowed",
                     "manual_only": "repo: may require manual approval",
-                    "trusted_only": "repo: requires --trust-repo-config",
                 }[opt.repo_policy]
                 meta_parts.append(policy_note)
             lines.append(f"# {opt.description}")
@@ -1882,7 +1764,6 @@ def set_config_value(
     _, errs = validate_config_dict(
         reparsed,
         is_repo_config=is_repo_config,
-        trust_repo_config=True,
         warnings=set_warnings,
         source_path=target,
     )
@@ -1949,7 +1830,6 @@ def validate_config_files(
     *,
     repo_root: str | Path | None = None,
     file_path: str | Path | None = None,
-    trust_repo_config: bool = False,
 ) -> dict[str, Any]:
     """Validate explicit file or default user (+ optional repo) config files."""
     checked: list[dict[str, Any]] = []
@@ -1972,7 +1852,6 @@ def validate_config_files(
                 _, val_errs = validate_config_dict(
                     parsed,
                     is_repo_config=is_repo,
-                    trust_repo_config=trust_repo_config,
                     warnings=warns,
                     source_path=path,
                 )
@@ -2020,8 +1899,7 @@ def format_effective_config_table(
     repo_info = files["repo"]
     lines.append(f"User config : {user_info['path']} ({'loaded' if user_info['exists'] else 'not found'})")
     if repo_info["path"]:
-        trust_note = ", trusted" if repo_info["trusted"] else ""
-        status = f"loaded{trust_note}" if repo_info["exists"] else "not found"
+        status = "loaded" if repo_info["exists"] else "not found"
         lines.append(f"Repo config : {repo_info['path']} ({status})")
     lines.append(f"State dir   : {resolved['resolved_state_dir']}")
     if resolved.get("recipe"):
@@ -2050,11 +1928,5 @@ def format_effective_config_table(
             lines.append(f"{key:<34} = {rendered_val:<28} [{src}]")
         else:
             lines.append(f"{key:<34} = {rendered_val}")
-
-    if resolved.get("repo_skipped"):
-        lines.append("")
-        lines.append("Skipped repo config keys (pass --trust-repo-config to opt in):")
-        for item in resolved["repo_skipped"]:
-            lines.append(f"  - {item['key']}: {item['reason']}")
 
     return "\n".join(lines)

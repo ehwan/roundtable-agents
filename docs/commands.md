@@ -12,15 +12,35 @@ Participants follow the primary language of the meeting agenda and user messages
 | `balanced` (default) | 36 | 18 | 10 | 3 | 3 | Off | 10 min | 32 KiB |
 | `deep` | 54 | 28 | 15 | 4 | 3 | Off | 10 min | 32 KiB |
 
-Warnings emit once at 80% of each numeric budget. Optional per-sub-CLI token caps (`--token-budget claude:50000:strict` or `[token_budgets.*]`) apply uniformly to all configured participants and block the next call once reported usage reaches the cap. A CLI cap without the `:strict` suffix inherits the configured strict setting. Strict accounting also blocks the next call after an unmeasured call.
+Warnings emit once at 80% of each numeric budget. Optional per-sub-CLI token caps (`--token-budget claude:50000` or `[token_budgets.*]`) apply uniformly to all configured participants and block the next call once reported usage reaches the cap. CLI caps use the user configuration for strict accounting. Strict accounting also blocks the next call after an unmeasured call.
 
-`limits.max_call_seconds` sets how long a participant can go without output. Any new bytes on stdout or stderr restart the inactivity timer. A configured `limits.max_total_seconds` also caps a call at the remaining work time. Time limits must fit within the platform's `threading.TIMEOUT_MAX`.
+`limits.max_call_seconds` sets how long a participant can go without output. Any new bytes on stdout or stderr restart the inactivity timer. Time limits must fit within the platform's `threading.TIMEOUT_MAX`.
 
-Work time includes recorded participant calls and host `run-test` durations, including failed attempts that ran. It excludes idle time and waits for user input. Status reports it as `elapsed_seconds` in JSON and as `work time` in text. Set `limits.max_total_seconds` to enable a work time cap and its 80% warning. Saved sessions retain explicit caps and recorded durations.
+Work time includes recorded participant calls and host `run-test` durations, including failed attempts that ran. It excludes idle time and waits for user input. Status reports it as `elapsed_seconds` in JSON and as `work time` in text. Call-count caps, the per-call inactivity limit, and configured token budgets still apply. Accumulated work time does not shorten individual calls.
+
+## Option dispositions
+
+| Disposition | Option or behavior | Reason |
+| --- | --- | --- |
+| Make default | Status watch timing | Poll every second and emit changes or a 30-second heartbeat. |
+| Make default | Read-only transient retries | Retry one transient failure per invocation. |
+| Make default | Config write scope | Without a repo selection, config writes apply to the user. |
+| Make default | Export destination type | Export always writes under the repository's guarded report directory. |
+| Make default | Transcript view | A view without a section displays the transcript. |
+| Remove | Singular init and decide reviewer selection | The reviewer list handles one, many, or all eligible reviewers. |
+| Remove | Custom session IDs | The runtime generates session IDs. |
+| Remove | Persistent export directory, review base, and test timeout | Use the one-run controls on export, init, and test. |
+| Remove | Repo config trust opt-in | User config controls the host, roster, and strict accounting. |
+| Remove | Token budget suffix | The cap comes from the command or config, and strict accounting comes from user config. |
+| Remove | Legacy host conversation field | One host conversation binding is sufficient. |
+| Remove | Cumulative work-time cap | Call-count, inactivity, and token limits cover the operational budget. Work time remains visible for reporting. |
+| Keep | Reviewer name on a recorded verdict | The verdict must be attributed to the assigned reviewer. |
+| Keep | Profiles, recipes, and explicit budget overrides | These cover distinct workflow and resource choices. |
+| Keep | Repo bypass, provider settings, and approval and review controls | These preserve configuration ownership, authorization, isolation, and independent review. |
 
 ## Approval mode
 
-Set `roundtable config set approval.mode auto --user` as a user default, or run `roundtable init --approval-mode auto ...` to opt in for one meeting. A loaded repository may require `manual`. See [Approval modes](workflows.md#approval-modes).
+Set `roundtable config set approval.mode auto` as a user default, or run `roundtable init --approval-mode auto ...` to opt in for one meeting. A loaded repository may require `manual`. See [Approval modes](workflows.md#approval-modes).
 
 Change the mode with `roundtable approval-mode`. Switching to `auto` requires `--user-input-ref` with the sequence of the user's recorded request. A request to switch to `manual` waits for a live write to finish.
 
@@ -59,7 +79,7 @@ See [Workflow Details](workflows.md) for meeting handoffs, opening rounds, role 
 
 ### Recipe closing guidance
 
-During the `discuss` phase of a recipe meeting, `roundtable step` adds a read-only `closing_recommendation` object (otherwise `null`). It never changes the session; the host decides whether to run the suggested commands.
+During the `discuss` phase of a recipe meeting, `roundtable step` adds a read-only `closing_recommendation` object when applicable. It never changes the session; the host decides whether to run the suggested commands.
 
 | `stage` | Trigger | `should_close` |
 | --- | --- | --- |
@@ -107,7 +127,7 @@ Use `"$HOME/.local/bin/roundtable"` when the shell's `PATH` omits the launcher. 
 Before relying on a new host, sandbox, or CLI version, run this checklist on a disposable meeting in the real host:
 
 1. **Environment**: From the host shell, `roundtable verify --self --repo <REPO>` passes and `roundtable verify --host-access --repo <REPO> --participants <LIST> --json` reports no confirmed failures. Treat its `unverified` list (login, quota, provider reachability) as covered only by the next step, and only for participants that pass it.
-2. **First call for every participant**: `init` a throwaway `brainstorm` meeting with the same `--participants <LIST>` and `--blind-rounds 1`. Run `roundtable step <ID>` without `--execute`, then repeat `roundtable step <ID> --execute` until each listed participant has had one turn. For each participant, confirm `executed: true` and `invocation.ok: true` (the reply passed schema validation), and that `roundtable status <ID>` or `roundtable view <ID> --transcript` shows a recorded statement from that participant. Any participant without a recorded first statement has not passed the smoke check.
+2. **First call for every participant**: `init` a throwaway `brainstorm` meeting with the same `--participants <LIST>` and `--blind-rounds 1`. Run `roundtable step <ID>` without `--execute`, then repeat `roundtable step <ID> --execute` until each listed participant has had one turn. For each participant, confirm `executed: true` and `invocation.ok: true` (the reply passed schema validation), and that `roundtable status <ID>` or `roundtable view <ID>` shows a recorded statement from that participant. Any participant without a recorded first statement has not passed the smoke check.
 3. **Resume**: Keep running `roundtable step <ID> --execute` (handling any host/moderator turns via `suggested_command`) until the same sub-CLI speaks again. Confirm the second call resumes that participant's native CLI session instead of starting a new one, and that no `SESSION_NOT_FOUND` or `needs_recovery` is reported.
 4. **Launch failure**: Wait until `next_turn` names the sub-CLI under test, then point it at a missing binary (for example `ROUNDTABLE_CODEX_BIN=/nonexistent` when Codex is next) and run `step --execute`. Confirm exit 2, `invocation.error_type: CLI_UNAVAILABLE`, a `remediation_hint`, and unchanged call counters. Restore the binary, run `roundtable resume <ID>`, and step again. Confirm the turn is recorded exactly once.
 5. **Interrupted call**: Use a fresh disposable meeting or make sure the current meeting has enough calls left for both checks and any intervening turns.
@@ -169,7 +189,7 @@ roundtable verify --self
   roundtable record <ID> --speaker moderator --role moderator --type PROPOSE --summary 'Short summary' --content-file "$env:TEMP\rt-content.txt"
   ```
 - **Sub-CLIs**: Roundtable resolves `codex`, `claude`, and `agy` through `PATH` and `PATHEXT` (`.com`, `.exe`, `.bat`, `.cmd`), never the repository directory, and children get `NoDefaultCurrentDirectoryInExePath=1`. Native `.exe` binaries are launched directly. npm `cmd-shim` wrappers are unwrapped to `node.exe <script>`, so JSON arguments never pass through cmd.exe. The script must stay inside the shim's directory, and neither it nor `node.exe` may resolve inside the target repository. Other `.bat`/`.cmd` wrappers are refused when an argument contains cmd.exe metacharacters. Point `cli.<name>_bin` at the real executable in that case.
-- **Codex sandbox**: without a Windows sandbox backend, `codex exec` rejects every shell command (`blocked by policy`), so a Codex participant cannot read the repository or run anything. Roundtable never picks a backend for you, because Codex can load one from sources Roundtable cannot see (`config.toml`, trusted project configs, `%ProgramData%\OpenAI\Codex`, or cloud-managed settings), and a command-line override would replace it. Choose one of these once: set `[windows] sandbox = "unelevated"` in the Codex `config.toml` (needs no administrator setup), or run `roundtable config set cli.codex_windows_sandbox unelevated --user` to have Roundtable pass `-c windows.sandbox=unelevated` to every Codex call. Use `elevated` only after `codex sandbox setup --elevated` has provisioned it. The `-s` policy (`read-only` or `workspace-write`) is unchanged either way. When neither is set, and Codex's own tool-router log on stderr shows a command refused with `rejected: blocked by policy` while no shell command started during the call, the invocation result, successful or failed, carries a `WINDOWS_SANDBOX_UNSET` warning. This warning is a best-effort hint based on Codex's log text (verified against codex-cli 0.172.0 and 0.173.0), not a guarantee: a model answer that only quotes the phrase does not trigger it, and a future Codex log format may stop triggering it. The value must be exactly `unelevated` or `elevated` (surrounding spaces are ignored) in both the user config and `ROUNDTABLE_CODEX_WINDOWS_SANDBOX`. Any other value is rejected by `roundtable config`, and a Codex call fails before launch with the same error, on every platform. The setting is ignored outside native Windows.
+- **Codex sandbox**: without a Windows sandbox backend, `codex exec` rejects every shell command (`blocked by policy`), so a Codex participant cannot read the repository or run anything. Roundtable never picks a backend for you, because Codex can load one from sources Roundtable cannot see (`config.toml`, trusted project configs, `%ProgramData%\OpenAI\Codex`, or cloud-managed settings), and a command-line override would replace it. Choose one of these once: set `[windows] sandbox = "unelevated"` in the Codex `config.toml` (needs no administrator setup), or run `roundtable config set cli.codex_windows_sandbox unelevated` to have Roundtable pass `-c windows.sandbox=unelevated` to every Codex call. Use `elevated` only after `codex sandbox setup --elevated` has provisioned it. The `-s` policy (`read-only` or `workspace-write`) is unchanged either way. When neither is set, and Codex's own tool-router log on stderr shows a command refused with `rejected: blocked by policy` while no shell command started during the call, the invocation result, successful or failed, carries a `WINDOWS_SANDBOX_UNSET` warning. This warning is a best-effort hint based on Codex's log text (verified against codex-cli 0.172.0 and 0.173.0), not a guarantee: a model answer that only quotes the phrase does not trigger it, and a future Codex log format may stop triggering it. The value must be exactly `unelevated` or `elevated` (surrounding spaces are ignored) in both the user config and `ROUNDTABLE_CODEX_WINDOWS_SANDBOX`. Any other value is rejected by `roundtable config`, and a Codex call fails before launch with the same error, on every platform. The setting is ignored outside native Windows.
 - **Git Bash launcher**: `roundtable verify --self` also checks that the extensionless Git Bash launcher selects the same archive and Python as `roundtable.cmd` (`GIT_BASH_LAUNCHER_MISMATCH`). Re-run the installer to repair it.
 - **Mechanisms**: the shared policies below are implemented with Windows primitives. Privacy uses the owner SID and a protected DACL, containment uses Job Objects, locks use `msvcrt` in `%LOCALAPPDATA%\roundtable\locks`, and private temp files live in `%LOCALAPPDATA%\roundtable\tmp`. Link checks treat every reparse point (symlink or junction) as a link, because Python's `Path.is_symlink()` is false for junctions. Without `dir_fd`, traversal checks are path-based (`lstat`, open, identity re-check). A same-user process that swaps a junction between those steps is a residual risk that the POSIX descriptor walk does not have.
 
@@ -384,7 +404,7 @@ Create the Codex directory before using it and sign in through the official CLI 
 Create a commented TOML template at `~/.config/roundtable/config.toml` (or `<repo>/.roundtable.toml` with `--repo`). Untouched files contribute zero overrides.
 
 ```bash
-roundtable config init --user
+roundtable config init
 roundtable config init --repo /path/to/repo --force
 ```
 
@@ -418,16 +438,16 @@ repo: /path/to/repo/.roundtable.toml (missing)
 
 Show explicit overrides or the full resolved effective configuration with source labels (`default`, `profile`, `user`, `repo`, `env`, `recipe`, `flag`).
 
-Use `--setup` for a read-only preview of `defaults.blind_rounds`, `defaults.review_policy`, `defaults.profile`, and `defaults.mode`. It defaults to the current project's root and uses the same repository trust rules as `roundtable init`. Pass `--no-repo-config` to skip the repo layer or `--trust-repo-config` to opt into allowed trusted overrides.
+Use `--setup` for a read-only preview of `defaults.blind_rounds`, `defaults.review_policy`, `defaults.profile`, and `defaults.mode`. It defaults to the current project's root and uses the same repository policy as `roundtable init`. Pass `--no-repo-config` to skip the repo layer.
 
-With `--json`, each entry in `settings` has `value`, `source`, `recommended`, `description`, and either `choices` or `min` and `max`. The first three keys are `durable_setup_keys`. Pass `--recipe review|plan|brainstorm` to preview a recipe. `recipe_overrides` lists setup keys changed for that meeting, and `base_settings` shows the recipe-free values and sources for future plain meetings. Check `state_dir.writable`, `repo_skipped`, and `warnings` when preparing the meeting.
+With `--json`, each entry in `settings` has `value`, `source`, `recommended`, `description`, and either `choices` or `min` and `max`. The first three keys are `durable_setup_keys`. Pass `--recipe review|plan|brainstorm` to preview a recipe. `recipe_overrides` lists setup keys changed for that meeting, and `base_settings` shows the recipe-free values and sources for future plain meetings. Check `state_dir.writable` and `warnings` when preparing the meeting.
 
 1. When `first_global_run` is true, there is no user config file. Present the `durable_setup_keys` (`defaults.blind_rounds`, `defaults.review_policy`, `defaults.profile`) with their effective values and sources, `recommended` values, `description`, and choices or range from `settings`. Offer three scopes and explain each with `persistence_note`:
    - **This meeting only:** `init --blind-rounds`, `--review-policy`, `--profile`.
-   - **Across repositories:** `roundtable config init --user` if missing, then `roundtable config set <key> <value> --user`.
+   - **Across repositories:** `roundtable config init` if missing, then `roundtable config set <key> <value>`.
    - **This repository:** `roundtable config init --repo "<REPO_ROOT>"` if missing, then `roundtable config set <key> <value> --repo "<REPO_ROOT>"`.
 
-   Initialize only missing templates and save only selected settings. `defaults.mode` is saved only on an explicit request. With a recipe, present `recipe_overrides` as applying to this meeting only and `base_settings` as the defaults for future plain meetings, and report `repo_skipped`.
+   Initialize only missing templates and save only selected settings. `defaults.mode` is saved only on an explicit request. With a recipe, present `recipe_overrides` as applying to this meeting only and `base_settings` as the defaults for future plain meetings.
 2. When a user config exists and `first_run` is true, confirm inherited settings in one line. `first_run` indicates the project has no saved meetings under the configured state root.
 3. Otherwise, skip onboarding for a returning project.
 
@@ -474,7 +494,7 @@ Sample output:
 
 ### `config set`
 
-Validate and update one key in place while preserving all comments and formatting. `--user` selects the user config, which is also the default for `config init`, `set`, and `unset`. `--repo [<path>]` selects `<repo>/.roundtable.toml` for future plain meetings in that repository. These flags are mutually exclusive. Recipes (`review`, `plan`, `brainstorm`) are invocation-only. During first-meeting setup, persist `defaults.mode` only on an explicit request for future plain meetings.
+Validate and update one key in place while preserving all comments and formatting. The user config is the default for `config init`, `set`, and `unset`. `--repo [<path>]` selects `<repo>/.roundtable.toml` for future plain meetings in that repository. Recipes (`review`, `plan`, `brainstorm`) are invocation-only. During first-meeting setup, persist `defaults.mode` only on an explicit request for future plain meetings.
 
 ```bash
 roundtable config set models.codex gpt-5.4
@@ -499,7 +519,7 @@ Sample output:
 Comment out an active key in place without deleting surrounding documentation comments.
 
 ```bash
-roundtable config unset models.codex --user
+roundtable config unset models.codex
 roundtable config unset defaults.review_policy --repo /path/to/repo
 ```
 
@@ -557,7 +577,7 @@ Use `--blind-rounds N` to override `defaults.blind_rounds`. See [Opening rounds]
 
 Use `--review-policy single|all` to override `defaults.review_policy` or `--approval-mode manual|auto` to select the meeting's approval mode. In standalone review, use the same reviewer flags as [`decide`](#roundtable-unblock--roundtable-decide). The JSON response reports `review_policy`, `reviewers_source`, `approval_mode`, and `approval_mode_source`.
 
-Use `--host-conversation <ID>` at init or resume to bind the host conversation. Other init options include `--model <CLI>:<MODEL>`, `--effort <CLI>:<LEVEL>`, `--excerpt`, `--excerpt-file`, `--id`, `--max-*`, `--token-budget <cli:max[:strict]>`, `--trust-repo-config`, and `--no-repo-config`. See the configuration commands above for persistent defaults.
+Use `--host-conversation <ID>` at init or resume to bind the host conversation. Other init options include `--model <CLI>:<MODEL>`, `--effort <CLI>:<LEVEL>`, `--excerpt`, `--excerpt-file`, `--max-*`, `--token-budget <cli:max_tokens>`, and `--no-repo-config`. See the configuration commands above for persistent defaults.
 
 Sample output:
 
@@ -581,7 +601,6 @@ Sample output:
   "phase": "discuss",
   "status": "active",
   "repo_config_applied": [],
-  "repo_config_skipped": [],
   "config_warnings": []
 }
 ```
@@ -769,7 +788,7 @@ roundtable step RT-20261130-101012-a8c4
 roundtable step RT-20261130-101012-a8c4 --execute --task "Respond to #2"
 ```
 
-`executed_turn` describes the attempted turn. `next_turn` and `suggested_command` describe the resulting state. The host handles `REQUEST_TOOL` in discussion, implementation, and review by recording a host reply with `--reply-to <REQUEST_SEQ>`. The host also handles moderator actions before stepping again.
+Step emits compact JSON with the participant reply and a status summary focused on scheduling and budgets. `executed_turn` describes the attempted turn. `next_turn` and `suggested_command` describe the resulting state. The host handles `REQUEST_TOOL` in discussion, implementation, and review by recording a host reply with `--reply-to <REQUEST_SEQ>`. The host also handles moderator actions before stepping again.
 
 In a plain discussion, a summary covering the latest entry lets the moderator close once blocks and questions are resolved. Standalone review closes with the current cycle's verdict. After full-mode approval, step suggests completion when the required host test already passed on the reviewed snapshot, a test when evidence is missing, or bounded implementation rework for a fresh host-observed failure.
 
@@ -809,8 +828,7 @@ An inspection can include the following fields.
   "suggested_command": "roundtable invoke RT-20261130-101012-a8c4 --participant claude --role participant --mode read-only",
   "executed": false,
   "executed_turn": null,
-  "automatic_action": null,
-  "closing_recommendation": null
+  "automatic_action": null
 }
 ```
 
@@ -862,19 +880,19 @@ roundtable decide RT-20261130-101012-a8c4 \
   --chosen "Token-bucket middleware with bounded LRU map" \
   --rationale "Prevents unbounded memory growth while meeting latency target" \
   --scope "src/middleware/, tests/" \
-  --lead-proposer agy --implementer codex --reviewer claude \
+  --lead-proposer agy --implementer codex --reviewers claude \
   --allowed-path "src/middleware/" --allowed-path "tests/" \
   --risk "Burst traffic may need tuning" --criteria "Unit tests pass"
 ```
 
-To select reviewers explicitly, repeat `--reviewer`, pass `--reviewers a,b`, or pass `--reviewers all`. In `decide`, `--reviewers all` requires an implementer and at least one eligible reviewer.
+To select reviewers explicitly, pass `--reviewers a,b` or `--reviewers all`. In `decide`, `--reviewers all` requires an implementer and at least one eligible reviewer.
 
 The returned `decision.reviewers_source` indicates an explicit choice (`cli`), policy assignment (`policy`), or no assignment (`none`). See [Multi-reviewer cycles](workflows.md#multi-reviewer-cycles) for defaults and precedence.
 
 ```bash
 roundtable decide RT-20261130-101012-a8c4 --decision-id D-1 \
   --chosen "..." --rationale "..." --scope "src/" \
-  --implementer codex --reviewer claude --reviewer agy --allowed-path "src/"
+  --implementer codex --reviewers claude,agy --allowed-path "src/"
 ```
 
 Sample output (`unblock`, excerpt):
@@ -960,7 +978,7 @@ Sample output:
 
 `run-test` takes a required `--command`, an optional `--timeout` in seconds, and an explicit `--shell` opt-in. It records a host-observed test for a snapshot. See [Host test execution](security.md#host-test-execution) and [Implementation and completion gates](workflows.md#implementation-and-completion-gates).
 
-`run-test` can run for any duration by default. Set `defaults.test_timeout` in user or repository config for a default deadline, or use `--timeout` for one run. A timed-out test records the tails of stdout and stderr in `output_excerpt`. Tests can take the meeting past a configured work time budget. The next scheduling check applies the updated total.
+`run-test` has no deadline by default. Use `--timeout` for one run. Standard output reports the test excerpt once in `test.output_excerpt` and returns the transcript entry sequence as `entry_seq`. A timed-out test records the tails of stdout and stderr in the excerpt.
 
 ```bash
 roundtable run-test RT-20261130-101012-a8c4 \
@@ -978,7 +996,8 @@ Sample output (`run-test`, excerpt):
     "mutated_tree": false,
     "status": "pass",
     "snapshot_id": "460e87d350d49a4e"
-  }
+  },
+  "entry_seq": 15
 }
 ```
 
@@ -1027,7 +1046,7 @@ Sample output (`record-review`, excerpt):
 
 ### `roundtable status`
 
-Pure read-only status, live sub-CLI activity, budgets, and token usage. Safe to run from another terminal while a call is in flight.
+Pure read-only status, live sub-CLI activity, budgets, and token usage. Safe to run from another terminal while a call is in flight. Watch mode polls every second and prints the first snapshot, substantive changes, and a heartbeat after 30 seconds without output.
 
 ```bash
 roundtable status --repo /path/to/repo --watch
@@ -1054,7 +1073,7 @@ Read-only viewer for repository session lists, transcripts, summaries, decisions
 
 ```bash
 roundtable view --repo /path/to/repo --list
-roundtable view RT-20261130-101012-a8c4 --transcript --tail 5
+roundtable view RT-20261130-101012-a8c4 --tail 5
 roundtable view RT-20261130-101012-a8c4 --summary
 roundtable view RT-20261130-101012-a8c4 --decision
 roundtable view RT-20261130-101012-a8c4 --review
@@ -1069,11 +1088,11 @@ RT-20261130-101012-a8c4  active/review  Add rate limiter
 
 ### `roundtable export`
 
-Write redacted Markdown copies (`transcript.md`, `summary.md`, `decision.md`, `review.md`) into `<repo>/.roundtable/` with a self-ignoring `*` `.gitignore`. Set `export.dir` in user or repository config to choose the parent directory for session exports. Pass `--out` to choose the destination for one export. Both paths must be subdirectories of `.roundtable/`.
+Write redacted Markdown copies (`transcript.md`, `summary.md`, `decision.md`, `review.md`) into `<repo>/.roundtable/` with a self-ignoring `*` `.gitignore`. The default destination is `.roundtable/sessions/<ID>/`. Pass `--out` to choose a different subdirectory of `.roundtable/` for one export.
 
 ```bash
-roundtable export RT-20261130-101012-a8c4 --to-repo
-roundtable export RT-20261130-101012-a8c4 --to-repo --out .roundtable/archive/demo
+roundtable export RT-20261130-101012-a8c4
+roundtable export RT-20261130-101012-a8c4 --out .roundtable/archive/demo
 ```
 
 Sample output:

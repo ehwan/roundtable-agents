@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import time
 from typing import Any
 
 from .approval_mode import approval_mode, pending_auto_input
@@ -34,7 +33,6 @@ from .storage import (
     state_reviewers,
     validate_state_schema,
 )
-from .usage import current_active_seconds
 
 
 def _pending_user_directive(state: dict[str, Any], active_p: list[str]) -> dict[str, Any] | None:
@@ -102,9 +100,6 @@ def _awaiting_implementation_approval(state: dict[str, Any], *, check_scope_and_
     usage = state.get("usage") or {}
     max_total = limits.get("max_total_calls")
     if max_total is not None and int(usage.get("total_calls_attempted", 0)) >= int(max_total):
-        return False
-    max_seconds = limits.get("max_total_seconds")
-    if max_seconds is not None and current_active_seconds(state) >= float(max_seconds):
         return False
     impl = state.get("implementer")
     if not impl:
@@ -317,10 +312,6 @@ def compute_next_turn(state: dict[str, Any], transcript: list[dict[str, Any]]) -
     # Budget / time exhaustion guard
     if usage["total_calls_attempted"] >= limits["max_total_calls"]:
         return {"next_speaker": "user", "role": "user", "reason": "Total call limit reached — user decision required"}
-    max_total_seconds = limits.get("max_total_seconds")
-    if max_total_seconds is not None and current_active_seconds(state) >= max_total_seconds:
-        return {"next_speaker": "user", "role": "user", "reason": "Meeting time limit reached — user decision required"}
-
     if phase == "implement":
         auto = approval_mode(state) == "auto"
         if auto:
@@ -532,7 +523,6 @@ def _halt_action(
         "MAX_REVISIONS_EXCEEDED": "max_revisions",
         "MAX_TOTAL_CALLS_REACHED": "max_total_calls",
         "MAX_DISCUSSION_CALLS_REACHED": "max_discussion_calls",
-        "MAX_TOTAL_TIME_REACHED": "max_total_seconds",
         "DISCUSSION_STALLED": "max_no_progress",
     }
     needs_user = True
@@ -637,7 +627,7 @@ def _suggest_command(session_id: str, status: dict[str, Any]) -> str | None:
         return (
             f"roundtable decide {session_id} --decision-id <DECISION_ID> "
             "--chosen '<CHOSEN_OPTION>' --rationale '<RATIONALE>' --scope '<SCOPE>' "
-            "--implementer <IMPLEMENTER> --reviewer <REVIEWER> --allowed-path <PATH>"
+            "--implementer <IMPLEMENTER> --reviewers <REVIEWER> --allowed-path <PATH>"
         )
 
     sub_cli_turn = _step_sub_cli_turn(status)
@@ -699,7 +689,7 @@ def _closing_commands(session_id: str, state: dict[str, Any], recipe: str) -> li
     if state.get("mode") == "full":
         # Full mode keeps the decide -> implement -> review gates instead of a direct completion.
         return [
-            decide_base + " --implementer <IMPLEMENTER> --reviewer <REVIEWER>" + decide_tail,
+            decide_base + " --implementer <IMPLEMENTER> --reviewers <REVIEWER>" + decide_tail,
             f"roundtable phase {session_id} implement --user-approved --approval-ref <USER_INPUT_SEQ>",
         ]
     actions = (RECIPE_DEFINITIONS.get(recipe, {}).get("closing") or {}).get("close_actions") or []
@@ -736,7 +726,6 @@ def _build_closing_recommendation(
     state: dict[str, Any],
     transcript: list[dict[str, Any]],
     consistent: bool = True,
-    now_ts: float | None = None,
 ) -> dict[str, Any] | None:
     """Pure read-only, non-destructive wrap-up guidance for recipe meetings in discuss phase.
 
@@ -754,7 +743,6 @@ def _build_closing_recommendation(
 
     usage = state["usage"]
     limits = state["limits"]
-    elapsed = current_active_seconds(state, now_ts if now_ts is not None else time.time())
     ready_reasons: list[str] = []
     wrap_reasons: list[str] = []
     if int(usage.get("no_progress_streak", 0)) >= int(limits["max_no_progress"]):
@@ -762,7 +750,6 @@ def _build_closing_recommendation(
     budgets = (
         ("discussion_calls", usage.get("discussion_calls_attempted", 0), limits.get("max_discussion_calls")),
         ("total_calls", usage.get("total_calls_attempted", 0), limits.get("max_total_calls")),
-        ("elapsed_seconds", elapsed, limits.get("max_total_seconds")),
     )
     for name, used, cap in budgets:
         if not cap:

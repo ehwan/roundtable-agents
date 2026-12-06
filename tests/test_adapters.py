@@ -712,8 +712,8 @@ class AgentAdapterTests(unittest.TestCase):
 
         # CLI token budget parser accepts all registered participants and rejects unknown ones
         self.assertEqual(
-            _parse_token_budgets(["agy:1000", "codex:2000:strict"]),
-            {"agy": {"max_tokens": 1000, "strict": False}, "codex": {"max_tokens": 2000, "strict": True}},
+            _parse_token_budgets(["agy:1000", "codex:2000"]),
+            {"agy": {"max_tokens": 1000}, "codex": {"max_tokens": 2000}},
         )
         with self.assertRaises(ValueError):
             _parse_token_budgets(["unknown:1000"])
@@ -987,7 +987,7 @@ class CodexWindowsSandboxTests(unittest.TestCase):
         warnings = windows_sandbox_warnings("codex", self.REAL_STDOUT, self.REAL_STDERR, None, is_windows=True)
         self.assertEqual(len(warnings), 1)
         self.assertTrue(warnings[0].startswith("WINDOWS_SANDBOX_UNSET: codex"))
-        self.assertIn("roundtable config set cli.codex_windows_sandbox unelevated --user", warnings[0])
+        self.assertIn("roundtable config set cli.codex_windows_sandbox unelevated", warnings[0])
         for args in (
             ("codex", self.REAL_STDOUT, self.REAL_STDERR, "unelevated", True),
             ("codex", self.REAL_STDOUT, self.REAL_STDERR, None, False),

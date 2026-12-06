@@ -12,16 +12,16 @@ Keep provider logins separate, preserve provider quota and permission controls, 
 
 Whenever you add, rename, or change any user-customizable setting or policy option in Roundtable, you MUST update all of the following in the same change:
 
-1. **Schema definition**: Register the option in `CONFIG_SCHEMA` inside `roundtable/scripts/roundtable_rt/config.py` with its key, value type, default value, allowed choices/bounds, clear description, environment variable mapping (if any), and `repo_policy` (`safe`, `manual_only`, `trusted_only`, or `forbidden`).
+1. **Schema definition**: Register the option in `CONFIG_SCHEMA` inside `roundtable/scripts/roundtable_rt/config.py` with its key, value type, default value, allowed choices/bounds, clear description, environment variable mapping (if any), and `repo_policy` (`safe`, `manual_only`, or `forbidden`).
 2. **Commented template**: Give the option a clear description and example. `roundtable config init` renders the commented template directly from `CONFIG_SCHEMA` (`render_config_template`); there is no checked-in copy to regenerate.
-3. **CLI & precedence wiring**: Use `default=None` in `argparse` for config-backed flags so layered precedence works (CLI flags, recipe, environment, repository config, user config, then profile and defaults). A repository can only require manual approval, including when an init flag requests auto. Reject secrets and repository overrides of `storage.state_dir` and `cli.*`. Within a repository, allow live state only in the guarded `.roundtable-tmp/` directory (default in Git repositories; external overrides remain configurable via `storage.state_dir` or `ROUNDTABLE_STATE_DIR`).
+3. **CLI & precedence wiring**: Use `default=None` in `argparse` for config-backed flags so layered precedence works (CLI flags, recipe, environment, repository config, user config, then profile and defaults). A repository can only require manual approval, including when an init flag requests auto. Reject secrets. Repository config cannot set `storage.state_dir`, `cli.*`, `defaults.host`, `defaults.participants`, or `token_budgets.*.strict`. Within a repository, allow live state only in the guarded `.roundtable-tmp/` directory (default in Git repositories; external overrides remain configurable via `storage.state_dir` or `ROUNDTABLE_STATE_DIR`).
 4. **Tests & docs**: Add or update config schema/template drift and behavior tests in `tests/test_config.py`, and document the new option in `docs/`. Mention it in `roundtable/SKILL.md` or `roundtable/rules/` only when hosts must act on it. Update `README.md` only when the option changes the default flow (see Progressive disclosure below).
 
 ## Backward Compatibility
 
 For every change, consider existing callers, saved meetings, and plausible future extensions. Review the impact on the skill workflow, documented CLI commands and flags, structured output and exit codes, configuration keys and precedence, and persisted session data.
 
-Prefer additive changes with stable defaults and discoverable capabilities. The runtime opens only its current state schema version. When changing it, document the version mismatch and the behavior of retained runtimes. Preserve approval, isolation, and review guarantees.
+Prefer stable defaults and remove superseded options when the task calls for it. Unknown config keys warn and are ignored. Reject incompatible state with a clear schema error. The runtime opens only its current state schema version. When changing it, document the version mismatch and the behavior of retained runtimes. Preserve approval, isolation, and review guarantees.
 
 Test rejection of older and newer state schemas. Cover recovery within the current schema and runtime archive rollback where applicable.
 

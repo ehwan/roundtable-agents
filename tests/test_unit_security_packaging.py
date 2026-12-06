@@ -301,7 +301,7 @@ class RuntimeCompatibilityTests(HermeticUnitTestCase):
         self.assertIs(step["executed"], False)
         self.assertIsNone(step["executed_turn"])
         self.assertIsNone(step["invocation"])
-        self.assertIsNone(step["closing_recommendation"])
+        self.assertNotIn("closing_recommendation", step)
         self.assertEqual(step["next_turn"]["next_speaker"], "claude")
         self.assertEqual(
             step["suggested_command"],
@@ -437,8 +437,8 @@ class RuntimeCompatibilityTests(HermeticUnitTestCase):
         self.assertTrue(any("forbidden in repository config" in e for e in repo_errs))
         _, type_errs = validate_config_dict({"defaults.profile": "turbo"}, is_repo_config=False)
         self.assertTrue(type_errs)
-        _, untrusted_errs = validate_config_dict({"defaults.host": "codex"}, is_repo_config=True)
-        self.assertTrue(any("untrusted repository config" in e for e in untrusted_errs))
+        _, roster_errors = validate_config_dict({"defaults.host": "codex"}, is_repo_config=True)
+        self.assertIn("REPO_CONFIG_FORBIDDEN_KEY", roster_errors[0])
 
 
 class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):

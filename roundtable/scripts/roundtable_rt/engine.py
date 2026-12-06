@@ -128,6 +128,7 @@ from .git_ops import (
 from .prompts import build_participant_prompt
 from .platform_compat import (
     IS_WINDOWS,
+    MAX_WAIT_SECONDS,
     O_BINARY,
     O_NOFOLLOW,
     O_NONBLOCK,
@@ -537,7 +538,6 @@ def init_session(
     *,
     blind_rounds: int | None = None,
     excerpt: str | None = None,
-    custom_id: str | None = None,
     limits_override: dict[str, int] | None = None,
     token_budgets: dict[str, dict[str, Any]] | None = None,
     profile: str | None = None,
@@ -551,7 +551,6 @@ def init_session(
     host: str | None = None,
     participants: str | None = None,
     host_conversation_id: str | None = None,
-    trust_repo_config: bool = False,
     use_repo_config: bool = True,
     approval_mode: str | None = None,
 ) -> dict[str, Any]:
@@ -575,8 +574,6 @@ def init_session(
         cli_overrides["defaults.profile"] = profile
     if review_policy is not None:
         cli_overrides["defaults.review_policy"] = review_policy
-    if review_base is not None:
-        cli_overrides["defaults.review_base"] = review_base
     for cli_name, model_val in (participant_models or {}).items():
         validate_model_name(cli_name, model_val)
         cli_overrides[f"models.{cli_name}"] = model_val
@@ -596,7 +593,6 @@ def init_session(
         repo_root=repo_root,
         cli_overrides=cli_overrides,
         recipe=validated_recipe,
-        trust_repo_config=trust_repo_config,
         use_repo_config=use_repo_config,
     )
     cfg_vals = resolved_cfg["values"]
@@ -637,7 +633,6 @@ def init_session(
             f"max_discussion_calls ({limits['max_discussion_calls']})"
         )
     eff_profile = str(cfg_vals["defaults.profile"])
-    eff_review_base_cfg = cfg_vals["defaults.review_base"]
 
     if eff_mode not in MODES:
         raise ValueError(f"Invalid mode: {eff_mode}. Must be one of {MODES}")
@@ -652,16 +647,20 @@ def init_session(
         require_git_executable(repo_root)
 
     # Standalone review base pinning
-    eff_review_base: str | None = eff_review_base_cfg
+    if review_base is not None:
+        review_base = review_base.strip()
+        if redact_secrets(review_base) != review_base:
+            raise ValueError("--base: SECRET_VALUE_FORBIDDEN (value matches a credential pattern)")
+    eff_review_base: str | None = review_base
     review_base_commit: str | None = None
     if eff_mode == "review":
-        eff_review_base = eff_review_base_cfg or ("HEAD" if git_available else "dirty")
+        eff_review_base = review_base or ("HEAD" if git_available else "dirty")
         if eff_review_base != "dirty" and git_available:
             review_base_commit = resolve_git_ref(repo_root, eff_review_base)
-    elif eff_review_base_cfg and eff_review_base_cfg != "dirty" and git_available:
-        review_base_commit = resolve_git_ref(repo_root, eff_review_base_cfg)
+    elif review_base and review_base != "dirty" and git_available:
+        review_base_commit = resolve_git_ref(repo_root, review_base)
 
-    sid = custom_id or _generate_session_id()
+    sid = _generate_session_id()
     with scoped_repo_root(repo_root):
         # Initialise (create or repair) repo-local and external roots alike, before session_dir()
         # resolves the session: its access check would otherwise refuse a root this init repairs.
@@ -686,9 +685,6 @@ def init_session(
             "sources": resolved_cfg["sources"],
             "limit_sources": resolved_cfg["limit_sources"],
             "repo_applied": resolved_cfg["repo_applied"],
-            "repo_skipped": resolved_cfg["repo_skipped"],
-            "export_dir": cfg_vals["export.dir"],
-            "test_timeout": cfg_vals["defaults.test_timeout"],
         }
 
         state: dict[str, Any] = {
@@ -849,7 +845,6 @@ def init_session(
         "phase": state["phase"],
         "status": state["status"],
         "repo_config_applied": resolved_cfg["repo_applied"],
-        "repo_config_skipped": resolved_cfg["repo_skipped"],
         "config_warnings": resolved_cfg["warnings"],
         "approval_mode": state["approval"]["mode"],
         "approval_mode_source": state["approval"]["source"],
@@ -995,12 +990,18 @@ def _apply_speech_act_effects(
         state["effects_applied_seq"] = seq
         return
     if speaker == "system" and etype == "BUDGET_OVERRIDE" and meta.get("authorization_source") == AUTO_AUTHORIZATION_SOURCE:
-        adjustments = meta["limits"]
+        raw_adjustments = meta.get("limits")
+        adjustments = [
+            adjustment for adjustment in (raw_adjustments if isinstance(raw_adjustments, list) else [])
+            if isinstance(adjustment, dict)
+            and isinstance(adjustment.get("limit"), str) and adjustment["limit"] in AUTO_LIMIT_CODES
+            and type(adjustment.get("new_value")) is int and adjustment["new_value"] > 0
+        ]
         provenance = {key: value for key, value in meta.items() if key not in ("limits", "resumed")}
         for adjustment in adjustments:
             state["limits"][adjustment["limit"]] = adjustment["new_value"]
-            state["limit_overrides"].append({**provenance, **adjustment, "reason": entry["content"], "ts": entry["ts"]})
-        if meta["resumed"] and state["status"] == "paused":
+            state["limit_overrides"].append({**provenance, **adjustment, "reason": entry.get("content", ""), "ts": entry.get("ts")})
+        if adjustments and meta.get("resumed") and state["status"] == "paused":
             state["status"] = "active"
             state["halt_reason"] = None
         state["effects_applied_seq"] = seq
@@ -1594,11 +1595,10 @@ def run_test_command(
         if ac and (is_pid_alive(ac.get("pid")) or is_pid_alive(ac.get("host_pid"))):
             raise RuntimeError("CALL_IN_PROGRESS: cannot run tests while an invocation is active")
 
-        eff_timeout = (
-            validate_config_entry("defaults.test_timeout", timeout_seconds)
-            if timeout_seconds is not None
-            else (state.get("config_snapshot") or {}).get("test_timeout")
-        )
+        if timeout_seconds is not None and (
+            type(timeout_seconds) is not int or not 1 <= timeout_seconds <= MAX_WAIT_SECONDS
+        ):
+            raise ValueError(f"--timeout must be an integer between 1 and {MAX_WAIT_SECONDS} seconds")
         active_root = work_root(state)
         before_snap = capture_git_snapshot(active_root)
         env = _build_sanitized_test_env()
@@ -1624,7 +1624,7 @@ def run_test_command(
         )
         timed_out = False
         try:
-            deadline = time.monotonic() + eff_timeout if eff_timeout is not None else None
+            deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
             while True:
                 remaining = max(0.0, deadline - time.monotonic()) if deadline is not None else None
                 try:
@@ -1662,7 +1662,7 @@ def run_test_command(
         stderr = err_b.decode("utf-8", errors="replace")
         if timed_out:
             combined_out = "\n".join(filter(None, (
-                f"Test command exceeded timeout ({eff_timeout}s)",
+                f"Test command exceeded timeout ({timeout_seconds}s)",
                 sanitize_diagnostic_text(stdout, limit=1900),
                 sanitize_diagnostic_text(stderr, limit=1900),
             )))
@@ -2515,7 +2515,7 @@ def resume_session(
         state = _load_state(session_id)
         _require_no_active_write_call(state)
         bound_host = session_host(state)
-        existing = state.get("host_conversation_id") or state.get("agy_conversation_id")
+        existing = state.get("host_conversation_id")
         conversation_id = host_conversation_id or existing
         if conversation_id and existing and conversation_id != existing and not force_rebind:
             mismatch = "AGY_CONVERSATION_MISMATCH" if bound_host == DEFAULT_HOST else "HOST_CONVERSATION_MISMATCH"
@@ -2525,7 +2525,6 @@ def resume_session(
             )
         if conversation_id:
             state["host_conversation_id"] = conversation_id
-            state.pop("agy_conversation_id", None)
 
         halt = state.get("halt_reason") or ""
         availability_halt = halt.startswith(("AUTH_EXPIRED (", "QUOTA_EXCEEDED (", "CLI_UNAVAILABLE ("))
@@ -3136,7 +3135,6 @@ def invoke_participant(
             )
             generation = int(state["participants"][participant].get("session_generation", 1))
             timeout_sec = state["limits"]["max_call_seconds"]
-            work_timeout = preflight["remaining_session_seconds"]
             rounds = blind_discussion_state(state)
             reserved_blind_round = rounds["current_round"] if rounds is not None else None
             if rounds is not None:
@@ -3209,7 +3207,6 @@ def invoke_participant(
                 mode=mode,
                 prompt_text=prompt_pkg["prompt"],
                 timeout_seconds=timeout_sec,
-                work_timeout_seconds=work_timeout,
                 native_session_id=native_sid,
                 model=eff_model,
                 effort=eff_effort,
@@ -3575,12 +3572,11 @@ def invoke_participant(
                 "warnings": warnings,
             }
 
-            # Transient read-only retry (at most max_readonly_retries, default 1)
-            max_retries = int(state["limits"].get("max_readonly_retries", 1))
+            # Retry transient read-only failures once.
             if (
                 mode == "read-only"
                 and err_type == "TRANSIENT_ERROR"
-                and retry_count < max_retries
+                and retry_count == 0
                 and state["status"] == "active"
             ):
                 retry_count += 1
@@ -3741,7 +3737,7 @@ def _apply_automatic_limits(
     adjustments = [
         {
             "limit": name, "old_value": state["limits"][name], "new_value": value,
-            "cap": automatic_limit_ceiling(name, state["approval"]["initial_limits"][name]),
+            "cap": automatic_limit_ceiling(state["approval"]["initial_limits"][name]),
         }
         for name, value in increases.items()
     ]
@@ -3790,8 +3786,7 @@ def _advance_automatic_gate(session_id: str) -> dict[str, Any] | None:
                 result = _transition_phase_locked(session_id, state, *transition, automatic=True)
                 return {"action": "phase", **result}
 
-        now_ts = time.time()
-        increases, ceiling_reason = automatic_limit_plan(state, now_ts)
+        increases, ceiling_reason = automatic_limit_plan(state)
         if ceiling_reason:
             return {"action": "blocked", "reason": ceiling_reason}
         if increases:
@@ -3808,7 +3803,7 @@ def _advance_automatic_gate(session_id: str) -> dict[str, Any] | None:
             if turn.get("automatic_phase") == "implement":
                 speaker = state["implementer"]
             if speaker in active_participants(state):
-                preflight = check_preflight_budgets(projected, speaker, state["phase"], now_ts)
+                preflight = check_preflight_budgets(projected, speaker, state["phase"])
                 if not preflight["allowed"]:
                     return {"action": "blocked", "reason": "; ".join(preflight["reasons"])}
             return _apply_automatic_limits(session_id, state, increases)
@@ -3843,12 +3838,12 @@ def step_session(
     task: str = "",
 ) -> dict[str, Any]:
     """Inspect the next turn or run it and suggest what to do with the resulting state."""
-    st = get_status(session_id)
+    st = get_status(session_id, compact_summary=True)
     automatic_action = None
     if execute and st["approval_mode"] == "auto":
         automatic_action = _advance_automatic_gate(session_id)
         if automatic_action is not None:
-            st = get_status(session_id)
+            st = get_status(session_id, compact_summary=True)
     executed_turn = _step_sub_cli_turn(st) if execute and automatic_action is None else None
     invocation_res = None
     if executed_turn:
@@ -3860,7 +3855,10 @@ def step_session(
             mode=executed_turn["mode"],
             task="\n".join(text for text in (scheduled_task, task) if text),
         )
-        st = get_status(session_id)
+        st = get_status(session_id, compact_summary=True)
+        invocation_res = {key: value for key, value in invocation_res.items() if key != "usage"}
+        if isinstance(entry := invocation_res.get("entry"), dict):
+            invocation_res["entry"] = {key: value for key, value in entry.items() if key != "meta"}
 
     closing = None
     if st.get("recipe"):
@@ -3872,24 +3870,25 @@ def step_session(
         "next_turn": st["next_turn"] or {},
         "awaiting_user_approval": bool(st.get("awaiting_user_approval", False)),
         "approval_mode": st["approval_mode"],
-        "approval_mode_source": st["approval_mode_source"],
         "suggested_command": _suggest_command(session_id, st),
         "executed": executed_turn is not None or bool(automatic_action and automatic_action["action"] != "blocked"),
         "automatic_action": automatic_action,
         "executed_turn": executed_turn,
         "invocation": invocation_res,
-        "closing_recommendation": closing,
+        **({"closing_recommendation": closing} if closing else {}),
         "status_summary": st["formatted"],
         **({"halt_action": st["halt_action"]} if "halt_action" in st else {}),
     }
 
 
-def get_status(session_id: str) -> dict[str, Any]:
+def get_status(session_id: str, *, compact_summary: bool = False) -> dict[str, Any]:
     """Pure read-only status query (safe mid-call, zero writes, zero locks)."""
     state = _load_state(session_id)
     transcript = read_transcript(session_id, ignore_corrupt_tail=True)
     nxt = compute_next_turn(state, transcript)
-    status = build_readonly_status(session_id, next_turn_info=nxt, state=state, transcript=transcript)
+    status = build_readonly_status(
+        session_id, next_turn_info=nxt, state=state, transcript=transcript, compact_summary=compact_summary,
+    )
     if (
         state["mode"] == "discuss" and not state.get("recipe") and nxt.get("role") == "moderator"
         and 0 < int(state.get("summary_watermark_seq", 0)) >= state["last_seq"]
@@ -3919,7 +3918,7 @@ def get_status(session_id: str) -> dict[str, Any]:
         and _pending_user_directive(state, active_participants(state)) is None
         and not (state["phase"] in ("implement", "review") and _pending_host_tool_turn(state))
     ):
-        increases, _ = automatic_limit_plan(state, time.time())
+        increases, _ = automatic_limit_plan(state)
         status["automatic_budget"] = bool(increases)
         if state["phase"] == "review" and nxt.get("role") == "moderator" and not _unresolved_questions(state, transcript):
             transition = _automatic_review_transition(state)

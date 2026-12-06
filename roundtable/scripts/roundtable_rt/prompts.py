@@ -40,7 +40,9 @@ def _wrap_untrusted(tag: str, source: str, body: str) -> str:
     return f'<{tag} source="{source}">\n{body}\n</{tag}>'
 
 
-def _format_transcript_entry(entry: dict[str, Any]) -> str:
+def _format_transcript_entry(
+    entry: dict[str, Any], delivered_facts: set[tuple[str, str]] | None = None,
+) -> str:
     seq = entry.get("seq")
     speaker = entry.get("speaker")
     role = entry.get("role")
@@ -50,7 +52,11 @@ def _format_transcript_entry(entry: dict[str, Any]) -> str:
     summary = entry.get("summary", "")
     content = entry.get("content", "")
     evidence = entry.get("evidence") or []
-    k_updates = entry.get("knowledge_updates") or []
+    knowledge_source = f"#{seq}/{speaker}"
+    k_updates = [
+        str(fact) for fact in entry.get("knowledge_updates") or []
+        if (knowledge_source, str(fact).strip()) not in (delivered_facts or ())
+    ]
     header = f"[#{seq} | {speaker} ({role}) | {etype}"
     if target:
         header += f" -> {target}"
@@ -290,8 +296,6 @@ def build_participant_prompt(
             continue
         candidate_entries.append(entry)
 
-    formatted_candidates = [(int(e["seq"]), _format_transcript_entry(e)) for e in candidate_entries]
-
     # Pre-collect optional untrusted blobs for collision-free nonce selection
     if blind_hidden_seqs:
         blind_filtered = True
@@ -321,8 +325,9 @@ def build_participant_prompt(
     agenda_fields["agenda"] = state["agenda"]
     agenda_json = json.dumps(redact_secrets_deep(agenda_fields), ensure_ascii=False, separators=(",", ":"))
 
+    formatted_candidates = [(int(entry["seq"]), _format_transcript_entry(entry)) for entry in candidate_entries]
     collision_blobs = [task, agenda_json, k_blob, sum_text, dec_text, handoff_json]
-    collision_blobs.extend(txt for _, txt in formatted_candidates)
+    collision_blobs.extend(text for _, text in formatted_candidates)
     nonce = _pick_safe_nonce(collision_blobs)
     tag = f"untrusted_data_{nonce}"
 
@@ -459,6 +464,7 @@ def build_participant_prompt(
                     raw_src = agenda_json if opt_name == "agenda" else (sum_text if opt_name == "summary" else dec_text)
                     headers.append(_wrap_untrusted(tag, opt_name, _truncate_utf8_to_bytes(raw_src, avail_opt)))
 
+    delivered_facts: set[tuple[str, str]] = set()
     # Fit knowledge (full on first/recovery, delta on resume) while tracking exact delivered k_seq!
     if pending_k:
         k_source = "session_knowledge" if (is_first_call or is_recovery) else "knowledge_delta"
@@ -474,6 +480,7 @@ def build_participant_prompt(
                     k_lines.append(line)
                     used_k += lb
                     delivered_knowledge_seq = int(item["k_seq"])
+                    delivered_facts.add((item.get("source", "host"), item["text"]))
                 else:
                     break
             if k_lines:
@@ -498,6 +505,7 @@ def build_participant_prompt(
             compact_headers.append(f"Blind round {rounds['current_round']}/{rounds['total_rounds']}.")
         rendered_task = append_task(compact_headers, "TASK: ")
         delivered_knowledge_seq = knowledge_cursor
+        delivered_facts.clear()
         prefix_text = "\n\n".join(compact_headers) + delta_open
         fixed_bytes = _byte_len(prefix_text) + _byte_len(delta_close)
 
@@ -507,6 +515,11 @@ def build_participant_prompt(
         )
 
     remaining_bytes = max_bytes - fixed_bytes
+    if delivered_facts:
+        formatted_candidates = [
+            (int(entry["seq"]), _format_transcript_entry(entry, delivered_facts))
+            for entry in candidate_entries
+        ]
 
     included_chunks: list[str] = []
     included_seqs: list[int] = []

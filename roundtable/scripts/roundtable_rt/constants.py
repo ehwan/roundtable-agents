@@ -139,10 +139,8 @@ DEFAULT_LIMITS: dict[str, int | None] = {
     "max_moderator_checks": 10,
     "max_revisions": 3,
     "max_no_progress": 3,
-    "max_total_seconds": None,
     "max_call_seconds": 600,     # 10 minutes of inactivity
     "max_input_bytes": 32768,    # 32 KiB
-    "max_readonly_retries": 1,
 }
 
 # Delivered in every participant prompt, ahead of the profile-specific line.
@@ -159,10 +157,8 @@ PROFILE_PRESETS: dict[str, dict[str, Any]] = {
             "max_moderator_checks": 6,
             "max_revisions": 2,
             "max_no_progress": 2,
-            "max_total_seconds": DEFAULT_LIMITS["max_total_seconds"],
             "max_call_seconds": DEFAULT_LIMITS["max_call_seconds"],
             "max_input_bytes": 24576,
-            "max_readonly_retries": 1,
         },
         "exploration_guidance": (
             "PROFILE=FAST: Read only directly implicated files (aim for <= 5 targeted reads) and keep responses concise."
@@ -181,10 +177,8 @@ PROFILE_PRESETS: dict[str, dict[str, Any]] = {
             "max_moderator_checks": 15,
             "max_revisions": 4,
             "max_no_progress": 3,
-            "max_total_seconds": DEFAULT_LIMITS["max_total_seconds"],
             "max_call_seconds": DEFAULT_LIMITS["max_call_seconds"],
             "max_input_bytes": 32768,
-            "max_readonly_retries": 1,
         },
         "exploration_guidance": (
             "PROFILE=DEEP: Perform thorough verification across affected call sites, concurrency/security edge cases, and tests."

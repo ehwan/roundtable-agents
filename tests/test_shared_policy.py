@@ -220,7 +220,7 @@ class SharedStatePolicyTests(HermeticUnitTestCase):
         with mock.patch.object(cli.time, "sleep", lambda _s: widen(root)), \
                 mock.patch.object(cli, "get_status", counting_get_status), \
                 mock.patch("sys.stdout", new_callable=io.StringIO):
-            rc = cli.main(["status", sid, "--watch", "--iterations", "2", "--interval", "1", "--json"])
+            rc = cli.main(["status", sid, "--watch", "--json"])
         self.assertEqual(len(refreshes), 2, "the watch loop must attempt the second refresh")
         self.assertNotEqual(rc, 0, "the second refresh must fail after the root was widened")
         narrow(root)

@@ -254,17 +254,11 @@ class _OutputLimitExceeded(Exception):
         self.output = output
 
 
-class _WorkTimeBudgetExpired(subprocess.TimeoutExpired):
-    pass
-
-
 class _CallDeadline:
-    def __init__(self, proc: subprocess.Popen[bytes], timeout: int, work_timeout: float | None):
+    def __init__(self, proc: subprocess.Popen[bytes], timeout: int):
         self.proc = proc
         self.timeout = timeout
-        self.work_timeout = work_timeout
         self.last_output = time.monotonic()
-        self.work_deadline = self.last_output + work_timeout if work_timeout is not None else None
         self.lock = threading.Lock()
 
     def note_output(self) -> None:
@@ -275,11 +269,6 @@ class _CallDeadline:
         with self.lock:
             now = time.monotonic()
             delay = self.last_output + self.timeout - now
-        if self.work_deadline is not None:
-            work_remaining = self.work_deadline - now
-            if work_remaining <= 0:
-                raise _WorkTimeBudgetExpired(self.proc.args, self.work_timeout)
-            delay = min(delay, work_remaining)
         if delay <= 0:
             raise subprocess.TimeoutExpired(self.proc.args, self.timeout)
         return min(delay, WAIT_SLICE_SECONDS)
@@ -299,13 +288,12 @@ def _stream_process(
     prompt: bytes,
     timeout: int,
     on_line: Callable[[bytes], None] | None,
-    work_timeout: float | None = None,
 ) -> tuple[bytearray, bytearray]:
     """Pipe stdin and stream stdout and stderr while enforcing output inactivity."""
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
     if IS_WINDOWS:
-        return _stream_process_threaded(proc, prompt, timeout, on_line, work_timeout)
-    deadline = _CallDeadline(proc, timeout, work_timeout)
+        return _stream_process_threaded(proc, prompt, timeout, on_line)
+    deadline = _CallDeadline(proc, timeout)
     stdout = bytearray()
     stderr = bytearray()
     pending = memoryview(prompt)
@@ -373,11 +361,10 @@ def _stream_process_threaded(
     prompt: bytes,
     timeout: int,
     on_line: Callable[[bytes], None] | None,
-    work_timeout: float | None = None,
 ) -> tuple[bytearray, bytearray]:
     """Thread-based equivalent of ``_stream_process`` for Windows, where pipes cannot be selected."""
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-    deadline = _CallDeadline(proc, timeout, work_timeout)
+    deadline = _CallDeadline(proc, timeout)
     stdout = bytearray()
     stderr = bytearray()
     # Bounded: the reader blocks (back-pressure) instead of buffering unbounded output in memory.
@@ -571,7 +558,7 @@ def windows_sandbox_warnings(
         f"command this turn, so it likely could not read or run anything in the repository. On "
         f"native Windows this usually means no sandbox backend is configured for {adapter.display_name}. "
         f"Set [windows] sandbox in its config.toml, or run `roundtable config set {key} "
-        f"unelevated --user` (or elevated, once provisioned)."
+        f"unelevated` (or elevated, once provisioned)."
     ]
 
 
@@ -679,7 +666,6 @@ def run_sub_cli(
     on_spawn: Callable[[int], None] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     verified_binary: str | None = None,
-    work_timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Run a provider CLI with timeout, process-tree cleanup, and strict response validation."""
     def unavailable(message: str) -> dict[str, Any]:
@@ -802,14 +788,11 @@ def run_sub_cli(
             stdout_b, stderr_b = _stream_process(
                 proc, stdin_payload, max(1, int(timeout_seconds)),
                 emit_activity if on_event is not None else None,
-                work_timeout_seconds,
             )
         except (subprocess.TimeoutExpired, _OutputLimitExceeded) as exc:
             elapsed = round(time.monotonic() - started, 3)
             timed_out = isinstance(exc, subprocess.TimeoutExpired)
-            if isinstance(exc, _WorkTimeBudgetExpired):
-                detail = f"{participant} call exhausted the remaining work time budget ({exc.timeout:.3g}s)"
-            elif timed_out:
+            if timed_out:
                 detail = f"{participant} call produced no output for {timeout_seconds}s (inactivity timeout)"
             else:
                 detail = f"{participant} stdout exceeded {MAX_STDOUT_BYTES} bytes"

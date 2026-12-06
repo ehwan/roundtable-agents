@@ -20,6 +20,7 @@ from .constants import (
 from .security import assert_safe_runtime_location
 from .storage import (
     blind_discussion_state,
+    filter_supported_limits,
     read_json,
     read_recent_live_events,
     read_transcript,
@@ -70,8 +71,8 @@ def init_usage_state(participants: tuple[str, ...] = PARTICIPANTS) -> dict[str, 
     }
 
 
-def current_active_seconds(state: dict[str, Any], now_ts: float | None = None) -> float:
-    """Return recorded work time. The legacy clock and now_ts are ignored."""
+def current_active_seconds(state: dict[str, Any]) -> float:
+    """Return recorded participant and host test work time."""
     usage = state.get("usage", {})
     participant_seconds = sum(
         float(participant.get("elapsed_seconds", 0.0))
@@ -105,7 +106,6 @@ def check_preflight_budgets(
     state: dict[str, Any],
     participant: str,
     phase: str,
-    now_ts: float | None = None,
 ) -> dict[str, Any]:
     """Check all operational limits and optional token budgets before starting a call."""
     limits = state["limits"]
@@ -127,14 +127,6 @@ def check_preflight_budgets(
             f"DISCUSSION_STALLED ({usage['no_progress_streak']}/{limits['max_no_progress']} checks without progress)"
         )
 
-    max_total_seconds = limits.get("max_total_seconds")
-    remaining_session_sec = None
-    if max_total_seconds is not None:
-        elapsed = current_active_seconds(state, now_ts)
-        remaining_session_sec = max(0.0, float(max_total_seconds) - elapsed)
-        if remaining_session_sec == 0:
-            reasons.append(f"MAX_TOTAL_TIME_REACHED ({int(elapsed)}s/{max_total_seconds}s)")
-
     # Optional per-CLI token budget (Section 7.2 & A16)
     token_budgets = state.get("token_budgets", {})
     if participant in token_budgets:
@@ -151,19 +143,10 @@ def check_preflight_budgets(
                 f"TOKEN_BUDGET_REACHED ({participant}: {spent:,}/{int(tb['max_tokens']):,} tokens)"
             )
 
-    effective_timeout = limits["max_call_seconds"]
-    if remaining_session_sec is not None:
-        effective_timeout = min(effective_timeout, int(remaining_session_sec))
-
-    return {
-        "allowed": len(reasons) == 0,
-        "reasons": reasons,
-        "remaining_session_seconds": remaining_session_sec,
-        "effective_call_timeout_seconds": effective_timeout,
-    }
+    return {"allowed": not reasons, "reasons": reasons}
 
 
-def check_80pct_warnings(state: dict[str, Any], now_ts: float | None = None) -> list[str]:
+def check_80pct_warnings(state: dict[str, Any]) -> list[str]:
     """Emit each 80% threshold warning at most once (Section 7.1)."""
     limits = state["limits"]
     usage = state["usage"]
@@ -202,16 +185,6 @@ def check_80pct_warnings(state: dict[str, Any], now_ts: float | None = None) -> 
             f"Revisions/re-reviews at 80% ({usage['revisions_used']}/{limits['max_revisions']})",
         ),
     ]
-    max_total_seconds = limits.get("max_total_seconds")
-    if max_total_seconds is not None:
-        elapsed = current_active_seconds(state, now_ts)
-        checks.append((
-            "total_time",
-            elapsed,
-            max_total_seconds,
-            f"Work time at 80% ({int(elapsed // 60)}/{max_total_seconds // 60} min)",
-        ))
-
     for key, val, lim, msg in checks:
         if lim > 0 and (float(val) / float(lim)) >= 0.8 and key not in warned:
             warned.add(key)
@@ -351,6 +324,7 @@ def build_readonly_status(
     *,
     state: dict[str, Any] | None = None,
     transcript: list[dict[str, Any]] | None = None,
+    compact_summary: bool = False,
 ) -> dict[str, Any]:
     """Pure read-only status snapshot (never acquires exclusive lock, never mutates files)."""
     if state is None:
@@ -364,7 +338,7 @@ def build_readonly_status(
         transcript = read_transcript(session_id, ignore_corrupt_tail=True)
 
     now = time.time()
-    elapsed_sec = current_active_seconds(state, now)
+    elapsed_sec = current_active_seconds(state)
     limits = state["limits"]
     usage = state["usage"]
     active_call = state.get("active_call")
@@ -437,12 +411,12 @@ def build_readonly_status(
     if blind_active:
         lines.append(f"Blind opening round {blind_status['current_round']}/{blind_status['total_rounds']}")
 
-    if last_entry:
+    if last_entry and not compact_summary:
         lines.append(
             f"Last committed entry #{last_entry['seq']} [{last_entry.get('speaker')}/{last_entry.get('type')}]: {last_entry.get('summary', '')}"
         )
 
-    if recent_activity:
+    if recent_activity and not compact_summary:
         lines.append("Recent agent activity")
         for activity in recent_activity:
             path = f" · {activity['path']}" if activity.get("path") else ""
@@ -451,9 +425,7 @@ def build_readonly_status(
                 f"{activity.get('tool', '')} {activity.get('summary', '')}{path}"
             )
 
-    work_minutes = str(int(elapsed_sec // 60))
-    if limits.get("max_total_seconds") is not None:
-        work_minutes += f"/{limits['max_total_seconds'] // 60}"
+    work_minutes = int(elapsed_sec // 60)
     lines.append(
         f"total calls {usage['total_calls_attempted']}/{limits['max_total_calls']} · "
         f"discussion {usage['discussion_calls_attempted']}/{limits['max_discussion_calls']} · "
@@ -517,7 +489,7 @@ def build_readonly_status(
         "blind_rounds": blind_status,
         "active_blocks": active_blocks,
         "halt_reason": state.get("halt_reason"),
-        "limits": limits,
+        "limits": filter_supported_limits(limits),
         "usage": usage,
         "formatted": "\n".join(lines),
     }

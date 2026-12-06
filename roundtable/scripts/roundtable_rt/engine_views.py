@@ -280,11 +280,8 @@ def export_session_to_repo(session_id: str, out: str | None = None) -> dict[str,
     state = _load_state(session_id)
     root = Path(state["repo_root"])
     hidden = root / ".roundtable"
-    cfg_export_dir = (state.get("config_snapshot") or {}).get("export_dir")
     if out is not None:
         destination = root / Path(out).expanduser()
-    elif cfg_export_dir:
-        destination = root / Path(str(cfg_export_dir)) / session_id
     else:
         destination = hidden / "sessions" / session_id
     try:

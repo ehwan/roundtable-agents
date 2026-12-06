@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import sys
 import time
@@ -30,7 +29,6 @@ from .config import (
 )
 from .constants import (
     CLI_API_VERSION,
-    DEFAULT_HOST,
     PARTICIPANTS,
     RECIPES,
     REVIEW_POLICIES,
@@ -94,24 +92,12 @@ DURABLE_SETUP_KEYS = (
 SETUP_CONFIG_KEYS = (*DURABLE_SETUP_KEYS, "defaults.mode")
 
 
-def _cli_reviewers(args: argparse.Namespace) -> list[str] | str | None:
-    """Merge repeatable --reviewer and --reviewers (list or 'all') into one engine argument."""
-    single = list(getattr(args, "reviewer", None) or [])
-    multi = getattr(args, "reviewers", None)
-    if single and multi:
-        raise ValueError("REVIEWER_OPTION_CONFLICT: use either repeated --reviewer or --reviewers, not both")
-    if multi is not None:
-        text = str(multi).strip()
-        if text.lower() == "all":
-            return "all"
-        return [part.strip() for part in text.split(",") if part.strip()]
-    return single or None
-
-
-def _add_config_scope_flags(parser: argparse.ArgumentParser) -> None:
-    scope = parser.add_mutually_exclusive_group()
-    scope.add_argument("--user", action="store_true", help="Write user config (default)")
-    scope.add_argument("--repo", nargs="?", const=".", help="Write <repo>/.roundtable.toml instead of user config")
+def _cli_reviewers(value: str | None) -> list[str] | str | None:
+    if value is None:
+        return None
+    if value.strip().lower() == "all":
+        return "all"
+    return [part.strip() for part in value.split(",") if part.strip()]
 
 
 def _parse_participant_models(specs: list[str] | None) -> dict[str, str]:
@@ -146,28 +132,25 @@ def _parse_participant_efforts(specs: list[str] | None) -> dict[str, str]:
     return out
 
 
-def _parse_token_budgets(
-    specs: list[str] | None, *, default_strict: bool | None = False,
-) -> dict[str, dict[str, Any]]:
+def _parse_token_budgets(specs: list[str] | None) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for spec in specs or []:
         parts = spec.split(":")
-        if len(parts) not in (2, 3):
-            raise ValueError(f"Invalid --token-budget format: {spec!r}. Expected cli:max_tokens[:strict]")
+        if len(parts) != 2:
+            raise ValueError(f"Invalid --token-budget format: {spec!r}. Expected cli:max_tokens")
         cli = parts[0].strip()
         if cli not in PARTICIPANTS:
             raise ValueError(f"Unknown CLI in --token-budget: {cli!r}")
         max_tok = int(parts[1])
-        strict = parts[2].strip().lower() in ("strict", "true", "1") if len(parts) == 3 else default_strict
-        out[cli] = {"max_tokens": max_tok, "strict": strict}
+        out[cli] = {"max_tokens": max_tok}
     return out
 
 
-def _print_json(data: Any, *, file: TextIO | None = None, indent: int | None = 2) -> None:
+def _print_json(data: Any, *, file: TextIO | None = None, flush: bool = False) -> None:
     try:
-        print(json.dumps(data, ensure_ascii=False, indent=indent), file=file)
+        print(json.dumps(data, ensure_ascii=False, separators=(",", ":")), file=file, flush=flush)
     except UnicodeEncodeError:
-        print(json.dumps(data, indent=indent), file=file)
+        print(json.dumps(data, separators=(",", ":")), file=file, flush=flush)
 
 
 def _print_host_access(res: dict[str, Any]) -> None:
@@ -245,8 +228,13 @@ def _resolve_text_file_args(args: argparse.Namespace) -> None:
             setattr(args, dest, _read_text_file_arg(value, flag, stdin_used))
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="roundtable", description="Roundtable Agent Skill engine")
+    parser = _ArgumentParser(prog="roundtable", description="Roundtable Agent Skill engine")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     # init
@@ -266,28 +254,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--host", default=None, choices=PARTICIPANTS)
     p_init.add_argument("--participants", default=None, help="Comma-separated sub-CLI meeting participants")
     p_init.add_argument(
-        "--reviewer", action="append", default=[], choices=PARTICIPANTS,
-        help="Designated reviewer (repeat for multiple independent reviewers; default is one)",
-    )
-    p_init.add_argument(
         "--reviewers", default=None,
         help="Comma-separated reviewer list or 'all' (every configured participant)",
     )
     p_init.add_argument("--base", dest="review_base", default=None)
     p_init.add_argument("--host-conversation")
-    p_init.add_argument("--excerpt", default=None)
-    p_init.add_argument("--excerpt-file", default=None)
-    p_init.add_argument("--id", dest="custom_id", default=None)
+    _add_text_arg(p_init, "--excerpt")
     p_init.add_argument("--max-total-calls", type=int, default=None)
     p_init.add_argument("--max-discussion-calls", type=int, default=None)
     p_init.add_argument("--max-moderator-checks", type=int, default=None)
     p_init.add_argument("--max-revisions", type=int, default=None)
     p_init.add_argument("--max-no-progress", type=int, default=None)
-    p_init.add_argument("--max-total-seconds", type=int, default=None)
     p_init.add_argument("--max-call-seconds", type=int, default=None)
     p_init.add_argument("--max-input-bytes", type=int, default=None)
     p_init.add_argument("--token-budget", action="append", default=[])
-    p_init.add_argument("--trust-repo-config", action="store_true")
     p_init.add_argument("--no-repo-config", action="store_true")
     p_init.add_argument(
         "--approval-mode", choices=["manual", "auto"], default=None,
@@ -316,8 +296,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_stat.add_argument("--json", dest="as_json", action="store_true")
     p_stat.add_argument("--repo")
     p_stat.add_argument("--watch", action="store_true")
-    p_stat.add_argument("--interval", type=float, default=None)
-    p_stat.add_argument("--iterations", type=int)
 
     p_view = sub.add_parser("view", help="Read saved roundtable transcripts and reports")
     p_view.add_argument("session_id", nargs="?")
@@ -326,13 +304,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_view.add_argument("--tail", type=int)
     p_view.set_defaults(section="transcript")
     sections = p_view.add_mutually_exclusive_group()
-    for section in ("list", "transcript", "summary", "decision", "review", "all"):
+    for section in ("list", "summary", "decision", "review", "all"):
         sections.add_argument(f"--{section}", dest="section", action="store_const", const=section)
 
     p_export = sub.add_parser("export", help="Export redacted Markdown to the repository's .roundtable directory")
     p_export.add_argument("session_id", nargs="?")
     p_export.add_argument("--repo")
-    p_export.add_argument("--to-repo", action="store_true", required=True)
     p_export.add_argument("--out")
 
     # next-turn
@@ -378,10 +355,6 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_text_arg(p_dec, "--rationale", required=True)
     _add_text_arg(p_dec, "--scope", required=True)
     p_dec.add_argument("--implementer", default=None)
-    p_dec.add_argument(
-        "--reviewer", action="append", default=[],
-        help="Designated reviewer (repeat for multiple independent reviewers; default is one)",
-    )
     p_dec.add_argument(
         "--reviewers", default=None,
         help="Comma-separated reviewer list or 'all' (every active participant except the implementer)",
@@ -508,7 +481,7 @@ def _build_parser() -> argparse.ArgumentParser:
     cfg_sub = p_cfg.add_subparsers(dest="config_cmd", required=True)
 
     p_cfg_init = cfg_sub.add_parser("init", help="Create a commented config template")
-    _add_config_scope_flags(p_cfg_init)
+    p_cfg_init.add_argument("--repo", nargs="?", const=".", help="Write <repo>/.roundtable.toml instead of user config")
     p_cfg_init.add_argument("--force", action="store_true", help="Overwrite an existing config file")
 
     p_cfg_path = cfg_sub.add_parser("path", help="Print resolved user and repository config paths")
@@ -522,7 +495,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cfg_show.add_argument("--setup", action="store_true", help="Preview first-meeting settings for the target project")
     p_cfg_show.add_argument("--recipe", default=None, choices=RECIPES, help="Apply a built-in workflow recipe to the preview")
     p_cfg_show.add_argument("--no-repo-config", action="store_true", help="Ignore repository configuration")
-    p_cfg_show.add_argument("--trust-repo-config", action="store_true")
     p_cfg_show.add_argument("--json", dest="as_json", action="store_true")
 
     p_cfg_get = cfg_sub.add_parser("get", help="Read one configuration key")
@@ -530,22 +502,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cfg_get.add_argument("--repo", default=None)
     p_cfg_get.add_argument("--effective", action="store_true")
     p_cfg_get.add_argument("--no-repo-config", action="store_true", help="Ignore repository configuration")
-    p_cfg_get.add_argument("--trust-repo-config", action="store_true")
     p_cfg_get.add_argument("--json", dest="as_json", action="store_true")
 
     p_cfg_set = cfg_sub.add_parser("set", help="Set one configuration key while preserving comments")
     p_cfg_set.add_argument("key")
     p_cfg_set.add_argument("value")
-    _add_config_scope_flags(p_cfg_set)
+    p_cfg_set.add_argument("--repo", nargs="?", const=".", help="Write <repo>/.roundtable.toml instead of user config")
 
     p_cfg_unset = cfg_sub.add_parser("unset", help="Comment out one configuration key while preserving comments")
     p_cfg_unset.add_argument("key")
-    _add_config_scope_flags(p_cfg_unset)
+    p_cfg_unset.add_argument("--repo", nargs="?", const=".", help="Write <repo>/.roundtable.toml instead of user config")
 
     p_cfg_val = cfg_sub.add_parser("validate", help="Validate Roundtable configuration file(s)")
     p_cfg_val.add_argument("--repo", default=None)
     p_cfg_val.add_argument("--file", dest="file_path", default=None)
-    p_cfg_val.add_argument("--trust-repo-config", action="store_true")
     p_cfg_val.add_argument("--json", dest="as_json", action="store_true")
 
     # capabilities
@@ -611,9 +581,6 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         if args.cmd == "init":
-            excerpt = args.excerpt
-            if args.excerpt_file:
-                excerpt = Path(args.excerpt_file).read_text(encoding="utf-8")
             overrides = {}
             for k in (
                 "max_total_calls",
@@ -621,7 +588,6 @@ def main(argv: list[str] | None = None) -> int:
                 "max_moderator_checks",
                 "max_revisions",
                 "max_no_progress",
-                "max_total_seconds",
                 "max_call_seconds",
                 "max_input_bytes",
             ):
@@ -639,18 +605,16 @@ def main(argv: list[str] | None = None) -> int:
                 host=args.host,
                 participants=args.participants,
                 host_conversation_id=args.host_conversation,
-                excerpt=excerpt,
-                custom_id=args.custom_id,
+                excerpt=args.excerpt,
                 limits_override=overrides or None,
-                token_budgets=_parse_token_budgets(args.token_budget, default_strict=None),
+                token_budgets=_parse_token_budgets(args.token_budget),
                 profile=args.profile,
                 recipe=args.recipe,
                 review_policy=args.review_policy,
                 participant_models=_parse_participant_models(args.participant_models),
                 participant_efforts=_parse_participant_efforts(args.participant_efforts),
-                reviewers=_cli_reviewers(args),
+                reviewers=_cli_reviewers(args.reviewers),
                 review_base=args.review_base,
-                trust_repo_config=args.trust_repo_config,
                 use_repo_config=not args.no_repo_config,
                 approval_mode=args.approval_mode,
             )
@@ -680,31 +644,33 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "status":
             scoped_repo = resolve_repo_root(os.path.expanduser(args.repo)) if args.repo else None
             with scoped_repo_root(scoped_repo):
-                interval = args.interval
-                if interval is None:
-                    resolved_cfg = resolve_effective_config(repo_root=args.repo, use_repo_config=bool(args.repo))
-                    interval = float(resolved_cfg["values"]["defaults.status_interval"])
-                if not math.isfinite(interval) or interval <= 0:
-                    raise ValueError("--interval must be a positive finite number")
-                if args.iterations is not None and (not args.watch or args.iterations < 1):
-                    raise ValueError("--iterations requires --watch and a positive count")
                 session_id = resolve_session_id(args.session_id, args.repo)
-                iteration = 0
+                previous = None
+                printed_at = 0.0
                 try:
                     while True:
-                        st = get_status(session_id)
-                        if args.as_json and args.watch:
-                            print(json.dumps(st, ensure_ascii=False), flush=True)
-                        elif args.as_json:
-                            _print_json(st)
-                        else:
-                            if iteration and sys.stdout.isatty():
-                                print("\x1b[2J\x1b[H", end="")
-                            print(display_text(st["formatted"]), flush=True)
-                        iteration += 1
-                        if not args.watch or iteration == args.iterations:
+                        status = get_status(session_id)
+                        if not args.watch:
+                            if args.as_json:
+                                _print_json(status)
+                            else:
+                                print(display_text(status["formatted"]))
                             break
-                        time.sleep(interval)
+                        current = {
+                            key: value for key, value in status.items()
+                            if key not in ("formatted", "inflight_seconds")
+                        }
+                        now = time.monotonic()
+                        if current != previous or now - printed_at >= 30:
+                            if args.as_json:
+                                _print_json(status, flush=True)
+                            else:
+                                if previous is not None and sys.stdout.isatty():
+                                    print("\x1b[2J\x1b[H", end="")
+                                print(display_text(status["formatted"]), flush=True)
+                            previous = current
+                            printed_at = now
+                        time.sleep(1)
                 except KeyboardInterrupt:
                     return 0
                 return 0
@@ -790,7 +756,7 @@ def main(argv: list[str] | None = None) -> int:
                     rationale=args.rationale,
                     scope=args.scope,
                     implementer=args.implementer,
-                    reviewers=_cli_reviewers(args),
+                    reviewers=_cli_reviewers(args.reviewers),
                     user_approved=args.user_approved,
                     allowed_paths=args.allowed_path,
                     residual_risks=args.risk,
@@ -831,7 +797,7 @@ def main(argv: list[str] | None = None) -> int:
                 timeout_seconds=args.timeout,
                 use_shell=args.use_shell,
             )
-            _print_json(res)
+            _print_json({"test": res["test"], "entry_seq": res["entry"]["seq"]})
             return 0 if res["test"]["status"] == "pass" else 2
 
         if args.cmd == "degrade":
@@ -961,7 +927,6 @@ def main(argv: list[str] | None = None) -> int:
                     resolved = resolve_effective_config(
                         repo_root=repo_root,
                         recipe=args.recipe,
-                        trust_repo_config=args.trust_repo_config,
                         use_repo_config=use_repo_config,
                     )
                     if args.setup:
@@ -974,7 +939,7 @@ def main(argv: list[str] | None = None) -> int:
                         ]
                         persistence_note = (
                             "Use init flags to apply changes to this meeting only. "
-                            "Saving with --user changes defaults for all future plain meetings across repositories. "
+                            "Saving without --repo changes defaults for all future plain meetings across repositories. "
                             "Saving with --repo changes defaults for all future plain meetings in this repository."
                         )
                         if resolved["recipe"]:
@@ -1018,7 +983,6 @@ def main(argv: list[str] | None = None) -> int:
                                     }
                                     for key in SETUP_CONFIG_KEYS
                                 },
-                                "repo_skipped": resolved["repo_skipped"],
                                 "warnings": resolved["warnings"],
                             }
                             _print_json(redact_secrets_deep(preview))
@@ -1043,7 +1007,7 @@ def main(argv: list[str] | None = None) -> int:
                                 "Warning: Saving settings to .roundtable.toml applies to all future plain meetings "
                                 "in this repository."
                             )
-                            print("Saving settings with --user changes defaults across repositories.")
+                            print("Saving settings without --repo changes defaults across repositories.")
                             if not resolved["state_dir"]["writable"]:
                                 print(
                                     f"Warning: State directory {resolved['state_dir']['path']} is not writable "
@@ -1065,7 +1029,6 @@ def main(argv: list[str] | None = None) -> int:
                     load_config_file(
                         repo_path,
                         is_repo_config=True,
-                        trust_repo_config=args.trust_repo_config,
                         warnings=show_warnings,
                     )
                     if repo_path is not None
@@ -1101,7 +1064,6 @@ def main(argv: list[str] | None = None) -> int:
                 repo_root = str(Path(args.repo).expanduser().resolve()) if args.repo else None
                 resolved = resolve_effective_config(
                     repo_root=repo_root,
-                    trust_repo_config=args.trust_repo_config,
                     use_repo_config=bool(repo_root) and not args.no_repo_config,
                 )
                 if canonical_key == "storage.state_dir":
@@ -1149,7 +1111,6 @@ def main(argv: list[str] | None = None) -> int:
                 res = validate_config_files(
                     repo_root=repo_root,
                     file_path=args.file_path,
-                    trust_repo_config=args.trust_repo_config,
                 )
                 if args.as_json:
                     _print_json(res)
@@ -1297,7 +1258,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
     except Exception as exc:
-        _print_json({"ok": False, "error": str(exc)}, file=sys.stderr, indent=None)
+        _print_json({"ok": False, "error": str(exc)}, file=sys.stderr)
         return 1
 
     return 1

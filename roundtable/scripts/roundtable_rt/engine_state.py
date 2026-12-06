@@ -13,6 +13,7 @@ from .storage import (  # noqa: F401  (re-export pure review-cycle helpers)
     cycle_expected_reviewers,
     cycle_key,
     decision_reviewers,
+    filter_supported_limits,
     has_review_for_current_decision,
     hidden_peer_review_seqs,
     latest_cycle_records_for_decision,
@@ -37,6 +38,9 @@ def _load_state(session_id: str) -> dict[str, Any]:
     state = read_json(sp)
     validate_state_schema(state, session_id=session_id)
     assert_safe_runtime_location(state.get("repo_root"))
+    # Keep all fields during a call so write-turn integrity checks see unexpected changes.
+    if not state.get("active_call") and isinstance(limits := state.get("limits"), dict):
+        state["limits"] = filter_supported_limits(limits)
     return state
 
 

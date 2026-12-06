@@ -309,7 +309,7 @@ class EngineUnitTests(HermeticUnitTestCase):
             "configured_participants": ["agy", "codex", "claude"],
             "phase": "discuss",
             "status": "active",
-            "limits": {"max_total_calls": 36, "max_discussion_calls": 18, "max_total_seconds": 2700, "max_no_progress": 3},
+            "limits": {"max_total_calls": 36, "max_discussion_calls": 18, "max_no_progress": 3},
             "usage": {"total_calls_attempted": 1, "discussion_calls_attempted": 1, "no_progress_streak": 0, "host_test_seconds": 0.0},
             "blocks": [],
             "queue": [],
@@ -507,7 +507,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         self.assertTrue(fdec["awaiting_user_approval"])
         post_step = self._step_readonly(fsid)
         self.assertTrue(post_step["awaiting_user_approval"])
-        self.assertIsNone(post_step["closing_recommendation"])
+        self.assertNotIn("closing_recommendation", post_step)
         self.assertEqual(
             post_step["suggested_command"],
             f"roundtable phase {fsid} implement --user-approved --approval-ref <USER_INPUT_SEQ>",
@@ -518,7 +518,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         exhausted_step = self._step_readonly(fsid)
         self.assertFalse(exhausted_step["awaiting_user_approval"])
         self.assertEqual(exhausted_step["suggested_command"], f"roundtable status {fsid}")
-        self.assertIsNone(exhausted_step["closing_recommendation"])
+        self.assertNotIn("closing_recommendation", exhausted_step)
         fst["usage"]["total_calls_attempted"] = 1
         atomic_write_json(state_path(fsid), fst)
         with self.assertRaises(RuntimeError) as ctx_stale:
@@ -550,7 +550,7 @@ class EngineUnitTests(HermeticUnitTestCase):
     def test_brainstorm_closing_recommendation_protects_unresolved_question_and_block(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "close-repo")
         sid = init_session(repo=str(repo), title="Ideas", agenda="Brainstorm", recipe="brainstorm")["session_id"]
-        self.assertIsNone(self._step_readonly(sid)["closing_recommendation"])
+        self.assertNotIn("closing_recommendation", self._step_readonly(sid))
 
         q_part = record_entry(sid, "codex", "participant", "QUESTION", "Ask claude", "?", target="claude")["entry"]["seq"]
         q_user = record_entry(sid, "codex", "participant", "QUESTION", "Ask user", "?", target="user")["entry"]["seq"]
@@ -569,7 +569,7 @@ class EngineUnitTests(HermeticUnitTestCase):
 
         # A user-targeted QUESTION resolves via USER_INPUT --reply-to; USER_INPUT resets convergence.
         record_entry(sid, "user", "user", "USER_INPUT", "Answer", "Option A", reply_to=q_user)
-        self.assertIsNone(self._step_readonly(sid)["closing_recommendation"])
+        self.assertNotIn("closing_recommendation", self._step_readonly(sid))
         self._converge(sid)
         rec = self._step_readonly(sid)["closing_recommendation"]
         self.assertEqual(rec["stage"], "ready_to_close")
@@ -632,7 +632,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         state = read_json(state_path(plain))
         state["usage"]["discussion_calls_attempted"] = int(state["limits"]["max_discussion_calls"])
         atomic_write_json(state_path(plain), state)
-        self.assertIsNone(self._step_readonly(plain)["closing_recommendation"])
+        self.assertNotIn("closing_recommendation", self._step_readonly(plain))
 
         # plan recipe closes with a fully-specified DECISION; --mode full keeps implement/review gates.
         for mode, expected in ((None, "complete"), ("full", "implement --user-approved")):
@@ -690,7 +690,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         real_get_status = engine_mod.get_status
 
         # A BLOCK recorded right after get_status must still defer the recommendation.
-        def status_then_block(session_id):
+        def status_then_block(session_id, **kwargs):
             st = real_get_status(session_id)
             record_entry(session_id, "claude", "participant", "BLOCK", "Stop", "risk", block_reason="unsafe")
             return st
@@ -701,7 +701,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         unblock_issue(sid, blk, "agy", "fixed")
 
         # An active_call reserved right after get_status must also defer.
-        def status_then_reserve(session_id):
+        def status_then_reserve(session_id, **kwargs):
             st = real_get_status(session_id)
             cur = read_json(state_path(session_id))
             cur["active_call"] = {"invocation_id": "inv-race", "participant": "codex", "pid": None, "host_pid": os.getpid()}
@@ -807,7 +807,6 @@ class EngineUnitTests(HermeticUnitTestCase):
         repo.mkdir()
         sid = init_session(
             repo=str(repo), title="Tests", agenda="Account for tests", mode="discuss",
-            limits_override={"max_total_seconds": 3},
         )["session_id"]
         command = f"{TEST_PYTHON} -c \"raise SystemExit(3)\""
         with mock.patch("roundtable_rt.engine.time", monotonic=mock.Mock(side_effect=[1.0, 3.25])):
@@ -827,11 +826,7 @@ class EngineUnitTests(HermeticUnitTestCase):
         self.assertEqual(state["usage"]["host_test_seconds"], 3.75)
         self.assertEqual(state["implementation"]["last_test"]["command"], command)
         self.assertEqual(state["implementation"]["last_test"]["exit_code"], 3)
-        self.assertEqual(get_status(sid)["next_turn"]["next_speaker"], "user")
-        self.assertEqual(
-            check_preflight_budgets(state, "codex", "discuss")["reasons"],
-            ["MAX_TOTAL_TIME_REACHED (3s/3s)"],
-        )
+        self.assertTrue(check_preflight_budgets(state, "codex", "discuss")["allowed"])
 
     def test_invocation_exception_refunds_only_before_spawn_and_saves_bounded_task(self) -> None:
         repo = self.tmp / "spawn-repo"

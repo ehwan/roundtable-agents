@@ -190,7 +190,7 @@ flowchart TD
     Aggregate -->|"REDESIGN"| Discuss["Discuss again"]
 ```
 
-One reviewer runs by default. To opt in to multiple reviewers, set `review_policy=all`, repeat `--reviewer`, or pass `--reviewers`. The writer stays within the decision's `allowed_paths`. See [multi-reviewer cycles](docs/workflows.md#multi-reviewer-cycles).
+One reviewer runs by default. To opt in to multiple reviewers, set `review_policy=all` or pass `--reviewers`. The writer stays within the decision's `allowed_paths`. See [multi-reviewer cycles](docs/workflows.md#multi-reviewer-cycles).
 
 ## Reference
 

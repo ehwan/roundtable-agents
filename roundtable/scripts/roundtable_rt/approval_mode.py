@@ -6,14 +6,11 @@ import os
 from typing import Any
 
 from .constants import AUTO_AUTHORIZATION_SOURCE
-from .platform_compat import MAX_WAIT_SECONDS
 from .storage import current_decision_seq
-from .usage import current_active_seconds
 
 
 AUTO_LIMIT_CODES = {
     "max_total_calls": "MAX_TOTAL_CALLS_REACHED",
-    "max_total_seconds": "MAX_TOTAL_TIME_REACHED",
     "max_discussion_calls": "MAX_DISCUSSION_CALLS_REACHED",
 }
 
@@ -61,12 +58,12 @@ def pending_auto_input(state: dict[str, Any], transcript: list[dict[str, Any]]) 
     return max(pending, default=None)
 
 
-def automatic_limit_ceiling(name: str, initial: int) -> int:
-    return min(2 * initial, MAX_WAIT_SECONDS) if name == "max_total_seconds" else 2 * initial
+def automatic_limit_ceiling(initial: int) -> int:
+    return 2 * initial
 
 
 def automatic_limit_plan(
-    state: dict[str, Any], now_ts: float,
+    state: dict[str, Any],
 ) -> tuple[dict[str, int], str | None]:
     """Plan increases together so exhaustion of one cap cannot partially extend the others."""
     phase = state["phase"]
@@ -79,8 +76,6 @@ def automatic_limit_plan(
     if phase == "discuss" and usage["no_progress_streak"] >= state["limits"]["max_no_progress"]:
         return {}, None
     used = {"max_total_calls": usage["total_calls_attempted"]}
-    if state["limits"].get("max_total_seconds") is not None:
-        used["max_total_seconds"] = current_active_seconds(state, now_ts)
     if phase == "discuss":
         used["max_discussion_calls"] = usage["discussion_calls_attempted"]
     initial_limits = state["approval"]["initial_limits"]
@@ -92,11 +87,11 @@ def automatic_limit_plan(
         initial = initial_limits[name]
         if initial is None:
             return {}, f"AUTO_BUDGET_CEILING: {name} had no starting limit"
-        ceiling = automatic_limit_ceiling(name, initial)
+        ceiling = automatic_limit_ceiling(initial)
         if amount >= ceiling or current >= ceiling:
             return {}, f"AUTO_BUDGET_CEILING: {name} reached its automatic ceiling ({ceiling})"
         increment = (initial + 1) // 2
-        # An elapsed timer can cross more than one increment between calls.
+        # A manual limit change can put usage more than one increment past the cap.
         next_limit = current + max(1, int((amount - current) // increment) + 1) * increment
         changes[name] = min(ceiling, next_limit)
     return changes, None

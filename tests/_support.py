@@ -151,21 +151,15 @@ def role_text_fixture(role: str) -> str:
     return head + (filler * (body_len // len(filler) + 1))[:body_len] + tail
 
 
-def timeout_stream(stdout: bytes = b"", stderr: bytes = b"", *, work_budget: float | None = None):
+def timeout_stream(stdout: bytes = b"", stderr: bytes = b""):
     """Stand-in for ``cli_runner._stream_process`` that times out deterministically.
 
     The real child runs to completion (so mock CLIs still record their call), then the call is
-    reported as an inactivity timeout (or, with ``work_budget``, an exhausted work budget) carrying
-    exactly ``stdout`` and ``stderr`` as the bytes captured before the deadline.
+    reported as an inactivity timeout carrying the supplied captured bytes.
     """
-    from roundtable_rt import cli_runner
-
-    def fake(proc, prompt, timeout, on_line, work_timeout=None):
+    def fake(proc, prompt, timeout, on_line):
         proc.communicate(prompt)
-        if work_budget is not None:
-            exc: subprocess.TimeoutExpired = cli_runner._WorkTimeBudgetExpired(proc.args, work_budget)
-        else:
-            exc = subprocess.TimeoutExpired(proc.args, timeout)
+        exc = subprocess.TimeoutExpired(proc.args, timeout)
         exc.output = bytearray(stdout)
         exc.stderr = bytearray(stderr)
         raise exc

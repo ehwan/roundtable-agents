@@ -31,7 +31,14 @@ from .platform_compat import (
     unlock_fd,
     validate_session_id,
 )
-from .constants import AUTO_AUTHORIZATION_SOURCE, STATE_SCHEMA_VERSION, active_participants, get_state_root, redact_secrets
+from .constants import (
+    AUTO_AUTHORIZATION_SOURCE,
+    DEFAULT_LIMITS,
+    STATE_SCHEMA_VERSION,
+    active_participants,
+    get_state_root,
+    redact_secrets,
+)
 
 
 def validate_state_schema(
@@ -55,6 +62,11 @@ def validate_state_schema(
             "Cannot open the session because the state schema versions do not match."
         )
     return version
+
+
+def filter_supported_limits(limits: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the operational limits recognized by the current runtime."""
+    return {name: value for name, value in limits.items() if name in DEFAULT_LIMITS}
 
 
 def utc_now() -> str:
