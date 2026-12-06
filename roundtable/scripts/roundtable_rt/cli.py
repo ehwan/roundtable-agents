@@ -146,7 +146,9 @@ def _parse_participant_efforts(specs: list[str] | None) -> dict[str, str]:
     return out
 
 
-def _parse_token_budgets(specs: list[str] | None) -> dict[str, dict[str, Any]]:
+def _parse_token_budgets(
+    specs: list[str] | None, *, default_strict: bool | None = False,
+) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for spec in specs or []:
         parts = spec.split(":")
@@ -156,7 +158,7 @@ def _parse_token_budgets(specs: list[str] | None) -> dict[str, dict[str, Any]]:
         if cli not in PARTICIPANTS:
             raise ValueError(f"Unknown CLI in --token-budget: {cli!r}")
         max_tok = int(parts[1])
-        strict = len(parts) == 3 and parts[2].strip().lower() in ("strict", "true", "1")
+        strict = parts[2].strip().lower() in ("strict", "true", "1") if len(parts) == 3 else default_strict
         out[cli] = {"max_tokens": max_tok, "strict": strict}
     return out
 
@@ -640,7 +642,7 @@ def main(argv: list[str] | None = None) -> int:
                 excerpt=excerpt,
                 custom_id=args.custom_id,
                 limits_override=overrides or None,
-                token_budgets=_parse_token_budgets(args.token_budget),
+                token_budgets=_parse_token_budgets(args.token_budget, default_strict=None),
                 profile=args.profile,
                 recipe=args.recipe,
                 review_policy=args.review_policy,

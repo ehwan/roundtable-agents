@@ -86,7 +86,7 @@ class ConfigOption:
     value_type: str  # "str" | "int" | "float" | "bool" | "str_list"
     default: Any
     description: str
-    repo_policy: str  # "safe" | "lower_only" | "manual_only" | "trusted_only" | "forbidden"
+    repo_policy: str  # "safe" | "manual_only" | "trusted_only" | "forbidden"
     choices: tuple[str, ...] | None = None
     min_value: int | float | None = None
     example: Any = None
@@ -135,7 +135,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
             "Optional default destination under <repo>/.roundtable/ for `roundtable export --to-repo` "
             "(for example: .roundtable/archive). Must remain strictly inside .roundtable/."
         ),
-        repo_policy="trusted_only",
+        repo_policy="safe",
         example=".roundtable/sessions",
     ),
     # [defaults]
@@ -230,7 +230,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         value_type="int",
         default=None,
         description="Timeout in seconds for host-executed `roundtable run-test` commands (unset allows any duration).",
-        repo_policy="lower_only",
+        repo_policy="safe",
         min_value=1,
         max_value=MAX_WAIT_SECONDS,
         example=300,
@@ -284,7 +284,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         value_type="int",
         default=None,
         description="Maximum total participant calls across the meeting (unset inherits from profile; balanced=36).",
-        repo_policy="lower_only",
+        repo_policy="safe",
         min_value=1,
         example=DEFAULT_LIMITS["max_total_calls"],
     ),
@@ -295,7 +295,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         value_type="int",
         default=None,
         description="Maximum calls during the discuss phase (unset inherits from profile; balanced=18).",
-        repo_policy="lower_only",
+        repo_policy="safe",
         min_value=1,
         example=DEFAULT_LIMITS["max_discussion_calls"],
     ),
@@ -306,7 +306,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         value_type="int",
         default=None,
         description="Maximum moderator stall checks per meeting (unset inherits from profile; balanced=10).",
-        repo_policy="lower_only",
+        repo_policy="safe",
         min_value=1,
         example=DEFAULT_LIMITS["max_moderator_checks"],
     ),
@@ -317,7 +317,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         value_type="int",
         default=None,
         description="Maximum REQUEST_CHANGES rework cycles (unset inherits from profile; balanced=3).",
-        repo_policy="lower_only",
+        repo_policy="safe",
         min_value=1,
         example=DEFAULT_LIMITS["max_revisions"],
     ),
@@ -328,7 +328,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         value_type="int",
         default=None,
         description="Consecutive no-progress moderator checks before stall pause (unset inherits from profile; balanced=3).",
-        repo_policy="lower_only",
+        repo_policy="safe",
         min_value=1,
         example=DEFAULT_LIMITS["max_no_progress"],
     ),
@@ -342,7 +342,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
             "Maximum recorded work time in seconds for participant calls and host run-test commands. "
             "Excludes idle time and user waits. Unset disables the work time cap."
         ),
-        repo_policy="lower_only",
+        repo_policy="safe",
         min_value=1,
         max_value=MAX_WAIT_SECONDS,
         example=2700,
@@ -354,7 +354,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         value_type="int",
         default=None,
         description="Seconds without stdout or stderr before stopping a sub-CLI (default 600 for all profiles).",
-        repo_policy="lower_only",
+        repo_policy="safe",
         min_value=1,
         max_value=MAX_WAIT_SECONDS,
         example=DEFAULT_LIMITS["max_call_seconds"],
@@ -366,7 +366,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         value_type="int",
         default=None,
         description="Maximum UTF-8 prompt bytes transmitted per sub-CLI call (unset inherits from profile; balanced=32768).",
-        repo_policy="lower_only",
+        repo_policy="safe",
         min_value=512,
         example=DEFAULT_LIMITS["max_input_bytes"],
     ),
@@ -377,7 +377,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
         value_type="int",
         default=None,
         description="Transient retry count for read-only sub-CLI calls (unset inherits from profile; balanced=1).",
-        repo_policy="lower_only",
+        repo_policy="safe",
         min_value=1,
         example=DEFAULT_LIMITS["max_readonly_retries"],
     ),
@@ -393,7 +393,7 @@ CONFIG_SCHEMA: tuple[ConfigOption, ...] = (
                 value_type="int",
                 default=None,
                 description=adapter.token_budget_max_description,
-                repo_policy="lower_only",
+                repo_policy="safe",
                 min_value=1,
                 example=100000,
             ),
@@ -1366,6 +1366,31 @@ def unknown_config_key_warning(key: str, path: Path | str | None = None) -> str:
     return redact_secrets(f"UNKNOWN_CONFIG_KEY: {key}{where} is not a known configuration key and was ignored")
 
 
+def _validate_repo_config_entry(
+    opt: ConfigOption,
+    raw_value: Any,
+    *,
+    trust_repo_config: bool,
+    effective: bool = False,
+) -> tuple[Any, str | None]:
+    """Return a normalized value and any skip reason for effective config."""
+    key = opt.key
+    if opt.repo_policy == "forbidden":
+        if effective:
+            raise ValueError(f"REPO_CONFIG_FORBIDDEN_KEY: {key} is never allowed in {REPO_CONFIG_FILENAME}")
+        target = "user config or env" if opt.env_var else "user config"
+        raise ValueError(f"{key}: forbidden in repository config ({REPO_CONFIG_FILENAME}); set in {target} instead")
+
+    needs_trust = opt.repo_policy == "trusted_only" and not trust_repo_config
+    if needs_trust and not effective:
+        raise ValueError(f"{key}: blocked in untrusted repository config (pass --trust-repo-config or set in user config)")
+
+    value = validate_config_entry(key, raw_value)
+    if opt.repo_policy == "manual_only" and value != "manual":
+        raise ValueError(f"REPO_CONFIG_FORBIDDEN_VALUE: {key} can only be manual in repository config")
+    return value, "requires --trust-repo-config" if needs_trust else None
+
+
 def validate_config_dict(
     data: dict[str, Any],
     *,
@@ -1388,22 +1413,11 @@ def validate_config_dict(
             if warnings is not None:
                 warnings.append(unknown_config_key_warning(key, source_path))
             continue
-        if is_repo_config:
-            if opt.repo_policy == "forbidden":
-                target = "user config or env" if opt.env_var else "user config"
-                errors.append(
-                    f"{key}: forbidden in repository config ({REPO_CONFIG_FILENAME}); set in {target} instead"
-                )
-                continue
-            if opt.repo_policy == "trusted_only" and not trust_repo_config:
-                errors.append(
-                    f"{key}: blocked in untrusted repository config (pass --trust-repo-config or set in user config)"
-                )
-                continue
         try:
-            val = validate_config_entry(key, raw_val)
-            if is_repo_config and opt.repo_policy == "manual_only" and val != "manual":
-                raise ValueError(f"REPO_CONFIG_FORBIDDEN_VALUE: {key} can only be manual in repository config")
+            if is_repo_config:
+                val, _ = _validate_repo_config_entry(opt, raw_val, trust_repo_config=trust_repo_config)
+            else:
+                val = validate_config_entry(key, raw_val)
         except ValueError as exc:
             errors.append(str(exc))
             continue
@@ -1534,15 +1548,11 @@ def resolve_effective_config(
             if opt is None:
                 config_warnings.append(unknown_config_key_warning(key, repo_path))
                 continue
-            if opt.repo_policy == "forbidden":
-                raise ValueError(
-                    f"REPO_CONFIG_FORBIDDEN_KEY: {key} is never allowed in {REPO_CONFIG_FILENAME}"
-                )
-            val = validate_config_entry(key, raw_val)
-            if opt.repo_policy == "manual_only" and val != "manual":
-                raise ValueError(f"REPO_CONFIG_FORBIDDEN_VALUE: {key} can only be manual in repository config")
-            if opt.repo_policy == "trusted_only" and not trust_repo_config:
-                repo_skipped.append({"key": key, "reason": "requires --trust-repo-config"})
+            val, skip_reason = _validate_repo_config_entry(
+                opt, raw_val, trust_repo_config=trust_repo_config, effective=True,
+            )
+            if skip_reason is not None:
+                repo_skipped.append({"key": key, "reason": skip_reason})
                 continue
             repo_cfg[key] = val
 
@@ -1553,55 +1563,9 @@ def resolve_effective_config(
         values[key] = val
         sources[key] = "user"
 
-    base_profile = str(values["defaults.profile"])
-    base_profile_limits = dict(PROFILE_PRESETS[base_profile]["limits"])
-    base_effective_limits: dict[str, int | None] = {
-        k: values[f"limits.{k}"] if values[f"limits.{k}"] is not None else base_profile_limits[k]
-        for k in DEFAULT_LIMITS
-    }
-    base_test_timeout = values["defaults.test_timeout"]
-    base_token_caps: dict[str, int | None] = {
-        cli: values[f"token_budgets.{cli}.max_tokens"] for cli in SUB_CLIS
-    }
-
-    repo_applied: list[str] = []
     for key, val in repo_cfg.items():
-        opt = SCHEMA_BY_KEY[key]
-        if opt.repo_policy == "lower_only" and not trust_repo_config:
-            if key.startswith("limits."):
-                lim_name = key.split(".", 1)[1]
-                ceiling = base_effective_limits[lim_name]
-                if ceiling is not None and (val is None or val > ceiling):
-                    repo_skipped.append(
-                        {
-                            "key": key,
-                            "reason": f"repo value ({val}) exceeds effective ceiling ({ceiling}); requires --trust-repo-config",
-                        }
-                    )
-                    continue
-            elif key == "defaults.test_timeout":
-                if base_test_timeout is not None and (val is None or val > base_test_timeout):
-                    repo_skipped.append(
-                        {
-                            "key": key,
-                            "reason": f"repo value ({val}) exceeds effective ceiling ({base_test_timeout}); requires --trust-repo-config",
-                        }
-                    )
-                    continue
-            elif key.startswith("token_budgets.") and key.endswith(".max_tokens"):
-                cli_name = key.split(".")[1]
-                ceiling_tok = base_token_caps[cli_name]
-                if ceiling_tok is not None and int(val) > ceiling_tok:
-                    repo_skipped.append(
-                        {
-                            "key": key,
-                            "reason": f"repo value ({val}) exceeds user token cap ({ceiling_tok}); requires --trust-repo-config",
-                        }
-                    )
-                    continue
         values[key] = val
         sources[key] = "repo"
-        repo_applied.append(key)
 
     for opt in CONFIG_SCHEMA:
         if opt.env_var:
@@ -1643,15 +1607,8 @@ def resolve_effective_config(
             effective_limits[lim_name] = int(explicit_val)
             limit_sources[lim_name] = sources[full_key]
         else:
-            ceiling = base_effective_limits[lim_name]
-            if sources["defaults.profile"] == "repo" and not trust_repo_config and ceiling is not None and (
-                preset_val is None or preset_val > ceiling
-            ):
-                effective_limits[lim_name] = ceiling
-                limit_sources[lim_name] = "profile(clamped)"
-            else:
-                effective_limits[lim_name] = preset_val
-                limit_sources[lim_name] = "profile"
+            effective_limits[lim_name] = preset_val
+            limit_sources[lim_name] = "profile"
 
     if values["storage.state_dir"] is not None:
         resolved_state_path = Path(str(values["storage.state_dir"])).expanduser().resolve()
@@ -1712,7 +1669,7 @@ def resolve_effective_config(
                 "trusted": trust_repo_config,
             },
         },
-        "repo_applied": sorted(repo_applied),
+        "repo_applied": sorted(repo_cfg),
         "repo_skipped": repo_skipped,
         "warnings": config_warnings,
     }
@@ -1730,7 +1687,8 @@ def render_config_template(scope: str = "user") -> str:
         "# Roundtable Agents Configuration File",
         "#",
         f"# Scope: {'User global config (~/.config/roundtable/config.toml)' if scope == 'user' else 'Repository-local config (<repo>/.roundtable.toml)'}",
-        "# Precedence: CLI flags > environment variables > repo .roundtable.toml > user config.toml > profile/defaults",
+        "# Precedence: CLI flags > --recipe > environment variables > repo .roundtable.toml > user config.toml > profile/defaults",
+        "# A repository can require manual approval even when an init flag requests auto.",
         f"# {SUPPORTED_SYNTAX_NOTE}",
         "#",
         "# Every option below is commented out by default so built-in defaults and profile presets apply.",
@@ -1763,7 +1721,6 @@ def render_config_template(scope: str = "user") -> str:
             if scope == "repo":
                 policy_note = {
                     "safe": "repo: auto-allowed",
-                    "lower_only": "repo: may lower only (raising needs --trust-repo-config)",
                     "manual_only": "repo: may require manual approval",
                     "trusted_only": "repo: requires --trust-repo-config",
                 }[opt.repo_policy]

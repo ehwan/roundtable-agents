@@ -37,7 +37,7 @@ from roundtable_rt.usage import check_80pct_warnings, check_preflight_budgets, i
 
 
 class ApprovalPolicyUnitTests(unittest.TestCase):
-    def test_time_config_defaults_and_repository_ceiling(self):
+    def test_time_config_defaults_and_repository_precedence(self):
         user_path = mock.Mock()
         user_path.exists.return_value = True
         repo_path = mock.Mock()
@@ -59,13 +59,17 @@ class ApprovalPolicyUnitTests(unittest.TestCase):
                     self.assertIsNone(defaults["values"]["defaults.test_timeout"])
                     self.assertIsNone(defaults["effective_limits"]["max_total_seconds"])
                     self.assertEqual(defaults["effective_limits"]["max_call_seconds"], 600)
-            lowered = config.resolve_effective_config(repo_root=".")
-            self.assertEqual(lowered["values"]["defaults.test_timeout"], 120)
-            self.assertEqual(lowered["effective_limits"]["max_total_seconds"], 300)
-            load_user.return_value = {"defaults.test_timeout": 60, "limits.max_total_seconds": 200}
-            clamped = config.resolve_effective_config(repo_root=".")
-            self.assertEqual(clamped["values"]["defaults.test_timeout"], 60)
-            self.assertEqual(clamped["effective_limits"]["max_total_seconds"], 200)
+            for user_timeout, user_work_limit in ((60, 200), (180, 400)):
+                with self.subTest(user_timeout=user_timeout, user_work_limit=user_work_limit):
+                    load_user.return_value = {
+                        "defaults.test_timeout": user_timeout,
+                        "limits.max_total_seconds": user_work_limit,
+                    }
+                    resolved = config.resolve_effective_config(repo_root=".")
+                    self.assertEqual(resolved["values"]["defaults.test_timeout"], 120)
+                    self.assertEqual(resolved["sources"]["defaults.test_timeout"], "repo")
+                    self.assertEqual(resolved["effective_limits"]["max_total_seconds"], 300)
+                    self.assertEqual(resolved["limit_sources"]["max_total_seconds"], "repo")
 
     def test_config_rejects_time_limits_above_platform_wait_ceiling(self):
         for key in ("defaults.test_timeout", "limits.max_call_seconds", "limits.max_total_seconds"):

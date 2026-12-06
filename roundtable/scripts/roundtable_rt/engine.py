@@ -615,7 +615,10 @@ def init_session(
             merged_token_budgets[p_name] = dict(tb)
     for participant_name, tb in (token_budgets or {}).items():
         require_participant(participant_name, configured, "token budget")
-        merged_token_budgets[participant_name] = dict(tb)
+        override = dict(tb)
+        if override.get("strict") is None:
+            override["strict"] = cfg_vals[f"token_budgets.{participant_name}.strict"]
+        merged_token_budgets[participant_name] = override
 
     eff_mode = str(cfg_vals["defaults.mode"])
     eff_review_policy = str(cfg_vals["defaults.review_policy"])

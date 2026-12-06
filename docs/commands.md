@@ -12,7 +12,7 @@ Participants follow the primary language of the meeting agenda and user messages
 | `balanced` (default) | 36 | 18 | 10 | 3 | 3 | Off | 10 min | 32 KiB |
 | `deep` | 54 | 28 | 15 | 4 | 3 | Off | 10 min | 32 KiB |
 
-Warnings emit once at 80% of each numeric budget. Optional per-sub-CLI token caps (`--token-budget claude:50000:strict` or `[token_budgets.*]`) apply uniformly to all configured participants and block the next call once reported usage reaches the cap.
+Warnings emit once at 80% of each numeric budget. Optional per-sub-CLI token caps (`--token-budget claude:50000:strict` or `[token_budgets.*]`) apply uniformly to all configured participants and block the next call once reported usage reaches the cap. A CLI cap without the `:strict` suffix inherits the configured strict setting. Strict accounting also blocks the next call after an unmeasured call.
 
 `limits.max_call_seconds` sets how long a participant can go without output. Any new bytes on stdout or stderr restart the inactivity timer. A configured `limits.max_total_seconds` also caps a call at the remaining work time. Time limits must fit within the platform's `threading.TIMEOUT_MAX`.
 
@@ -47,7 +47,7 @@ Sample output for the first command (excerpt):
 
 ## Workflow Recipes (`--recipe`)
 
-Built-in Tier 1 recipes bundle common read-only workflows for `roundtable init --recipe <name>` and `roundtable config show --recipe <name>`. Precedence is `CLI flags > --recipe > environment variables > repo .roundtable.toml > user config.toml > profile/defaults`, while preserving all repository trust and budget clamping rules.
+Built-in Tier 1 recipes bundle common read-only workflows for `roundtable init --recipe <name>` and `roundtable config show --recipe <name>`. Eligible settings follow `CLI flags > --recipe > environment variables > repo .roundtable.toml > user config.toml > profile/defaults`. As an approval safeguard, a repository can require manual approval even when an init flag requests auto.
 
 See [Workflow Details](workflows.md) for meeting handoffs, opening rounds, role selection, and completion gates.
 
@@ -960,7 +960,7 @@ Sample output:
 
 `run-test` takes a required `--command`, an optional `--timeout` in seconds, and an explicit `--shell` opt-in. It records a host-observed test for a snapshot. See [Host test execution](security.md#host-test-execution) and [Implementation and completion gates](workflows.md#implementation-and-completion-gates).
 
-`run-test` can run for any duration by default. Set `defaults.test_timeout` for a default deadline, or use `--timeout` for one run. An untrusted repository config may only lower the effective default. A timed-out test records the tails of stdout and stderr in `output_excerpt`. Tests can take the meeting past a configured work time budget. The next scheduling check applies the updated total.
+`run-test` can run for any duration by default. Set `defaults.test_timeout` in user or repository config for a default deadline, or use `--timeout` for one run. A timed-out test records the tails of stdout and stderr in `output_excerpt`. Tests can take the meeting past a configured work time budget. The next scheduling check applies the updated total.
 
 ```bash
 roundtable run-test RT-20261130-101012-a8c4 \
@@ -1069,7 +1069,7 @@ RT-20261130-101012-a8c4  active/review  Add rate limiter
 
 ### `roundtable export`
 
-Write redacted Markdown copies (`transcript.md`, `summary.md`, `decision.md`, `review.md`) into `<repo>/.roundtable/` with a self-ignoring `*` `.gitignore`.
+Write redacted Markdown copies (`transcript.md`, `summary.md`, `decision.md`, `review.md`) into `<repo>/.roundtable/` with a self-ignoring `*` `.gitignore`. Set `export.dir` in user or repository config to choose the parent directory for session exports. Pass `--out` to choose the destination for one export. Both paths must be subdirectories of `.roundtable/`.
 
 ```bash
 roundtable export RT-20261130-101012-a8c4 --to-repo

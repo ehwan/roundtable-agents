@@ -315,10 +315,9 @@ class RoundtableConfigTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("STATE_DIR_INSIDE_REPO", err)
 
-    def test_precedence_repo_trust_boundary_and_profile_clamping(self) -> None:
+    def test_precedence_repo_limits_profile_and_trust(self) -> None:
         repo = _init_git_repo(self.tmp / "prec-repo")
 
-        # User config: balanced profile (36 calls), codex model, claude effort
         self.user_cfg.parent.mkdir(parents=True, exist_ok=True)
         self.user_cfg.write_text(
             '[defaults]\n'
@@ -329,11 +328,14 @@ class RoundtableConfigTests(unittest.TestCase):
             '[effort]\n'
             'claude = "medium"\n'
             '[limits]\n'
-            'max_total_calls = 20\n',
+            'max_total_calls = 20\n'
+            '[token_budgets.codex]\n'
+            'max_tokens = 1000\n'
+            '[token_budgets.claude]\n'
+            'max_tokens = 2000\n',
             encoding="utf-8",
         )
 
-        # Untrusted repo config tries: safe overrides + lower limit + raising limit + profile=deep + trusted_only host
         (repo / ".roundtable.toml").write_text(
             '[defaults]\n'
             'profile = "deep"\n'
@@ -345,12 +347,14 @@ class RoundtableConfigTests(unittest.TestCase):
             'codex = "low"\n'
             '[limits]\n'
             'max_total_calls = 50\n'
-            'max_discussion_calls = 10\n',
+            'max_discussion_calls = 10\n'
+            '[token_budgets.codex]\n'
+            'max_tokens = 2000\n'
+            '[token_budgets.claude]\n'
+            'max_tokens = 1000\n',
             encoding="utf-8",
         )
 
-        # Untrusted init: safe overrides apply; raising limits and host=codex are skipped;
-        # profile=deep does NOT silently raise limits above pre-repo ceiling!
         _, out, _ = self._run(
             self.meeting_sh,
             ["init", "--repo", str(repo), "--title", "Untrusted Repo", "--agenda", "Check trust boundary"],
@@ -361,20 +365,24 @@ class RoundtableConfigTests(unittest.TestCase):
         self.assertEqual(init_res["participant_models"]["codex"], "repo-codex")
         self.assertEqual(init_res["participant_efforts"]["codex"], "low")
         self.assertEqual(init_res["participant_efforts"]["claude"], "medium")
-        skipped_keys = {item["key"] for item in init_res["repo_config_skipped"]}
-        self.assertIn("defaults.host", skipped_keys)
-        self.assertIn("limits.max_total_calls", skipped_keys)
+        self.assertEqual(init_res["repo_config_skipped"], [
+            {"key": "defaults.host", "reason": "requires --trust-repo-config"},
+        ])
 
         state = json.loads((self.state_dir / "sessions" / init_res["session_id"] / "state.json").read_text(encoding="utf-8"))
-        # User ceiling for max_total_calls was 20, repo tried 50 -> stays 20!
-        self.assertEqual(state["limits"]["max_total_calls"], 20)
-        # Repo lowered max_discussion_calls from 18 -> 10 -> allowed!
+        self.assertEqual(state["limits"]["max_total_calls"], 50)
         self.assertEqual(state["limits"]["max_discussion_calls"], 10)
-        # Repo profile=deep tried to raise max_revisions (3 -> 4), clamped to 3!
-        self.assertEqual(state["limits"]["max_revisions"], 3)
+        self.assertEqual(state["limits"]["max_revisions"], 4)
+        limit_sources = state["config_snapshot"]["limit_sources"]
+        self.assertEqual(limit_sources["max_total_calls"], "repo")
+        self.assertEqual(limit_sources["max_discussion_calls"], "repo")
+        self.assertEqual(limit_sources["max_revisions"], "profile")
+        for participant, cap in (("codex", 2000), ("claude", 1000)):
+            with self.subTest(participant=participant):
+                self.assertEqual(state["token_budgets"][participant]["max_tokens"], cap)
+                self.assertEqual(state["config_snapshot"]["sources"][f"token_budgets.{participant}.max_tokens"], "repo")
 
-        # With --trust-repo-config, trusted_only / higher limits apply,
-        # and explicit CLI flags STILL override repo config!
+        # Trust allows the host override. Explicit flags still win over repository defaults.
         _, out2, _ = self._run(
             self.meeting_sh,
             [
@@ -385,6 +393,7 @@ class RoundtableConfigTests(unittest.TestCase):
                 "--trust-repo-config",
                 "--model", "codex:flag-codex",
                 "--effort", "codex:high",
+                "--max-total-calls", "40",
             ],
         )
         init_res2 = json.loads(out2)
@@ -392,7 +401,8 @@ class RoundtableConfigTests(unittest.TestCase):
         self.assertEqual(init_res2["participant_models"]["codex"], "flag-codex")
         self.assertEqual(init_res2["participant_efforts"]["codex"], "high")
         state2 = json.loads((self.state_dir / "sessions" / init_res2["session_id"] / "state.json").read_text(encoding="utf-8"))
-        self.assertEqual(state2["limits"]["max_total_calls"], 50)
+        self.assertEqual(state2["limits"]["max_total_calls"], 40)
+        self.assertEqual(state2["config_snapshot"]["limit_sources"]["max_total_calls"], "flag")
         self.assertEqual(state2["limits"]["max_revisions"], 4)
 
     def test_effort_and_model_argv_generation_and_invoke_override(self) -> None:
@@ -464,12 +474,15 @@ class RoundtableConfigTests(unittest.TestCase):
         repo = _init_git_repo(self.tmp / "export-repo")
         custom_state = self.tmp / "cfg-custom-state"
 
-        # A legacy export.auto_to_repo key is ignored with a warning; storage.state_dir and
-        # export.dir still apply (unset ROUNDTABLE_STATE_DIR).
+        # The legacy export.auto_to_repo key is ignored. The repository sets the manual export directory.
         self.user_cfg.parent.mkdir(parents=True, exist_ok=True)
         self.user_cfg.write_text(
             f"[storage]\nstate_dir = '{custom_state}'\n"
-            '[export]\nauto_to_repo = true\ndir = ".roundtable/archive"\n',
+            '[export]\nauto_to_repo = true\ndir = ".roundtable/user-archive"\n',
+            encoding="utf-8",
+        )
+        (repo / ".roundtable.toml").write_text(
+            '[export]\ndir = ".roundtable/archive"\n',
             encoding="utf-8",
         )
         env_no_state = dict(self.env)
@@ -501,7 +514,12 @@ class RoundtableConfigTests(unittest.TestCase):
         exported_dir = repo / ".roundtable" / "archive" / sid
         self.assertFalse(exported_dir.exists())
 
-        # Explicit export writes redacted copies under the configured export.dir.
+        self._run(
+            self.meeting_sh, ["export", sid, "--to-repo", "--out", ".roundtable/one-off"], env=env_no_state,
+        )
+        self.assertTrue((repo / ".roundtable" / "one-off" / "transcript.md").is_file())
+        self.assertFalse(exported_dir.exists())
+
         self._run(self.meeting_sh, ["export", sid, "--to-repo"], env=env_no_state)
         self.assertTrue((exported_dir / "transcript.md").is_file())
         self.assertEqual((repo / ".roundtable" / ".gitignore").read_text(encoding="utf-8"), "*\n")
@@ -531,13 +549,15 @@ class RoundtableConfigTests(unittest.TestCase):
         for key, val in (
             ("defaults.host", "codex"),
             ("defaults.participants", ["codex", "claude"]),
-            ("export.dir", ".roundtable/custom"),
             ("token_budgets.codex.strict", True),
         ):
             _, errs_untrusted = validate_config_dict({key: val}, is_repo_config=True, trust_repo_config=False)
             self.assertTrue(errs_untrusted, f"{key} should be blocked in untrusted repo config")
             _, errs_trusted = validate_config_dict({key: val}, is_repo_config=True, trust_repo_config=True)
             self.assertEqual(errs_trusted, [], f"{key} should pass in trusted repo config: {errs_trusted}")
+
+        export_config = {"export.dir": ".roundtable/custom"}
+        self.assertEqual(validate_config_dict(export_config, is_repo_config=True), (export_config, []))
 
         # 3) Host does not need to be in participants; invalid participants fail validation while
         #    removed keys such as defaults.moderator are ignored with a warning.
@@ -637,6 +657,19 @@ class RoundtableSetupTests(HermeticUnitTestCase):
             "--agenda", "Check resolution", "--host", "codex", *flags,
         )
         return json.loads(result.stdout)
+
+    def test_cli_token_cap_inherits_configured_strict_without_a_configured_cap(self) -> None:
+        repo = init_hermetic_git_repo(self.tmp / "token-budget-project")
+        self.config_file.parent.mkdir(parents=True, exist_ok=True)
+        self.config_file.write_text("[token_budgets.codex]\nstrict = true\n", encoding="utf-8")
+
+        meeting = self._start_meeting(repo, "--token-budget", "codex:1000", "--token-budget", "claude:2000:strict")
+        state_path = self.state_dir / "sessions" / meeting["session_id"] / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["token_budgets"], {
+            "codex": {"max_tokens": 1000, "strict": True},
+            "claude": {"max_tokens": 2000, "strict": True},
+        })
 
     def test_removed_cross_implement_key_is_ignored_and_decide_keeps_lead_proposer(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "project")
