@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -135,15 +136,41 @@ def make_mock_cli(path: Path, env: dict[str, str], script: Path, interpreter_arg
     return path
 
 
-def git_porcelain_status(repo_root: Path = WORKSPACE_ROOT) -> str:
-    proc = subprocess.run(
-        ["git", "status", "--porcelain", "--ignored"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return proc.stdout
+# Byte sizes close to the shipped role prompts, so prompt-budget behavior stays representative
+# while no test depends on their wording.
+_ROLE_FIXTURE_SIZES = {"participant": 1160, "implementer": 1130, "reviewer": 1600}
+
+
+def role_text_fixture(role: str) -> str:
+    """Deterministic stand-in for ``roundtable/prompts/<role>.md`` (ASCII, fixed size)."""
+    size = _ROLE_FIXTURE_SIZES.get(role, _ROLE_FIXTURE_SIZES["participant"])
+    head = f"# Fixture {role} role text\nROLE-FIXTURE-{role}-BEGIN\n"
+    tail = f"\nROLE-FIXTURE-{role}-END"
+    filler = "fixture filler line.\n"
+    body_len = size - len(head) - len(tail)
+    return head + (filler * (body_len // len(filler) + 1))[:body_len] + tail
+
+
+def timeout_stream(stdout: bytes = b"", stderr: bytes = b"", *, work_budget: float | None = None):
+    """Stand-in for ``cli_runner._stream_process`` that times out deterministically.
+
+    The real child runs to completion (so mock CLIs still record their call), then the call is
+    reported as an inactivity timeout (or, with ``work_budget``, an exhausted work budget) carrying
+    exactly ``stdout`` and ``stderr`` as the bytes captured before the deadline.
+    """
+    from roundtable_rt import cli_runner
+
+    def fake(proc, prompt, timeout, on_line, work_timeout=None):
+        proc.communicate(prompt)
+        if work_budget is not None:
+            exc: subprocess.TimeoutExpired = cli_runner._WorkTimeBudgetExpired(proc.args, work_budget)
+        else:
+            exc = subprocess.TimeoutExpired(proc.args, timeout)
+        exc.output = bytearray(stdout)
+        exc.stderr = bytearray(stderr)
+        raise exc
+
+    return fake
 
 
 def init_hermetic_git_repo(
@@ -279,6 +306,10 @@ class HermeticUnitTestCase(unittest.TestCase):
         os.environ["PATH"] = f"{self.fake_bin}{os.pathsep}{self._orig_env.get('PATH', '')}"
         assert_home_isolated(self.fake_home)
         assert_providers_stubbed(self.fake_bin)
+        # Prompt assembly consumes role text; tests use fixtures instead of the shipped prose.
+        role_texts = mock.patch("roundtable_rt.prompts.load_role_prompt_text", side_effect=role_text_fixture)
+        role_texts.start()
+        self.addCleanup(role_texts.stop)
 
     def tearDown(self) -> None:
         os.environ.clear()

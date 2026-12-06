@@ -10,7 +10,7 @@ from unittest import mock
 
 from tests._support import IS_WINDOWS, TEST_PYTHON, HermeticUnitTestCase, init_hermetic_git_repo, link_dir, link_file
 
-from roundtable_rt.constants import RECIPE_DEFINITIONS  # noqa: E402
+from roundtable_rt.constants import RECIPE_DEFINITIONS, RECIPES  # noqa: E402
 from roundtable_rt.engine import (  # noqa: E402
     _build_closing_recommendation,
     _enqueue_item,
@@ -724,6 +724,9 @@ class EngineUnitTests(HermeticUnitTestCase):
         rec = self._step_readonly(sid)["closing_recommendation"]
         self.assertEqual(rec["stage"], "deferred")
         self.assertIn("changed while it was being read", rec["deferred_reason"])
+
+    def test_recipe_names_match_recipe_definitions(self) -> None:
+        self.assertCountEqual(RECIPES, RECIPE_DEFINITIONS.keys())
 
     def test_review_recipe_never_surfaces_closing_recommendation(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "review-close-repo")

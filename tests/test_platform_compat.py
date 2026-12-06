@@ -5,13 +5,14 @@ Shared policy tests that must behave identically on every platform live in test_
 
 from __future__ import annotations
 
+import contextlib
 import io
+import itertools
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -23,6 +24,7 @@ from roundtable_rt.platform_compat import IS_WINDOWS
 from roundtable_rt.security import resolve_safe_executable
 
 SLEEPER = "import time; time.sleep(60)"
+GRANDCHILD = "import sys; sys.stdin.read(); sys.stdout.write('SURVIVED'); sys.stdout.flush()"
 
 
 class PlatformCompatTests(unittest.TestCase):
@@ -32,45 +34,74 @@ class PlatformCompatTests(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _spawn_sleeper(self) -> subprocess.Popen[bytes]:
-        proc = platform_compat.spawn_contained([sys.executable, "-c", SLEEPER])
-        self.addCleanup(lambda: proc.poll() is None and proc.kill())
-        return proc
+    def _spawn_family(self, launcher_tail: str, **kwargs) -> tuple[subprocess.Popen[bytes], int]:
+        """Contained launcher whose grandchild shares its stdin/stdout pipes.
 
-    def test_is_pid_alive_probes_without_signalling(self) -> None:
-        proc = self._spawn_sleeper()
-        self.assertTrue(platform_compat.is_pid_alive(os.getpid()))
-        for _ in range(3):
-            self.assertTrue(platform_compat.is_pid_alive(proc.pid))
-        time.sleep(0.2)
-        # A probe must never terminate the target (os.kill(pid, 0) sends CTRL_C on Windows).
-        self.assertIsNone(proc.poll())
-        proc.kill()
-        proc.wait(timeout=10)
-        self.assertFalse(platform_compat.is_pid_alive(proc.pid))
+        The grandchild blocks on stdin and prints SURVIVED only if it is still alive when the test
+        closes stdin, so reading stdout to EOF after a kill gives a deterministic verdict.
+        """
+        launcher = (
+            "import subprocess, sys\n"
+            f"child = subprocess.Popen([sys.executable, '-c', {GRANDCHILD!r}], stdin=sys.stdin, stdout=sys.stdout"
+            f"{', creationflags=0x08000000' if IS_WINDOWS else ''})\n"
+            "print(child.pid, flush=True)\n"
+            f"{launcher_tail}"
+        )
+        proc = platform_compat.spawn_contained(
+            [sys.executable, "-c", launcher], stdin=subprocess.PIPE, stdout=subprocess.PIPE, **kwargs,
+        )
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        assert proc.stdout is not None
+        grandchild = int(proc.stdout.readline())
+        self.addCleanup(lambda: platform_compat.is_pid_alive(grandchild) and os.kill(grandchild, 9))
+        return proc, grandchild
+
+    def _assert_family_dead(self, proc: subprocess.Popen[bytes]) -> None:
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        # EOF arrives once every holder of the pipe (launcher and grandchild) has exited.
+        self.assertNotIn(b"SURVIVED", proc.stdout.read())
+        proc.stdout.close()
+
+    def test_is_pid_alive_on_live_and_reaped_processes(self) -> None:
+        # Windows probes must never call os.kill(pid, 0), which sends CTRL_C_EVENT there.
+        guard = mock.patch.object(platform_compat.os, "kill", side_effect=AssertionError("os.kill on Windows"))
+        with guard if IS_WINDOWS else contextlib.nullcontext():
+            self.assertTrue(platform_compat.is_pid_alive(os.getpid()))
+            proc = subprocess.Popen([sys.executable, "-c", "pass"])
+            proc.wait()
+            self.assertFalse(platform_compat.is_pid_alive(proc.pid))
         self.assertFalse(platform_compat.is_pid_alive(None))
         self.assertFalse(platform_compat.is_pid_alive(0))
 
-    def test_kill_process_tree_terminates_descendants(self) -> None:
-        pid_file = self.tmp / "grandchild.pid"
-        script = (
-            "import subprocess, sys, time\n"
-            f"child = subprocess.Popen([sys.executable, '-c', {SLEEPER!r}])\n"
-            f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
-            "time.sleep(60)\n"
+    def test_posix_is_pid_alive_interprets_the_signal_zero_probe(self) -> None:
+        cases = (
+            (None, False, True),
+            (None, True, False),
+            (ProcessLookupError(), False, False),
+            (PermissionError(), False, True),
+            (PermissionError(), True, False),
+            (OSError(), False, False),
         )
-        proc = platform_compat.spawn_contained([sys.executable, "-c", script])
-        deadline = time.monotonic() + 20
-        while not pid_file.exists() or not pid_file.read_text().strip():
-            self.assertLess(time.monotonic(), deadline, "grandchild did not start")
-            time.sleep(0.05)
-        grandchild = int(pid_file.read_text())
+        for kill_effect, zombie, expected in cases:
+            with self.subTest(kill_effect=type(kill_effect).__name__, zombie=zombie):
+                with (
+                    mock.patch.object(platform_compat, "IS_WINDOWS", False),
+                    mock.patch.object(platform_compat.os, "kill", side_effect=kill_effect) as kill,
+                    mock.patch.object(platform_compat, "_is_linux_zombie", return_value=zombie),
+                ):
+                    self.assertIs(platform_compat.is_pid_alive(4242), expected)
+                kill.assert_called_once_with(4242, 0)
+
+    def test_kill_process_tree_terminates_descendants(self) -> None:
+        proc, grandchild = self._spawn_family("sys.stdin.read()\n")
+        self.assertTrue(platform_compat.is_pid_alive(grandchild))
         platform_compat.kill_process_tree(proc)
         self.assertIsNotNone(proc.poll())
-        deadline = time.monotonic() + 10
-        while platform_compat.is_pid_alive(grandchild) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertFalse(platform_compat.is_pid_alive(grandchild))
+        self._assert_family_dead(proc)
 
     def test_nonblocking_lock_contention(self) -> None:
         path = self.tmp / "x.lock"
@@ -110,7 +141,9 @@ class PlatformCompatTests(unittest.TestCase):
             [sys.executable, "-c", SLEEPER],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-        with self.assertRaises(subprocess.TimeoutExpired):
+        # The deadline is created at t=0 and every later reading is far past it.
+        clock = mock.Mock(monotonic=mock.Mock(side_effect=itertools.chain([0.0], itertools.repeat(1000.0))))
+        with mock.patch.object(cli_runner, "time", clock), self.assertRaises(subprocess.TimeoutExpired):
             cli_runner._stream_process_threaded(proc, b"", 1, None)
         self.assertIsNotNone(proc.poll())
 
@@ -217,23 +250,11 @@ class PlatformCompatTests(unittest.TestCase):
     def test_spawn_contained_kills_grandchild_after_launcher_exits(self) -> None:
         # taskkill /T follows parent links, so an orphan whose launcher already exited escapes it;
         # the Job Object (Windows) / session group (POSIX) must still reach it.
-        pid_file = self.tmp / "orphan.pid"
-        flags = "creationflags=0x08000000" if IS_WINDOWS else "start_new_session=False"
-        launcher = (
-            "import subprocess, sys\n"
-            f"child = subprocess.Popen([sys.executable, '-c', {SLEEPER!r}], {flags})\n"
-            f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
-        )
-        proc = platform_compat.spawn_contained([sys.executable, "-c", launcher], stdin=subprocess.DEVNULL)
-        proc.wait(timeout=20)
-        orphan = int(pid_file.read_text())
-        self.addCleanup(lambda: platform_compat.is_pid_alive(orphan) and os.kill(orphan, 9))
+        proc, orphan = self._spawn_family("")
+        proc.wait()
         self.assertTrue(platform_compat.is_pid_alive(orphan))
         platform_compat.kill_process_tree(proc)
-        deadline = time.monotonic() + 10
-        while platform_compat.is_pid_alive(orphan) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertFalse(platform_compat.is_pid_alive(orphan))
+        self._assert_family_dead(proc)
 
     @unittest.skipUnless(IS_WINDOWS, "per-user lock directory is Windows-only")
     def test_windows_lock_dir_ignores_temp_overrides(self) -> None:
@@ -391,12 +412,11 @@ class PlatformCompatTests(unittest.TestCase):
             # An exited but unreaped child is a zombie; is_pid_alive must treat it as dead.
             proc = subprocess.Popen([sys.executable, "-c", "pass"])
             try:
-                deadline = time.monotonic() + 10
-                while platform_compat.is_pid_alive(proc.pid) and time.monotonic() < deadline:
-                    time.sleep(0.02)
+                # Block until the child exits while leaving it unreaped.
+                os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
                 self.assertFalse(platform_compat.is_pid_alive(proc.pid))
             finally:
-                proc.wait(timeout=10)
+                proc.wait()
 
     def test_link_like_detection(self) -> None:
         target = self.tmp / "target"

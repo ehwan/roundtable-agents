@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-import time
 import uuid
 from pathlib import Path
 
@@ -93,21 +92,6 @@ def main() -> int:
     if behavior.get("stdout_bytes"):
         sys.stdout.write("x" * behavior["stdout_bytes"])
         sys.stdout.flush()
-    if behavior.get("wait_for_file"):
-        release = Path(behavior["wait_for_file"])
-        deadline = time.monotonic() + 10
-        while not release.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-
-    for name in behavior.get("output_ticks", []):
-        stream = sys.stderr if name == "stderr" else sys.stdout
-        print(" ", end="", file=stream, flush=True)
-        time.sleep(0.6)
-
-    # Optional delay (for timeout or mid-call status tests)
-    delay = float(behavior.get("sleep", 0.0))
-    if delay > 0:
-        time.sleep(delay)
 
     # Optional recursive invocation attempt (A02)
     if behavior.get("try_recursive_invoke"):

@@ -11,7 +11,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from tests._support import HermeticUnitTestCase, init_hermetic_git_repo, make_executable_script
+from tests._support import HermeticUnitTestCase, init_hermetic_git_repo, make_executable_script, timeout_stream
 
 from roundtable_rt import preflight  # noqa: E402
 from roundtable_rt.cli import main as cli_main  # noqa: E402
@@ -71,6 +71,10 @@ class HostAccessPreflightTests(HermeticUnitTestCase):
         super().setUp()
         self.repo = init_hermetic_git_repo(self.tmp / "repo")
         (self.tmp / "claude-home").mkdir()
+        # Socket creation depends on the host sandbox; tests that exercise it patch it explicitly.
+        sockets = mock.patch.object(preflight.socket, "socket", return_value=mock.Mock())
+        sockets.start()
+        self.addCleanup(sockets.stop)
         if IS_WINDOWS:
             # Windows write-probes the private temp dir only when it already exists and is private
             # (a missing or non-private one is not_probed/repairable; see WindowsNonMutatingPreflightTests).
@@ -103,8 +107,8 @@ class HostAccessPreflightTests(HermeticUnitTestCase):
         # Disposable writes leave nothing behind in the dedicated state directory.
         self.assertEqual(set(os.listdir(self.state_dir)), before)
         self.assertTrue(any("reachability" in u for u in res["unverified"]))
-        if _by(res, "network")[0]["status"] == "ok":
-            self.assertTrue(res["ok"], res)
+        self.assertTrue(all(c["status"] == "ok" for c in _by(res, "network")), res)
+        self.assertTrue(res["ok"], res)
 
     def test_socket_eperm_is_confirmed_denial(self) -> None:
         denied = PermissionError(errno.EPERM, "Operation not permitted")
@@ -549,24 +553,24 @@ class TimeoutDiagnosticsTests(HermeticUnitTestCase):
                     self.assertIn("[REDACTED_PRIVATE_KEY]", clean)
         self.assertIn("socket EPERM", sanitize_diagnostic_text(cut))
 
+    def _quiet_codex(self, name: str) -> None:
+        """Install a codex stub that drains stdin and exits; the timeout itself comes from timeout_stream."""
+        script = make_executable_script(
+            self.tmp / f"{name}.sh",
+            "#!/usr/bin/env bash\ncat >/dev/null\n",
+            windows_python="import sys\nsys.stdin.read()\n",
+        )
+        os.environ["ROUNDTABLE_CODEX_BIN"] = str(script)
+
+    def _run_timed_out(self, repo: Path, *, stdout: bytes = b"", stderr: bytes = b"") -> dict:
+        with mock.patch("roundtable_rt.cli_runner._stream_process", timeout_stream(stdout, stderr)):
+            return run_sub_cli("codex", str(repo), "read-only", "hi", timeout_seconds=1)
+
     def test_timeout_interrupted_key_block_is_not_logged(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "runner-key")
         body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"
-        script = make_executable_script(
-            self.tmp / "bin-key-timeout.sh",
-            "#!/usr/bin/env bash\n"
-            "cat >/dev/null\n"
-            f"printf 'boom\\n-----BEGIN PRIVATE KEY-----\\n{body}\\n' >&2\n"
-            "sleep 5\n",
-            windows_python=(
-                "import sys, time\n"
-                "sys.stdin.read()\n"
-                f"sys.stderr.write('boom\\n-----BEGIN PRIVATE KEY-----\\n{body}\\n'); sys.stderr.flush()\n"
-                "time.sleep(5)\n"
-            ),
-        )
-        os.environ["ROUNDTABLE_CODEX_BIN"] = str(script)
-        res = run_sub_cli("codex", str(repo), "read-only", "hi", timeout_seconds=1)
+        self._quiet_codex("bin-key-timeout")
+        res = self._run_timed_out(repo, stderr=f"boom\n-----BEGIN PRIVATE KEY-----\n{body}\n".encode())
         self.assertEqual(res["error_type"], "TIMEOUT")
         self.assertIn("boom", res["stderr_redacted"])
         self.assertNotIn(body, json.dumps(res))
@@ -612,23 +616,12 @@ class TimeoutDiagnosticsTests(HermeticUnitTestCase):
 
     def test_run_sub_cli_timeout_keeps_redacted_stderr_only(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "runner-repo")
-        script = make_executable_script(
-            self.tmp / "bin-timeout-stderr.sh",
-            "#!/usr/bin/env bash\n"
-            "cat >/dev/null\n"
-            "printf 'PARTIAL_STDOUT_MARKER\\n'\n"
-            f"printf 'socket: Operation not permitted key={FAKE_SECRET} \\033[31m\\n' >&2\n"
-            "sleep 5\n",
-            windows_python=(
-                "import sys, time\n"
-                "sys.stdin.read()\n"
-                "sys.stdout.write('PARTIAL_STDOUT_MARKER\\n'); sys.stdout.flush()\n"
-                f"sys.stderr.write('socket: Operation not permitted key={FAKE_SECRET} \\x1b[31m\\n'); sys.stderr.flush()\n"
-                "time.sleep(5)\n"
-            ),
+        self._quiet_codex("bin-timeout-stderr")
+        res = self._run_timed_out(
+            repo,
+            stdout=b"PARTIAL_STDOUT_MARKER\n",
+            stderr=f"socket: Operation not permitted key={FAKE_SECRET} \x1b[31m\n".encode(),
         )
-        os.environ["ROUNDTABLE_CODEX_BIN"] = str(script)
-        res = run_sub_cli("codex", str(repo), "read-only", "hi", timeout_seconds=1)
         self.assertFalse(res["ok"])
         self.assertTrue(res["spawned"])
         self.assertEqual(res["error_type"], "TIMEOUT")
@@ -645,14 +638,10 @@ class TimeoutDiagnosticsTests(HermeticUnitTestCase):
 
     def test_run_sub_cli_timeout_with_silent_child_has_no_hint(self) -> None:
         repo = init_hermetic_git_repo(self.tmp / "runner-repo2")
-        script = make_executable_script(
-            self.tmp / "bin-silent.sh",
-            "#!/usr/bin/env bash\ncat >/dev/null\nsleep 5\n",
-            windows_python="import sys, time\nsys.stdin.read()\ntime.sleep(5)\n",
-        )
-        os.environ["ROUNDTABLE_CODEX_BIN"] = str(script)
-        res = run_sub_cli("codex", str(repo), "read-only", "hi", timeout_seconds=1)
+        self._quiet_codex("bin-silent")
+        res = self._run_timed_out(repo)
         self.assertEqual(res["error_type"], "TIMEOUT")
+        self.assertIn("inactivity timeout", res["error_message"])
         self.assertEqual(res["stderr_redacted"], "")
         self.assertIsNone(res["timeout_hint"])
 

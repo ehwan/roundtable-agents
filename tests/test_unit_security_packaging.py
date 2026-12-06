@@ -611,10 +611,17 @@ class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):
             "import roundtable_rt.constants\n"
             "print('READY', flush=True)\n"
             "sys.stdin.readline()\n"
+            "import hashlib\n"
             "from roundtable_rt.prompts import load_role_prompt\n"
             "text = load_role_prompt('reviewer')\n"
-            "print('OK:' + str(len(text)), flush=True)\n"
+            "print('OK:' + hashlib.sha256(text.encode('utf-8')).hexdigest(), flush=True)\n"
         )
+        # The child must read exactly the resource bundled in its own (v1) archive, whatever its wording.
+        # The loader reads text mode (universal newlines), so decode the same way before stripping.
+        with zipfile.ZipFile(r1["archive"]) as v1_zip:
+            raw = v1_zip.read("roundtable_rt/_data/prompts/reviewer.md")
+        bundled = io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8").read().strip()
+        expected_line = "OK:" + hashlib.sha256(bundled.encode("utf-8")).hexdigest()
         proc = subprocess.Popen(
             [r1["python"], "-I", "-B", "-c", script],
             stdin=subprocess.PIPE,
@@ -634,8 +641,7 @@ class ZipappPackagingAndThinSkillTests(HermeticUnitTestCase):
             out_line = proc.stdout.readline().strip()
             proc.wait(timeout=15)
             self.assertEqual(proc.returncode, 0, proc.stderr.read() if proc.stderr else "")
-            self.assertTrue(out_line.startswith("OK:"))
-            self.assertGreater(int(out_line.split(":")[1]), 20)
+            self.assertEqual(out_line, expected_line)
         finally:
             if proc.poll() is None:
                 proc.kill()

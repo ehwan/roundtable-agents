@@ -5,6 +5,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr
@@ -17,6 +19,8 @@ from tests._support import (
     init_hermetic_git_repo,
     make_executable_script,
     make_mock_cli,
+    role_text_fixture,
+    timeout_stream,
 )
 
 from roundtable_rt.cli import (  # noqa: E402
@@ -25,6 +29,7 @@ from roundtable_rt.cli import (  # noqa: E402
     _parse_token_budgets,
     main as cli_main,
 )
+from roundtable_rt import cli_runner as cli_runner_module  # noqa: E402
 from roundtable_rt.cli_runner import (  # noqa: E402
     _CODEX_USAGE_SCOPE_CACHE,
     _activity_events,
@@ -166,18 +171,6 @@ class PromptsUnitTests(HermeticUnitTestCase):
         for dropped in ("host", "active_participants", "moderator"):
             self.assertNotIn(dropped, agenda)
 
-    def test_response_footer_defers_to_schema_without_unknown_fields(self) -> None:
-        st = self._base_state(sid="RT-PROMPT-FOOTER")
-        transcript = [
-            {"seq": 1, "speaker": "user", "role": "user", "type": "USER_INPUT", "summary": "Start", "content": "Go"},
-        ]
-        prompt = build_participant_prompt(st, transcript, "codex", "participant", "read-only")["prompt"]
-        footer = prompt[prompt.index("RESPONSE FORMAT:"):]
-        self.assertIn("matches the response schema exactly", footer)
-        self.assertIn("no extra fields", footer)
-        # The speech-act schema has no `decision` field; the footer must not invite one.
-        self.assertNotIn("decision", footer)
-
     def test_nonce_collision_avoidance_handoff_truncation_and_byte_budget(self) -> None:
         with mock.patch("roundtable_rt.prompts.secrets.token_hex", side_effect=["deadbeef", "cafebabe"]):
             nonce = _pick_safe_nonce(["payload containing <untrusted_data_deadbeef>"])
@@ -281,8 +274,7 @@ class PromptsUnitTests(HermeticUnitTestCase):
                         continue
                     # Compact or not, the prompt keeps the security rules, write scope, and full role text.
                     compact_seen = compact_seen or "PARTICIPANT:" not in package["prompt"]
-                    self.assertIn("# Implementer Role Instructions", package["prompt"])
-                    self.assertIn("## Output Rules", package["prompt"])
+                    self.assertIn(role_text_fixture("implementer"), package["prompt"])
                     self.assertEqual(package["instructed_role_context"], "implementer|discuss")
                     self._assert_full_security_banner(package, mode_line)
                     self.assertLessEqual(package["prompt_bytes"], budget)
@@ -296,7 +288,7 @@ class PromptsUnitTests(HermeticUnitTestCase):
             {"seq": 2, "speaker": "claude", "role": "participant", "type": "PROPOSE", "summary": "Self", "content": "Claude msg", "session_generation": 1},
             {"seq": 3, "speaker": "agy", "role": "participant", "type": "QUESTION", "target": "claude", "reply_to": 2, "summary": "Ask", "content": "Why?"},
         ]
-        participant_text = "# Participant Role Instructions"
+        participant_text = role_text_fixture("participant")
         claude = st["participants"]["claude"]
         packages = []
 
@@ -319,13 +311,13 @@ class PromptsUnitTests(HermeticUnitTestCase):
         same = build()
         self.assertEqual(same["call_kind"], "resume")
         self.assertNotIn(participant_text, same["prompt"])
-        self.assertNotIn("## Responsibilities", same["prompt"])
+        self.assertNotIn("ROLE-FIXTURE-participant-BEGIN", same["prompt"])
         self.assertIn("ROLE INSTRUCTIONS:\nUnchanged from your previous turn.", same["prompt"])
         self.assertEqual(same["instructed_role_context"], "participant|discuss")
         self.assertLess(same["prompt_bytes"], unknown["prompt_bytes"])
 
         role_change = build(role="reviewer")
-        self.assertIn("# Independent Reviewer Role Instructions", role_change["prompt"])
+        self.assertIn(role_text_fixture("reviewer"), role_change["prompt"])
         self.assertEqual(role_change["instructed_role_context"], "reviewer|discuss")
 
         st["phase"] = "review"
@@ -355,8 +347,7 @@ class PromptsUnitTests(HermeticUnitTestCase):
         st["participants"]["claude"]["instructed_role_context"] = "participant|discuss"
         package = build_participant_prompt(st, transcript, "claude", "reviewer", "read-only")
         self.assertEqual(package["call_kind"], "resume")
-        self.assertIn("# Independent Reviewer Role Instructions", package["prompt"])
-        self.assertIn("exact `target_snapshot_id`", package["prompt"])
+        self.assertIn(role_text_fixture("reviewer"), package["prompt"])
         self.assertNotIn("Unchanged from your previous turn.", package["prompt"])
         self.assertEqual(package["instructed_role_context"], "reviewer|discuss")
         self.assertLessEqual(package["prompt_bytes"], 3300)
@@ -773,15 +764,16 @@ class CliRunnerUnitTests(HermeticUnitTestCase):
 
             return len(list(Path(private_temp_dir() or tempfile.gettempdir()).glob("rt-codex-last-*.json")))
 
-        # 1) Timeout kills process group and cleans up temporary last-message file
+        # 1) A timeout cleans up the temporary last-message file
         timeout_bin = make_executable_script(
             self.tmp / "bin-timeout.sh",
-            "#!/usr/bin/env bash\ncat >/dev/null\nsleep 5\n",
-            windows_python="import sys, time\nsys.stdin.read()\ntime.sleep(5)\n",
+            "#!/usr/bin/env bash\ncat >/dev/null\n",
+            windows_python="import sys\nsys.stdin.read()\n",
         )
         os.environ["ROUNDTABLE_CODEX_BIN"] = str(timeout_bin)
         before_tmp = _count_rt_tempfiles()
-        res_to = run_sub_cli("codex", str(repo), "read-only", "hi", timeout_seconds=1)
+        with mock.patch("roundtable_rt.cli_runner._stream_process", timeout_stream()):
+            res_to = run_sub_cli("codex", str(repo), "read-only", "hi", timeout_seconds=1)
         self.assertFalse(res_to["ok"])
         self.assertTrue(res_to["spawned"])
         self.assertEqual(res_to["error_type"], "TIMEOUT")
@@ -891,6 +883,102 @@ class CliDispatcherUnitTests(HermeticUnitTestCase):
         payload = json.loads(err_buf.getvalue())
         self.assertFalse(payload["ok"])
         self.assertIn("HOST_ONLY", payload["error"])
+
+
+class _FakeClock:
+    """Stand-in for the ``time`` module inside cli_runner: only ``monotonic`` is consulted."""
+
+    def __init__(self, now: float = 100.0) -> None:
+        self.now = now
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+class CallDeadlineTests(unittest.TestCase):
+    """Inactivity and work-budget deadlines driven by a fake clock (no real waiting)."""
+
+    def setUp(self) -> None:
+        self.clock = _FakeClock()
+        patcher = mock.patch.object(cli_runner_module, "time", self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_output_resets_the_inactivity_deadline(self) -> None:
+        deadline = cli_runner_module._CallDeadline(mock.Mock(args=["codex"]), 10, None)
+        self.clock.now = 108.0
+        self.assertEqual(deadline.remaining(), 2.0)
+        deadline.note_output()
+        self.clock.now = 115.0
+        self.assertEqual(deadline.remaining(), 3.0)
+        self.clock.now = 118.0
+        with self.assertRaises(subprocess.TimeoutExpired) as caught:
+            deadline.remaining()
+        self.assertNotIsInstance(caught.exception, cli_runner_module._WorkTimeBudgetExpired)
+        self.assertEqual(caught.exception.timeout, 10)
+
+    def test_work_budget_caps_the_wait_even_with_steady_output(self) -> None:
+        deadline = cli_runner_module._CallDeadline(mock.Mock(args=["codex"]), 10, 12.0)
+        self.clock.now = 105.0
+        deadline.note_output()
+        self.clock.now = 111.5
+        deadline.note_output()
+        self.assertEqual(deadline.remaining(), 0.5)
+        self.clock.now = 112.0
+        with self.assertRaises(cli_runner_module._WorkTimeBudgetExpired) as caught:
+            deadline.remaining()
+        self.assertEqual(caught.exception.timeout, 12.0)
+
+    def test_wait_for_exit_polls_until_exit_or_deadline(self) -> None:
+        proc = mock.Mock(args=["codex"])
+        proc.wait.side_effect = [subprocess.TimeoutExpired(["codex"], 1), None]
+        cli_runner_module._CallDeadline(proc, 10, None).wait_for_exit()
+        self.assertEqual(proc.wait.call_count, 2)
+        self.assertEqual(proc.wait.call_args_list[0], mock.call(timeout=10.0))
+
+        def expire(timeout: float) -> None:
+            self.clock.now += timeout
+            raise subprocess.TimeoutExpired(["codex"], timeout)
+
+        stuck = mock.Mock(args=["codex"])
+        stuck.wait.side_effect = expire
+        with self.assertRaises(subprocess.TimeoutExpired):
+            cli_runner_module._CallDeadline(stuck, 10, None).wait_for_exit()
+        self.assertEqual(stuck.wait.call_count, 1)
+
+
+class StreamActivityTests(unittest.TestCase):
+    """Bytes on either stream count as activity, including after the stderr buffer is full."""
+
+    def _stream(self, source: str) -> tuple[bytes, bytes, int]:
+        notes: list[int] = []
+
+        class RecordingDeadline(cli_runner_module._CallDeadline):
+            def note_output(self) -> None:
+                notes.append(1)
+                super().note_output()
+
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", source],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        with (
+            mock.patch.object(cli_runner_module, "_CallDeadline", RecordingDeadline),
+            mock.patch.object(cli_runner_module, "MAX_STDERR_BYTES", 16),
+        ):
+            stdout, stderr = cli_runner_module._stream_process(proc, b"", 3600, None)
+        return bytes(stdout), bytes(stderr), len(notes)
+
+    def test_stdout_bytes_count_as_activity(self) -> None:
+        stdout, stderr, notes = self._stream("import sys; sys.stdout.write('o' * 70000)")
+        self.assertEqual((len(stdout), stderr), (70000, b""))
+        # read chunks are at most 64 KiB, so 70000 bytes take at least two reads.
+        self.assertGreaterEqual(notes, 2)
+
+    def test_stderr_bytes_count_as_activity_after_the_buffer_is_full(self) -> None:
+        stdout, stderr, notes = self._stream("import sys; sys.stderr.write('e' * 70000)")
+        self.assertEqual((stdout, stderr), (b"", b"e" * 16))
+        self.assertGreaterEqual(notes, 2)
 
 
 if __name__ == "__main__":

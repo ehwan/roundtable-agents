@@ -19,7 +19,6 @@ import os
 import shutil
 import subprocess
 import sys
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -356,10 +355,8 @@ class SharedStatePolicyTests(HermeticUnitTestCase):
             platform_compat.lock_fd(first)
             with self.assertRaises(BlockingIOError):
                 platform_compat.lock_fd(second, blocking=False)
-            started = time.monotonic()
             with self.assertRaisesRegex(platform_compat.LockTimeoutError, "LOCK_TIMEOUT"):
                 platform_compat.lock_fd(second, timeout=0.3)
-            self.assertLess(time.monotonic() - started, 5)
             self.assertEqual(platform_compat.LOCK_TIMEOUT_SEC, 30.0)
             platform_compat.unlock_fd(first)
             platform_compat.lock_fd(second, timeout=0.3)

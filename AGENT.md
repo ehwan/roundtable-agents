@@ -58,7 +58,7 @@ Treat `README.md` as a **concise abstract and landing page** modeled after top h
 
 1. **README.md**: Update the highlights, visual/workflow diagram, quick start, or at-a-glance command table when user-facing capabilities change — without bloating the abstract.
 2. **Command reference (`docs/commands.md`)**: Ensure every CLI subcommand in `roundtable/scripts/roundtable_rt/cli.py` is documented with concrete examples and realistic sample outputs.
-3. **Skill sync & contract tests**: When `roundtable/` changes, refresh the global developer install via `./scripts/dev_sync.sh` when no active session blocks sync, and ensure `tests/test_skill_contract.py` passes. Keep `roundtable/SKILL.md` and `roundtable/rules/` limited to what hosts must do; move mechanism detail to `docs/`. The contract tests pin the preserved host invariants, so change a pinned sentence only together with its test.
+3. **Skill sync**: When `roundtable/` changes, refresh the global developer install via `./scripts/dev_sync.sh` when no active session blocks sync. Keep `roundtable/SKILL.md` and `roundtable/rules/` limited to what hosts must do; move mechanism detail to `docs/`. Review wording in skill, rule, prompt, and doc files by hand; tests do not pin prose.
 
 ## Developer Notes (`.dev-notes/`)
 
@@ -68,13 +68,14 @@ Treat `README.md` as a **concise abstract and landing page** modeled after top h
 
 All features, security boundaries, and core library modules MUST remain covered by automated, hermetic tests. Follow these rules on every change:
 
-1. **New features require unit tests**: Whenever you add a new feature, command, option, or module behavior, add focused unit tests in the same change at the lowest practical layer (`tests/test_unit_<module>.py`, `tests/test_config.py`, `tests/test_skill_contract.py`; reserve `tests/test_acceptance.py` for end-to-end cross-module workflows).
+1. **New features require unit tests**: Whenever you add a new feature, command, option, or module behavior, add focused unit tests in the same change at the lowest practical layer (`tests/test_unit_<module>.py`, `tests/test_config.py`; reserve `tests/test_acceptance.py` for end-to-end cross-module workflows).
 2. **Spec changes update tests**: When a feature's specification intentionally changes, update the affected tests in the same change to assert the new contract cleanly.
 3. **Bug fixes require regression tests**: Every bug fix MUST include a regression test that would fail before the fix and passes after.
 4. **Security boundaries test both sides**: Changes to access controls, path scopes, redaction, or trust boundaries MUST verify both allowed and rejected cases.
 5. **Never weaken tests to get green**: Do not delete, skip, or loosen assertions just to make a test run pass unless an intentional specification change is documented in the same change.
-6. **Hermetic test hygiene**: Inherit from `tests/_support.py` (`HermeticUnitTestCase`), isolate `HOME`/`XDG_*`/`ROUNDTABLE_STATE_DIR`/`ROUNDTABLE_CONFIG`/`GIT_CONFIG_GLOBAL=/dev/null`/fake `PATH` binaries, use synthetic secrets only, make zero external API calls, and leave zero bytecode (`__pycache__`) or checkout mutations behind.
-7. **Mandatory verification gate**: Before completing any task, run the full test suite from the repository root and confirm `exit_code=0`. Run it on both POSIX and native Windows when feasible; if one platform cannot be run, say so in the change description.
+6. **Deterministic tests only**: Tests assert the behavior of code, never the wording of `roundtable/SKILL.md`, `roundtable/rules/`, `roundtable/prompts/`, or `docs/` (no phrase-presence, language, or doc-to-parser checks); inject short fixture text where code consumes prose. A test outcome must not depend on timing, sleeps, wall-clock elapsed time, polling deadlines, real agent CLIs, or the network: drive timeouts and clocks through patched seams (for example `time.monotonic`, `cli_runner._stream_process`) and synchronize child processes with explicit handshakes. Local processes such as `git`, the Python launcher, or `tests/mock_cli.py` are allowed when their outcome is deterministic.
+7. **Hermetic test hygiene**: Inherit from `tests/_support.py` (`HermeticUnitTestCase`), isolate `HOME`/`XDG_*`/`ROUNDTABLE_STATE_DIR`/`ROUNDTABLE_CONFIG`/`GIT_CONFIG_GLOBAL=/dev/null`/fake `PATH` binaries, use synthetic secrets only, make zero external API calls, and leave zero bytecode (`__pycache__`) or checkout mutations behind.
+8. **Mandatory verification gate**: Before completing any task, run the full test suite from the repository root and confirm `exit_code=0`. Run it on both POSIX and native Windows when feasible; if one platform cannot be run, say so in the change description.
    ```bash
    PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
    ```

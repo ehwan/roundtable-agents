@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from unittest import mock
 
-from tests._support import HermeticUnitTestCase, init_hermetic_git_repo
+from tests._support import HermeticUnitTestCase, init_hermetic_git_repo, role_text_fixture
 
 from roundtable_rt.constants import STATE_SCHEMA_VERSION
 from roundtable_rt.engine import (
@@ -194,7 +194,7 @@ class BlindDiscussionTests(HermeticUnitTestCase):
         # The replacement's recovery call resends the full text; a delivery without it clears the record.
         package = self.prompt(sid, "claude")
         self.assertEqual(package["call_kind"], "recovery")
-        self.assertIn("# Participant Role Instructions", package["prompt"])
+        self.assertIn(role_text_fixture("participant"), package["prompt"])
         claude["instructed_role_context"] = "participant|discuss"
         _apply_delivered_cursors(claude, {"delivered_up_to_seq": 0, "instructed_role_context": None}, 1)
         self.assertIsNone(claude["instructed_role_context"])

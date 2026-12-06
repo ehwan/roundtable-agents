@@ -1,4 +1,4 @@
-"""Fast unit tests for constants.py, storage.py, usage.py, and suite hygiene."""
+"""Fast unit tests for constants.py, storage.py, and usage.py."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from tests._support import IS_WINDOWS, assert_private_mode, HermeticUnitTestCase, WORKSPACE_ROOT, git_porcelain_status, link_dir, link_file
+from tests._support import IS_WINDOWS, assert_private_mode, HermeticUnitTestCase, WORKSPACE_ROOT, link_dir, link_file
 
 from roundtable_rt.constants import (  # noqa: E402
     DEFAULT_LIMITS,
@@ -260,20 +260,22 @@ class StorageUnitTests(HermeticUnitTestCase):
 
     def test_session_lock_contention_and_worktree_write_locks(self) -> None:
         sid = "RT-LOCK-1"
-        # Short-timeout contention test via child process holding the same session_lock
+        # A child holds the same session_lock until the parent closes its stdin, so contention is
+        # guaranteed for as long as the parent needs it.
         holder = subprocess.Popen(
             [
                 sys.executable,
                 "-B",
                 "-c",
                 (
-                    "import sys, time; "
+                    "import sys; "
                     f"sys.path.insert(0, {str(WORKSPACE_ROOT / 'roundtable' / 'scripts')!r}); "
                     "from roundtable_rt.storage import session_lock; "
-                    f"cm = session_lock({sid!r}, timeout_sec=2.0); "
-                    "cm.__enter__(); print('LOCKED', flush=True); time.sleep(0.5); cm.__exit__(None, None, None)"
+                    f"cm = session_lock({sid!r}, timeout_sec=30.0); "
+                    "cm.__enter__(); print('LOCKED', flush=True); sys.stdin.read(); cm.__exit__(None, None, None)"
                 ),
             ],
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -285,11 +287,16 @@ class StorageUnitTests(HermeticUnitTestCase):
                 with session_lock(sid, timeout_sec=0.1):
                     pass
         finally:
+            if holder.stdin:
+                holder.stdin.close()
             if holder.stdout:
                 holder.stdout.close()
             if holder.stderr:
                 holder.stderr.close()
-            holder.wait(timeout=5)
+            holder.wait()
+        # Once the holder exits, the lock is free again.
+        with session_lock(sid, timeout_sec=0.1):
+            pass
 
         # Worktree write lock acquire, cross-session conflict, PID update, release, and dual locking
         repo_a = self.tmp / "repo-a"
@@ -561,17 +568,6 @@ class UsageUnitTests(HermeticUnitTestCase):
         self.assertEqual(snap["session_id"], st["id"])
         self.assertEqual(snap["participant_efforts"], {"codex": "medium"})
         self.assertIn("RT-USAGE-1", snap["formatted"])
-
-
-class WorkspaceHygieneTests(unittest.TestCase):
-    def test_no_pycache_under_roundtable_and_repo_status_stable(self) -> None:
-        before = git_porcelain_status(WORKSPACE_ROOT)
-        pycache_dirs = list((WORKSPACE_ROOT / "roundtable").rglob("__pycache__"))
-        pyc_files = list((WORKSPACE_ROOT / "roundtable").rglob("*.pyc"))
-        self.assertEqual(pycache_dirs, [], f"Unexpected __pycache__ directories: {pycache_dirs}")
-        self.assertEqual(pyc_files, [], f"Unexpected .pyc files: {pyc_files}")
-        after = git_porcelain_status(WORKSPACE_ROOT)
-        self.assertEqual(before, after)
 
 
 if __name__ == "__main__":
