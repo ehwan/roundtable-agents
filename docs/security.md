@@ -42,9 +42,10 @@ This page holds the mechanism detail behind the installed [authentication rules]
 
 ### Claude Code (`claude -p`)
 
-- Read-only turns: `claude -p --output-format stream-json --verbose --json-schema <SCHEMA> --restricted --tools Read,Glob,Grep --disallowedTools Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Agent --permission-mode plan --permission-prompts none --strict-mcp-config --disable-slash-commands [--model <MODEL>] [--effort <LEVEL>] [--resume <ID>]`
-- Implementer write turns: `claude -p --output-format stream-json --verbose --json-schema <SCHEMA> --tools Read,Glob,Grep,Edit,Write,Bash --disallowedTools Agent,WebFetch,WebSearch --permission-mode acceptEdits --permission-prompts none --strict-mcp-config --disable-slash-commands [--model <MODEL>] [--effort <LEVEL>] [--resume <ID>]`
-- Never passed: `-c`/`--continue`, `--fork-session`, `--no-session-persistence`, `--dangerously-skip-permissions`.
+- Read-only turns: `claude -p --output-format stream-json --verbose --json-schema <SCHEMA> --restricted --tools Read,Glob,Grep --disallowedTools Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Agent --permission-mode plan --permission-prompts none --strict-mcp-config --disable-slash-commands --setting-sources user --no-chrome [--model <MODEL>] [--effort <LEVEL>] [--resume <ID>]`
+- Implementer write turns: `claude -p --output-format stream-json --verbose --json-schema <SCHEMA> --tools Read,Glob,Grep,Edit,Write,Bash --disallowedTools Agent,WebFetch,WebSearch --permission-mode acceptEdits --permission-prompts none --strict-mcp-config --disable-slash-commands --setting-sources user --no-chrome [--model <MODEL>] [--effort <LEVEL>] [--resume <ID>]`
+- `--setting-sources user` loads only the user's own settings, so repository `project`/`local` settings cannot inject hooks, permissions, or ambient context; OAuth login is unaffected. `--no-chrome` keeps browser-extension tools out of the session.
+- Never passed: `-c`/`--continue`, `--fork-session`, `--no-session-persistence`, `--dangerously-skip-permissions`, `--bare` (it disables OAuth login).
 
 ## Prompt-injection defense and data boundaries
 

@@ -259,17 +259,9 @@ def record_call_usage(
         if scope == "session_cumulative" and native_session_id:
             prev_map = tok.setdefault("last_session_cumulative", {})
             prev = prev_map.get(native_session_id, {})
-            d_in = max(0, cur_vals["input_tokens"] - int(prev.get("input_tokens", 0)))
-            d_cached = max(0, cur_vals["cached_input_tokens"] - int(prev.get("cached_input_tokens", 0)))
-            d_cc = max(0, cur_vals["cache_creation_input_tokens"] - int(prev.get("cache_creation_input_tokens", 0)))
-            d_out = max(0, cur_vals["output_tokens"] - int(prev.get("output_tokens", 0)))
-            d_reas = max(0, cur_vals["reasoning_tokens"] - int(prev.get("reasoning_tokens", 0)))
             prev_map[native_session_id] = dict(cur_vals, mode="cumulative")
-            tok["input_tokens"] += d_in
-            tok["cached_input_tokens"] += d_cached
-            tok["cache_creation_input_tokens"] += d_cc
-            tok["output_tokens"] += d_out
-            tok["reasoning_tokens"] += d_reas
+            for k, v in cur_vals.items():
+                tok[k] += max(0, v - int(prev.get(k, 0)))
         else:
             for k, v in cur_vals.items():
                 tok[k] += v
@@ -370,9 +362,11 @@ def build_readonly_status(
     degraded = [p for p in configured if p not in active]
     recipe_suffix = f" · recipe {recipe}" if recipe else ""
     deg_suffix = f" · degraded out: {','.join(degraded)}" if degraded else ""
+    # The compact summary omits what structured step output already carries.
+    title_suffix = "" if compact_summary else f" · agenda: {state['title']}"
     lines.append(
         f"Meeting {state['id']} · {phase_label} ({state['status']}) · host {PARTICIPANT_LABELS[host]} · "
-        f"profile {prof}{recipe_suffix}{deg_suffix} · agenda: {state['title']}"
+        f"profile {prof}{recipe_suffix}{deg_suffix}{title_suffix}"
     )
 
     if active_call:
@@ -397,7 +391,7 @@ def build_readonly_status(
         nxt_part = f"Next: {nxt_who} — {next_turn_info.get('reason', '')}"
     else:
         nxt_part = "Waiting for next turn"
-    lines.append(f"{curr_part} · {nxt_part}")
+    lines.append(curr_part if compact_summary else f"{curr_part} · {nxt_part}")
 
     rounds = state.get("blind_rounds") or {}
     blind_active = blind_discussion_state(state) is not None
@@ -434,9 +428,17 @@ def build_readonly_status(
         f"no-progress checks {usage['no_progress_streak']}/{limits['max_no_progress']}"
     )
 
-    for p in configured:
-        is_inflight = bool(active_call and active_call.get("participant") == p)
-        lines.append(_format_participant_usage_line(p, usage["participants"][p], is_inflight))
+    if compact_summary:
+        totals = ", ".join(
+            f"{p} {get_participant_total_tokens(usage['participants'][p]):,}" for p in configured
+            if usage["participants"][p]["tokens"]["measured_calls"]
+        )
+        if totals:
+            lines.append(f"tokens: {totals}")
+    else:
+        for p in configured:
+            is_inflight = bool(active_call and active_call.get("participant") == p)
+            lines.append(_format_participant_usage_line(p, usage["participants"][p], is_inflight))
 
     if active_blocks:
         blk_summary = "; ".join(f"#{b['seq']}({b['speaker']}): {b['reason']}" for b in active_blocks)
@@ -463,7 +465,8 @@ def build_readonly_status(
                 f"{','.join(pending_reviewers) if pending_reviewers else '-'}"
             )
 
-    lines.append(f"Last state update: {state.get('updated_at')}")
+    if not compact_summary:
+        lines.append(f"Last state update: {state.get('updated_at')}")
 
     return {
         "session_id": state["id"],

@@ -275,7 +275,6 @@ class PromptsUnitTests(HermeticUnitTestCase):
                     # Compact or not, the prompt keeps the security rules, write scope, and full role text.
                     compact_seen = compact_seen or "PARTICIPANT:" not in package["prompt"]
                     self.assertIn(role_text_fixture("implementer"), package["prompt"])
-                    self.assertEqual(package["instructed_role_context"], "implementer|discuss")
                     self._assert_full_security_banner(package, mode_line)
                     self.assertLessEqual(package["prompt_bytes"], budget)
             self.assertTrue(compact_seen)
@@ -300,30 +299,29 @@ class PromptsUnitTests(HermeticUnitTestCase):
         first = build(who="codex")
         self.assertEqual(first["call_kind"], "first")
         self.assertIn(participant_text, first["prompt"])
-        self.assertEqual(first["instructed_role_context"], "participant|discuss")
 
-        # A resume without a recorded role context (an older session) still gets the full text.
+        # A resume without a recorded framing hash still gets the full text.
         unknown = build()
         self.assertEqual(unknown["call_kind"], "resume")
+        self.assertFalse(unknown["terse_resume"])
         self.assertIn(participant_text, unknown["prompt"])
 
-        claude["instructed_role_context"] = unknown["instructed_role_context"]
+        claude["framing_hash"] = unknown["framing_hash"]
         same = build()
         self.assertEqual(same["call_kind"], "resume")
+        self.assertTrue(same["terse_resume"])
         self.assertNotIn(participant_text, same["prompt"])
         self.assertNotIn("ROLE-FIXTURE-participant-BEGIN", same["prompt"])
-        self.assertIn("ROLE INSTRUCTIONS:\nUnchanged from your previous turn.", same["prompt"])
-        self.assertEqual(same["instructed_role_context"], "participant|discuss")
         self.assertLess(same["prompt_bytes"], unknown["prompt_bytes"])
 
         role_change = build(role="reviewer")
+        self.assertFalse(role_change["terse_resume"])
         self.assertIn(role_text_fixture("reviewer"), role_change["prompt"])
-        self.assertEqual(role_change["instructed_role_context"], "reviewer|discuss")
 
         st["phase"] = "review"
         phase_change = build()
+        self.assertFalse(phase_change["terse_resume"])
         self.assertIn(participant_text, phase_change["prompt"])
-        self.assertEqual(phase_change["instructed_role_context"], "participant|review")
         st["phase"] = "discuss"
 
         claude["needs_recovery"] = True
@@ -332,7 +330,7 @@ class PromptsUnitTests(HermeticUnitTestCase):
         self.assertIn(participant_text, recovery["prompt"])
 
         for package in packages:
-            with self.subTest(call_kind=package["call_kind"], context=package["instructed_role_context"]):
+            with self.subTest(call_kind=package["call_kind"], terse=package["terse_resume"]):
                 self._assert_full_security_banner(
                     package, "6. Permission mode: READ-ONLY. Project files are STRICTLY READ-ONLY."
                 )
@@ -344,12 +342,11 @@ class PromptsUnitTests(HermeticUnitTestCase):
             {"seq": 2, "speaker": "agy", "role": "participant", "type": "PROPOSE", "summary": "S", "content": "C"},
         ]
         st["last_seq"] = 2
-        st["participants"]["claude"]["instructed_role_context"] = "participant|discuss"
+        st["participants"]["claude"]["framing_hash"] = "participant-framing"
         package = build_participant_prompt(st, transcript, "claude", "reviewer", "read-only")
         self.assertEqual(package["call_kind"], "resume")
+        self.assertFalse(package["terse_resume"])
         self.assertIn(role_text_fixture("reviewer"), package["prompt"])
-        self.assertNotIn("Unchanged from your previous turn.", package["prompt"])
-        self.assertEqual(package["instructed_role_context"], "reviewer|discuss")
         self.assertLessEqual(package["prompt_bytes"], 3300)
 
     def test_agenda_fields_kept_when_seed_entry_may_be_truncated(self) -> None:

@@ -146,6 +146,47 @@ def _parse_token_budgets(specs: list[str] | None) -> dict[str, dict[str, Any]]:
     return out
 
 
+CAPABILITY_FEATURES = (
+    "sequential-blind-rounds",
+    "approval-mode",
+    "thin-skill",
+    "immutable-zipapp",
+    "capabilities-v1",
+    "runtime-driven-step",
+    "state-schema-gate",
+    "self-verify",
+    "self-rollback",
+    "recipes-tier1",
+    "agy-subcli-parity",
+    "per-cli-environment",
+    "host-moderator-separation",
+    "multi-reviewer-atomic",
+    "setup-capabilities",
+    "terse-resume-framing",
+)
+
+
+def _capabilities_payload(*, compact: bool = False) -> dict[str, Any]:
+    """Runtime contract for `capabilities`; the compact form is embedded in `config show --setup --json`."""
+    payload: dict[str, Any] = {
+        "runtime_version": RUNTIME_VERSION,
+        "cli_api": CLI_API_VERSION,
+        "state_schema": STATE_SCHEMA_VERSION,
+        "speech_act_schema": SPEECH_ACT_SCHEMA_VERSION,
+        "features": list(CAPABILITY_FEATURES),
+    }
+    if not compact:
+        payload.update(
+            {
+                "runtime_path": str(get_runtime_path()),
+                "is_zipapp": is_zipapp_runtime(),
+                "launcher_default": str(launcher_path_for(default_bin_dir())),
+                "python_version": f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}",
+            }
+        )
+    return payload
+
+
 def _print_json(data: Any, *, file: TextIO | None = None, flush: bool = False) -> None:
     try:
         print(json.dumps(data, ensure_ascii=False, separators=(",", ":")), file=file, flush=flush)
@@ -172,11 +213,7 @@ _TEXT_FILE_DESTS: dict[str, tuple[str, bool]] = {}
 
 
 def _add_text_arg(parser: argparse.ArgumentParser, flag: str, *, required: bool = False, default: Any = None, append: bool = False) -> None:
-    """Add ``--x`` plus ``--x-file PATH`` (UTF-8, ``-`` = stdin).
-
-    Windows PowerShell and the ``roundtable.cmd`` launcher cannot carry newlines or embedded
-    double quotes in native-command arguments, so host-authored text needs a file channel.
-    """
+    """Add ``--x`` plus ``--x-file PATH`` (UTF-8, ``-`` = stdin) for text Windows shells cannot quote."""
     dest = flag.lstrip("-").replace("-", "_")
     file_dest = f"{dest}_file"
     _TEXT_FILE_DESTS[file_dest] = (dest, append)
@@ -244,6 +281,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_text_arg(p_init, "--agenda", required=True)
     _add_text_arg(p_init, "--scope", default="")
     _add_text_arg(p_init, "--acceptance", append=True)
+    _add_text_arg(p_init, "--knowledge", append=True)
     p_init.add_argument("--mode", default=None, choices=["full", "discuss", "plan", "review"])
     p_init.add_argument("--blind-rounds", type=int, default=None, help="Number of blind opening rounds (0–4)")
     p_init.add_argument("--profile", default=None, choices=["fast", "balanced", "deep"])
@@ -393,7 +431,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # run-test (host-executed observed test gate)
     p_rtst = sub.add_parser("run-test", help="Execute test command directly in active work_root and bind exit_code to snapshot")
     p_rtst.add_argument("session_id")
-    p_rtst.add_argument("--command", required=True)
+    _add_text_arg(p_rtst, "--command", required=True)
     p_rtst.add_argument("--timeout", type=int, default=None)
     p_rtst.add_argument("--shell", dest="use_shell", action="store_true")
 
@@ -429,9 +467,9 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_text_arg(p_rev, "--finding", append=True)
 
     # knowledge
-    p_kn = sub.add_parser("knowledge", help="Append verified repository fact to session knowledge.md")
+    p_kn = sub.add_parser("knowledge", help="Append verified repository facts to session knowledge.md")
     p_kn.add_argument("session_id")
-    _add_text_arg(p_kn, "--add", required=True)
+    _add_text_arg(p_kn, "--add", append=True)
     p_kn.add_argument("--source", default="host")
 
     # summary
@@ -572,6 +610,8 @@ def main(argv: list[str] | None = None) -> int:
             _resolve_text_file_args(args)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
+        if args.cmd == "knowledge" and not args.add:
+            parser.error("the following arguments are required: --add or --add-file")
 
     try:
         if host_only_violation:
@@ -617,6 +657,7 @@ def main(argv: list[str] | None = None) -> int:
                 review_base=args.review_base,
                 use_repo_config=not args.no_repo_config,
                 approval_mode=args.approval_mode,
+                knowledge=args.knowledge,
             )
             _print_json(res)
             return 0
@@ -841,7 +882,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "knowledge":
-            _print_json(add_knowledge(args.session_id, args.add, args.source))
+            _print_json(add_knowledge(args.session_id, list(args.add), args.source))
             return 0
 
         if args.cmd == "summary":
@@ -950,41 +991,37 @@ def main(argv: list[str] | None = None) -> int:
                                 "change future defaults."
                             )
                         if args.as_json:
+                            # Repeat runs need no setup wizard, so wizard-only fields are dropped.
+                            compact_setup = not first_global_run and not first_run
                             settings = {}
                             for key in SETUP_CONFIG_KEYS:
                                 option = SCHEMA_BY_KEY[key]
-                                item: dict[str, Any] = {
-                                    "value": resolved["values"][key],
-                                    "source": resolved["sources"][key],
-                                    "recommended": option.default,
-                                    "description": option.description,
-                                }
-                                if option.choices is not None:
-                                    item["choices"] = list(option.choices)
-                                if option.min_value is not None:
-                                    item["min"] = option.min_value
-                                if option.max_value is not None:
-                                    item["max"] = option.max_value
+                                item: dict[str, Any] = {"value": resolved["values"][key], "source": resolved["sources"][key]}
+                                if not compact_setup:
+                                    item.update(recommended=option.default, description=option.description)
+                                    for name, val in (("choices", option.choices), ("min", option.min_value), ("max", option.max_value)):
+                                        if val is not None:
+                                            item[name] = list(val) if name == "choices" else val
                                 settings[key] = item
-                            preview = {
+                            preview: dict[str, Any] = {
                                 "first_run": first_run,
                                 "first_global_run": first_global_run,
+                                "compact": compact_setup,
+                                "capabilities": _capabilities_payload(compact=True),
                                 "recipe": resolved["recipe"],
                                 "recipe_overrides": setup_recipe_overrides,
-                                "durable_setup_keys": list(DURABLE_SETUP_KEYS),
-                                "persistence_note": persistence_note,
                                 "state_dir": resolved["state_dir"],
                                 "files": resolved["files"],
                                 "settings": settings,
-                                "base_settings": {
-                                    key: {
-                                        "value": resolved["base_values"][key],
-                                        "source": resolved["base_sources"][key],
-                                    }
-                                    for key in SETUP_CONFIG_KEYS
-                                },
                                 "warnings": resolved["warnings"],
                             }
+                            if not compact_setup:
+                                preview.update(durable_setup_keys=list(DURABLE_SETUP_KEYS), persistence_note=persistence_note)
+                            if not compact_setup or resolved["recipe"]:
+                                preview["base_settings"] = {
+                                    key: {"value": resolved["base_values"][key], "source": resolved["base_sources"][key]}
+                                    for key in SETUP_CONFIG_KEYS
+                                }
                             _print_json(redact_secrets_deep(preview))
                         else:
                             if first_global_run:
@@ -1125,32 +1162,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0 if res["ok"] else 1
 
         if args.cmd == "capabilities":
-            payload = {
-                "runtime_version": RUNTIME_VERSION,
-                "cli_api": CLI_API_VERSION,
-                "state_schema": STATE_SCHEMA_VERSION,
-                "speech_act_schema": SPEECH_ACT_SCHEMA_VERSION,
-                "features": [
-                    "sequential-blind-rounds",
-                    "approval-mode",
-                    "thin-skill",
-                    "immutable-zipapp",
-                    "capabilities-v1",
-                    "runtime-driven-step",
-                    "state-schema-gate",
-                    "self-verify",
-                    "self-rollback",
-                    "recipes-tier1",
-                    "agy-subcli-parity",
-                    "per-cli-environment",
-                    "host-moderator-separation",
-                    "multi-reviewer-atomic",
-                ],
-                "runtime_path": str(get_runtime_path()),
-                "is_zipapp": is_zipapp_runtime(),
-                "launcher_default": str(launcher_path_for(default_bin_dir())),
-                "python_version": f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}",
-            }
+            payload = _capabilities_payload()
             if args.as_json:
                 _print_json(payload)
             else:

@@ -49,7 +49,7 @@ from .platform_compat import (
     run_contained,
     spawn_contained,
 )
-from .resources import load_schema_text, materialize_schema_file
+from .resources import load_delivery_schema_text, materialize_schema_file
 from .security import resolve_safe_executable
 
 MAX_STDOUT_BYTES = 16 * 1024 * 1024
@@ -485,6 +485,7 @@ def build_cli_command(
     effort: str | None = None,
     schema_text: str | None = None,
     windows_sandbox: str | None = None,
+    role: str | None = None,
 ) -> tuple[list[str], str]:
     """Build verified non-interactive command line for a registered CLI adapter."""
     if mode not in ("read-only", "write"):
@@ -497,7 +498,7 @@ def build_cli_command(
     resolved_schema_text = schema_text
     if adapter.schema_delivery == "inline" and resolved_schema_text is None:
         resolved_schema_text = (
-            schema_path.read_text(encoding="utf-8") if schema_path is not None else load_schema_text()
+            schema_path.read_text(encoding="utf-8") if schema_path is not None else load_delivery_schema_text(role)
         )
 
     ctx = CommandContext(
@@ -666,6 +667,7 @@ def run_sub_cli(
     on_spawn: Callable[[int], None] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     verified_binary: str | None = None,
+    role: str | None = None,
 ) -> dict[str, Any]:
     """Run a provider CLI with timeout, process-tree cleanup, and strict response validation."""
     def unavailable(message: str) -> dict[str, Any]:
@@ -721,9 +723,9 @@ def run_sub_cli(
         schema_path: Path | None = None
         schema_text: str | None = None
         if adapter.schema_delivery == "file":
-            schema_path = stack.enter_context(materialize_schema_file())
+            schema_path = stack.enter_context(materialize_schema_file(role))
         else:
-            schema_text = load_schema_text()
+            schema_text = load_delivery_schema_text(role)
 
         if adapter.needs_last_message_file:
             fd, name = tempfile.mkstemp(prefix=f"rt-{adapter.id}-last-", suffix=".json", dir=private_temp_dir())
@@ -743,6 +745,7 @@ def run_sub_cli(
             effort=effort,
             schema_text=schema_text,
             windows_sandbox=windows_sandbox,
+            role=role,
         )
 
         argv = prepare_argv(cmd, repo_root=cwd)

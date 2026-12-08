@@ -807,7 +807,44 @@ class RoundtableSetupTests(HermeticUnitTestCase):
         self.assertEqual(snapshot["untracked_files"], [])
         later = self._run_config(repo, "show", "--setup", "--json")
         self.assertEqual(later.returncode, 0, later.stderr)
-        self.assertFalse(json.loads(later.stdout)["first_run"])
+        later_setup = json.loads(later.stdout)
+        self.assertFalse(later_setup["first_run"])
+        # Without a user config this is still a first global run: the full wizard payload stays.
+        self.assertTrue(later_setup["first_global_run"])
+        self.assertFalse(later_setup["compact"])
+        self.assertIn("persistence_note", later_setup)
+        self.assertIn("description", later_setup["settings"]["defaults.profile"])
+        self.assertEqual(later_setup["capabilities"]["cli_api"], 1)
+
+        # A saved user config plus existing meetings is a repeat run: compact setup preview.
+        self.config_file.parent.mkdir(parents=True, exist_ok=True)
+        self.config_file.write_text('[defaults]\nprofile = "balanced"\n', encoding="utf-8")
+        repeat = self._run_config(repo, "show", "--setup", "--json")
+        self.assertEqual(repeat.returncode, 0, repeat.stderr)
+        compact = json.loads(repeat.stdout)
+        self.assertFalse(compact["first_run"])
+        self.assertFalse(compact["first_global_run"])
+        self.assertTrue(compact["compact"])
+        for omitted in ("persistence_note", "durable_setup_keys", "base_settings"):
+            self.assertNotIn(omitted, compact)
+        for entry in compact["settings"].values():
+            self.assertEqual(set(entry), {"value", "source"})
+        self.assertEqual(compact["settings"]["defaults.profile"], {"value": "balanced", "source": "user"})
+        caps = compact["capabilities"]
+        self.assertEqual(caps["cli_api"], 1)
+        self.assertEqual(caps["state_schema"], 6)
+        self.assertIn("approval-mode", caps["features"])
+        self.assertNotIn("runtime_path", caps)
+        for kept in ("recipe", "recipe_overrides", "state_dir", "files", "warnings"):
+            self.assertIn(kept, compact)
+
+        # A recipe keeps base_settings even on a repeat run, since recipe values are meeting-only.
+        recipe_repeat = self._run_config(repo, "show", "--setup", "--recipe", "brainstorm", "--json")
+        self.assertEqual(recipe_repeat.returncode, 0, recipe_repeat.stderr)
+        recipe_compact = json.loads(recipe_repeat.stdout)
+        self.assertTrue(recipe_compact["compact"])
+        self.assertEqual(recipe_compact["base_settings"]["defaults.profile"], {"value": "balanced", "source": "user"})
+        self.assertEqual(recipe_compact["settings"]["defaults.profile"]["source"], "recipe")
 
     def test_project_state_rejects_unsafe_directories(self) -> None:
         external = self.tmp / "external"

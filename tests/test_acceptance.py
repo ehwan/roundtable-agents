@@ -2134,6 +2134,7 @@ class RoundtableAcceptanceTests(unittest.TestCase):
         self.assertNotEqual(rc_bad_dec, 0)
         self.assertIn("INVALID_ALLOWED_PATH_RULE", err_bad_dec)
 
+        # A wildcard decision scope is refused at the implement gate (SCOPE_REQUIRED).
         s_wild = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "Wild", "--agenda", "Wildcard"])
         sid_w = s_wild["session_id"]
         self._json(
@@ -2142,6 +2143,23 @@ class RoundtableAcceptanceTests(unittest.TestCase):
                 "decide", sid_w, "--decision-id", "D-W",
                 "--chosen", "w", "--rationale", "w", "--scope", "*",
                 "--implementer", "codex", "--reviewers", "claude", "--allowed-path", "*",
+            ],
+        )
+        rc_wild, _, err_wild = self._run(
+            self.meeting_sh, ["phase", sid_w, "implement", "--user-approved", "--allow-dirty"], expect_ok=False,
+        )
+        self.assertNotEqual(rc_wild, 0)
+        self.assertIn("SCOPE_REQUIRED", err_wild)
+
+        # With a concrete decision scope, invoke still rejects a blank --allowed-path before any call.
+        s_scoped = self._json(self.meeting_sh, ["init", "--repo", str(repo), "--title", "Scoped", "--agenda", "Scoped"])
+        sid_w = s_scoped["session_id"]
+        self._json(
+            self.meeting_sh,
+            [
+                "decide", sid_w, "--decision-id", "D-S",
+                "--chosen", "s", "--rationale", "s", "--scope", "src/",
+                "--implementer", "codex", "--reviewers", "claude", "--allowed-path", "src/",
             ],
         )
         self._json(self.meeting_sh, ["phase", sid_w, "implement", "--user-approved", "--allow-dirty"])

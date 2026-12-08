@@ -100,7 +100,8 @@ class CodexAdapter(AgentAdapter):
     model_example = "gpt-5.4"
     effort_description = (
         "Codex reasoning effort passed via `-c model_reasoning_effort=<level>` "
-        "(none, minimal, low, medium, high, or xhigh). Unset uses Codex CLI default."
+        "(none, minimal, low, medium, high, or xhigh). Unset uses the profile/turn default tier, "
+        "then the Codex CLI default."
     )
     effort_example = "medium"
     token_budget_max_description = "Optional cumulative reported token cap for Codex sub-CLI calls."

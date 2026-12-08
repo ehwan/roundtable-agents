@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
 from pathlib import Path
@@ -15,6 +16,43 @@ from .storage import blind_discussion_state, hidden_peer_review_seqs, session_di
 
 def load_role_prompt(role: str) -> str:
     return load_role_prompt_text(role)
+
+
+def compute_framing_hash(
+    *,
+    role: str,
+    phase: str,
+    mode: str,
+    meeting_mode: str,
+    allowed_paths: list[str] | None,
+    active: list[str],
+    host: str,
+    generation: int,
+    profile: str,
+    recipe: Any,
+    guidance: str,
+) -> str:
+    """Digest every input that shapes the full prompt framing; any change forces a full resend."""
+    material = json.dumps(
+        {
+            "role": role,
+            "phase": phase,
+            "mode": mode,
+            "meeting_mode": meeting_mode,
+            "allowed_paths": list(allowed_paths or []),
+            "active": list(active),
+            "host": host,
+            "generation": int(generation),
+            "profile": profile,
+            "recipe": recipe,
+            "role_text": hashlib.sha256(load_role_prompt(role).encode("utf-8")).hexdigest(),
+            "guidance": guidance,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
 
 
 def _read_optional_file(path: Path, max_bytes: int = 8192) -> tuple[str, bool]:
@@ -89,7 +127,7 @@ def _format_knowledge_entries(entries: list[dict[str, Any]]) -> str:
 def _serialize_handoff_within_budget(handoff_context: dict[str, Any], cap_bytes: int) -> str:
     """Serialize handoff_context as valid JSON strictly within cap_bytes."""
     safe_ctx = redact_secrets_deep(handoff_context)
-    raw = json.dumps(safe_ctx, ensure_ascii=False, indent=2)
+    raw = json.dumps(safe_ctx, ensure_ascii=False, separators=(",", ":"))
     if len(raw.encode("utf-8")) <= cap_bytes:
         return raw
 
@@ -98,7 +136,7 @@ def _serialize_handoff_within_budget(handoff_context: dict[str, Any], cap_bytes:
     if isinstance(trimmed.get("meeting_diff"), str):
         note = "\n... [diff truncated to budget; inspect files directly in repo] ..."
         base_ctx = dict(trimmed, meeting_diff=note)
-        base_size = len(json.dumps(base_ctx, ensure_ascii=False, indent=2).encode("utf-8"))
+        base_size = len(json.dumps(base_ctx, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         avail = max(0, cap_bytes - base_size - 64)
         if avail > 0:
             diff_b = trimmed["meeting_diff"].encode("utf-8")[:avail].decode("utf-8", errors="ignore")
@@ -107,14 +145,9 @@ def _serialize_handoff_within_budget(handoff_context: dict[str, Any], cap_bytes:
         else:
             trimmed["meeting_diff"] = "[omitted to fit budget; inspect files directly in repo]"
             trimmed["diff_truncated"] = True
-        raw2 = json.dumps(trimmed, ensure_ascii=False, indent=2)
+        raw2 = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))
         if len(raw2.encode("utf-8")) <= cap_bytes:
             return raw2
-
-    # Fallback compact JSON (still valid JSON!)
-    compact = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))
-    if len(compact.encode("utf-8")) <= cap_bytes:
-        return compact
 
     # Minimal valid JSON summary when budget is extremely tight
     minimal = {
@@ -266,6 +299,13 @@ def build_participant_prompt(
                 pending_k = pending_k[:k_idx]
                 blind_filtered = True
                 break
+    # A resumed session already holds facts it reported itself this generation; skip them.
+    self_k_sources: set[str] = set()
+    if not is_first_call and not is_recovery:
+        self_k_sources = {
+            f"#{int(e.get('seq', 0))}/{participant}" for e in transcript
+            if e.get("speaker") == participant and int(e.get("session_generation", 0)) == generation
+        }
     delivered_knowledge_seq = knowledge_cursor
 
     # Prepare candidate transcript entries first so nonce check covers every untrusted string
@@ -359,39 +399,57 @@ def build_participant_prompt(
         guidance_lines.append(str(state["recipe_guidance"]))
     guidance_lines.append("LANGUAGE: Match the primary language of the meeting agenda/user messages.")
 
-    # Full role instructions go out on first call, recovery, and any role or phase change. A resumed
-    # native session that already received them for this role and phase gets a one-line reminder.
-    role_context = f"{role}|{state['phase']}"
-    is_resume = not is_first_call and not is_recovery
-    instructed_role_context: str | None = role_context
-    if is_resume and p_state.get("instructed_role_context") == role_context:
-        role_instructions = "Unchanged from your previous turn."
-    else:
-        role_instructions = load_role_prompt(role)
-
-    footer = (
-        "\nRESPONSE FORMAT:\n"
-        "Return one RoundtableSpeechAct JSON object that matches the response schema exactly "
-        "(every required field, no extra fields). No markdown fences."
+    # A resumed session that already holds this exact framing gets a terse header; the security
+    # banner and blind-round line are always sent verbatim.
+    framing_hash = compute_framing_hash(
+        role=role,
+        phase=str(state["phase"]),
+        mode=mode,
+        meeting_mode=str(state.get("mode", "")),
+        allowed_paths=allowed_paths,
+        active=active,
+        host=host,
+        generation=generation,
+        profile=str(state.get("profile", "balanced")),
+        recipe=state.get("recipe"),
+        guidance="\n".join(line for line in guidance_lines if line != blind_guidance),
     )
+    terse_resume = not is_first_call and not is_recovery and p_state.get("framing_hash") == framing_hash
+    role_instructions = load_role_prompt(role)
+
+    if terse_resume:
+        footer = "\nRESPONSE FORMAT: one schema-exact RoundtableSpeechAct JSON object, no markdown fences."
+    else:
+        footer = (
+            "\nRESPONSE FORMAT:\n"
+            "Return one RoundtableSpeechAct JSON object that matches the response schema exactly "
+            "(every required field, no extra fields). No markdown fences."
+        )
 
     recipe_suffix = f" | RECIPE: {state['recipe']}" if state.get("recipe") else ""
-    core_headers: list[str] = [
-        f"ROUNDTABLE: {sid} | PARTICIPANT: {participant} | ROLE: {role} | PHASE: {state['phase']} | MODE: {state['mode']} | PROFILE: {state.get('profile', 'balanced')}{recipe_suffix}",
-        meeting_roles,
-        security_banner,
-        f"ROLE INSTRUCTIONS:\n{role_instructions}",
-    ]
-    if guidance_lines:
-        core_headers.append("\n".join(guidance_lines))
+    if terse_resume:
+        core_headers: list[str] = [
+            f"ROUNDTABLE: {sid} | PARTICIPANT: {participant} | ROLE: {role} | PHASE: {state['phase']} | MODE: {state['mode']} | "
+            "Meeting roles, role instructions, and guidance unchanged from your previous turn.",
+            security_banner,
+        ]
+        if blind_guidance:
+            core_headers.append(blind_guidance)
+    else:
+        core_headers = [
+            f"ROUNDTABLE: {sid} | PARTICIPANT: {participant} | ROLE: {role} | PHASE: {state['phase']} | MODE: {state['mode']} | PROFILE: {state.get('profile', 'balanced')}{recipe_suffix}",
+            meeting_roles,
+            security_banner,
+            f"ROLE INSTRUCTIONS:\n{role_instructions}",
+        ]
+        if guidance_lines:
+            core_headers.append("\n".join(guidance_lines))
 
     # First and recovery calls always carry the agenda block. Like the role text it is required framing
     # and is never sliced; if it cannot fit, the budget check below fails before any call.
     agenda_block = ""
     if is_first_call or is_recovery:
-        agenda_block = _wrap_untrusted(
-            tag, "meeting_agenda" if is_first_call else "recovery_agenda", agenda_json
-        )
+        agenda_block = _wrap_untrusted(tag, "meeting_agenda" if is_first_call else "recovery_agenda", agenda_json)
         core_headers.append(agenda_block)
 
     optional_headers: list[tuple[str, str]] = []
@@ -470,40 +528,49 @@ def build_participant_prompt(
         k_source = "session_knowledge" if (is_first_call or is_recovery) else "knowledge_delta"
         cur_prefix_b = _byte_len("\n\n".join(headers) + delta_open)
         avail_k = max_bytes - cur_prefix_b - _byte_len(delta_close) - min_delta_reserve - 96
-        if avail_k > 64:
-            k_lines: list[str] = []
-            used_k = 0
-            for item in pending_k:
-                line = f"- [K#{item['k_seq']} | {item.get('source', 'host')}] {item['text']}"
-                lb = _byte_len(("\n" if k_lines else "") + line)
-                if used_k + lb <= avail_k:
-                    k_lines.append(line)
-                    used_k += lb
-                    delivered_knowledge_seq = int(item["k_seq"])
-                    delivered_facts.add((item.get("source", "host"), item["text"]))
-                else:
-                    break
-            if k_lines:
-                headers.append(_wrap_untrusted(tag, k_source, "\n".join(k_lines)))
+        k_lines: list[str] = []
+        used_k = 0
+        for item in pending_k:
+            if item.get("source") in self_k_sources:
+                delivered_knowledge_seq = int(item["k_seq"])
+                continue
+            line = f"- [K#{item['k_seq']} | {item.get('source', 'host')}] {item['text']}"
+            lb = _byte_len(("\n" if k_lines else "") + line)
+            if avail_k > 64 and used_k + lb <= avail_k:
+                k_lines.append(line)
+                used_k += lb
+                delivered_knowledge_seq = int(item["k_seq"])
+                delivered_facts.add((item.get("source", "host"), item["text"]))
+            else:
+                break
+        if k_lines:
+            headers.append(_wrap_untrusted(tag, k_source, "\n".join(k_lines)))
 
     prefix_text = "\n\n".join(headers) + delta_open
     fixed_bytes = _byte_len(prefix_text) + _byte_len(delta_close)
 
-    # If core headers themselves exceeded max_bytes (extremely tiny custom cap), drop guidance and
-    # optional blocks, but keep the full security banner (rules and write scope), the role
-    # instructions, and the agenda block. When even that cannot fit, the check below fails before any call.
+    # Tiny cap: drop guidance and optional blocks but keep the security banner, plus roles, role text, and
+    # agenda unless this is a terse resume. If even that cannot fit, the check below fails before any call.
     if fixed_bytes >= max_bytes - max(48, min_delta_bytes):
-        compact_headers = [
-            f"ROUNDTABLE: {sid} | {participant}/{role} | {state['phase']}",
-            meeting_roles,
-            security_banner,
-            f"ROLE INSTRUCTIONS:\n{role_instructions}",
-        ]
-        if agenda_block:
-            compact_headers.append(agenda_block)
+        if terse_resume:
+            compact_headers = [
+                f"ROUNDTABLE: {sid} | {participant}/{role} | {state['phase']} | Framing unchanged.",
+                security_banner,
+            ]
+        else:
+            compact_headers = [
+                f"ROUNDTABLE: {sid} | {participant}/{role} | {state['phase']}",
+                meeting_roles,
+                security_banner,
+                f"ROLE INSTRUCTIONS:\n{role_instructions}",
+            ]
+            if agenda_block:
+                compact_headers.append(agenda_block)
         if blind_guidance:
             compact_headers.append(f"Blind round {rounds['current_round']}/{rounds['total_rounds']}.")
         rendered_task = append_task(compact_headers, "TASK: ")
+        if not terse_resume:
+            framing_hash = None  # guidance was dropped, so the next call resends full framing
         delivered_knowledge_seq = knowledge_cursor
         delivered_facts.clear()
         prefix_text = "\n\n".join(compact_headers) + delta_open
@@ -612,7 +679,8 @@ def build_participant_prompt(
         "nonce": nonce,
         "untrusted_tag": tag,
         "call_kind": "recovery" if is_recovery else ("first" if is_first_call else "resume"),
-        "instructed_role_context": instructed_role_context,
+        "framing_hash": framing_hash,
+        "terse_resume": terse_resume,
         "upper_seq": upper_seq,
         "delta_start_cursor": delta_start_cursor,
         "delivered_up_to_seq": delivered_up_to_seq,

@@ -60,6 +60,7 @@ from .constants import (
     redact_secrets_deep,
     require_participant,
     resolve_participants,
+    resolve_turn_effort,
     session_host,
     session_participants,
 )
@@ -553,7 +554,14 @@ def init_session(
     host_conversation_id: str | None = None,
     use_repo_config: bool = True,
     approval_mode: str | None = None,
+    knowledge: list[str] | None = None,
 ) -> dict[str, Any]:
+    # Validate seeded knowledge before anything touches disk so a bad fact never leaves a session behind.
+    seed_facts: list[str] = []
+    for fact in knowledge or []:
+        if not isinstance(fact, str) or not fact.strip():
+            raise ValueError("--knowledge: each fact must be non-empty text")
+        seed_facts.append(fact)
     repo_root = resolve_repo_root(repo)
     # Read-only preflight; a Windows permission problem that init can repair is fixed below.
     validate_configured_state_root(repo_root, preflight=True)
@@ -819,6 +827,10 @@ def init_session(
                 "completed_rounds": 0,
                 "ended_reason": None,
             }
+            # Seed before the review cycle opens so blind round 1 and the first review both see these facts.
+            seeded = _add_knowledge_entries(state, sid, seed_facts, "host", after_seq=int(committed["seq"]))
+            if seeded:
+                state["blind_rounds"]["round_barrier_k_seq"] = int(seeded[-1]["k_seq"])
             if eff_mode == "review":
                 _open_review_cycle(state, baseline["snapshot_id"])
             _save_state(sid, state)
@@ -842,6 +854,7 @@ def init_session(
         "review_base": eff_review_base,
         "review_base_commit": review_base_commit,
         "baseline_snapshot_id": baseline["snapshot_id"],
+        "knowledge_seeded": len(seeded),
         "phase": state["phase"],
         "status": state["status"],
         "repo_config_applied": resolved_cfg["repo_applied"],
@@ -2314,9 +2327,8 @@ def _apply_delivered_cursors(participant: dict[str, Any], delivery: dict[str, An
     ):
         cursor = max(cursor, seq)
     participant.update(cursor=cursor, knowledge_cursor=knowledge_cursor)
-    # Remember which role/phase instructions this native session has received so resumes can omit them.
-    # A delivery without full role text (or an older record) clears it, so the next call resends them.
-    participant["instructed_role_context"] = delivery.get("instructed_role_context")
+    # Record the framing this session now holds; a delivery without it clears the hash so the next call is full.
+    participant["framing_hash"] = delivery.get("framing_hash")
 
 
 def recover_session(session_id: str) -> dict[str, Any]:
@@ -2575,8 +2587,7 @@ def replace_participant_session(session_id: str, participant: str, reason: str) 
         p["native_session_id"] = None
         p["session_generation"] = old_gen + 1
         p["needs_recovery"] = True
-        # The replacement session has received no role instructions yet.
-        p["instructed_role_context"] = None
+        p["framing_hash"] = None
 
         committed = append_transcript_entry(
             session_id,
@@ -2675,7 +2686,9 @@ def update_summary(session_id: str, content: str, watermark_seq: int | None = No
         return {"summary_path": str(spath), "watermark_seq": wm}
 
 
-def add_knowledge(session_id: str, fact: str, source: str = "host") -> dict[str, Any]:
+def add_knowledge(session_id: str, fact: str | list[str], source: str = "host") -> dict[str, Any]:
+    """Add one fact or a batch of facts under a single lock; the return shape is the same for both."""
+    facts = [fact] if isinstance(fact, str) else list(fact)
     with session_lock(session_id):
         state = _load_state(session_id)
         _require_no_active_write_call(state)
@@ -2685,7 +2698,7 @@ def add_knowledge(session_id: str, fact: str, source: str = "host") -> dict[str,
             # The committed transcript can be ahead of state following a crash.
             transcript = read_transcript(session_id, ignore_corrupt_tail=True)
             after_seq = int(transcript[-1]["seq"]) if transcript else 0
-        added = _add_knowledge_entries(state, session_id, [fact], source, after_seq=after_seq)
+        added = _add_knowledge_entries(state, session_id, facts, source, after_seq=after_seq)
         if (
             added and rounds is not None and rounds["current_round"] == 1
             and not rounds["submitted"] and not rounds.get("barrier_locked") and not state.get("active_call")
@@ -2881,17 +2894,17 @@ def _build_handoff_for_invocation(
     if role == "implementer" and state.get("decision"):
         # Hand over every reviewer's findings from the latest cycle of this decision, not just the last record.
         last_cycle, last_cycle_records = latest_cycle_records_for_decision(state)
+        # The decision and cycle are carried once at the top level, so per-record copies drop them;
+        # verdict, severity, findings, and unverified_scope stay on every record.
+        envelope = ("ts", "decision_id", "decision_recorded_seq", "review_cycle")
         handoff: dict[str, Any] = {
             "decision": state["decision"],
             "work_root": work_root(state),
             "allowed_paths": (state.get("implementation") or {}).get("allowed_paths") or [],
-            "last_review": list(last_cycle_records),
+            "last_review": [{k: v for k, v in r.items() if k not in envelope} for r in last_cycle_records],
         }
         if last_cycle_records:
-            handoff["last_review_cycle"] = {
-                "review_cycle": last_cycle,
-                "verdicts": {r.get("reviewer"): r.get("verdict") for r in last_cycle_records},
-            }
+            handoff["last_review_cycle"] = {"review_cycle": last_cycle}
         return redact_secrets_deep(handoff)
     return None
 
@@ -3100,7 +3113,9 @@ def invoke_participant(
             )
 
             eff_model = model or (state.get("participant_models") or {}).get(participant)
-            eff_effort = effort or (state.get("participant_efforts") or {}).get(participant)
+            eff_effort = effort or (state.get("participant_efforts") or {}).get(participant) or resolve_turn_effort(
+                participant, state.get("profile"), role, prompt_pkg["call_kind"]
+            )
             if eff_model is not None:
                 eff_model = validate_model_name(participant, eff_model)
             if eff_effort is not None:
@@ -3160,7 +3175,7 @@ def invoke_participant(
                 "truncated_remaining": prompt_pkg["truncated_remaining"],
                 "single_entry_truncated": prompt_pkg["single_entry_truncated"],
                 "blind_filtered": bool(prompt_pkg.get("blind_filtered")),
-                "instructed_role_context": prompt_pkg.get("instructed_role_context"),
+                "framing_hash": prompt_pkg.get("framing_hash"),
                 "pre_turn_snapshot_id": pre_turn_snapshot["snapshot_id"] if pre_turn_snapshot else None,
             }
             _save_state(session_id, state)
@@ -3212,6 +3227,7 @@ def invoke_participant(
                 effort=eff_effort,
                 on_spawn=_record_pid,
                 on_event=_record_activity,
+                role=role,
             )
         except BaseException:
             elapsed = time.monotonic() - call_started
@@ -3231,8 +3247,7 @@ def invoke_participant(
                             prompt_bytes=prompt_pkg["prompt_bytes"],
                             token_report=None,
                             native_session_id=native_sid,
-                            is_retry=(retry_count > 0),
-                        )
+                            is_retry=(retry_count > 0),                        )
                     else:
                         _refund_reserved_attempt(st_cleanup, ac_cleanup)
                     _save_state(session_id, st_cleanup)
@@ -3266,8 +3281,7 @@ def invoke_participant(
                             prompt_bytes=prompt_pkg["prompt_bytes"],
                             token_report=result.get("usage"),
                             native_session_id=native_sid,
-                            is_retry=(retry_count > 0),
-                        )
+                            is_retry=(retry_count > 0),                        )
                     else:
                         _refund_reserved_attempt(trusted, trusted.get("active_call") or {})
                     trusted["active_call"] = None
@@ -3350,8 +3364,7 @@ def invoke_participant(
                         prompt_bytes=prompt_pkg["prompt_bytes"],
                         token_report=token_report,
                         native_session_id=extracted_sid,
-                        is_retry=(retry_count > 0),
-                    )
+                        is_retry=(retry_count > 0),                    )
                     if extracted_sid:
                         state["participants"][participant]["native_session_id"] = extracted_sid
                     state["active_call"] = None
@@ -3404,6 +3417,7 @@ def invoke_participant(
                         "elapsed_seconds": result["elapsed_seconds"],
                         "prompt_bytes": prompt_pkg["prompt_bytes"],
                         "call_kind": prompt_pkg["call_kind"],
+                        "effort": eff_effort,
                         "blind_round": reserved_blind_round,
                         "token_report": token_report,
                         "path_violations": path_violations,
@@ -3431,8 +3445,7 @@ def invoke_participant(
                     prompt_bytes=prompt_pkg["prompt_bytes"],
                     token_report=token_report,
                     native_session_id=extracted_sid,
-                    is_retry=(retry_count > 0),
-                )
+                    is_retry=(retry_count > 0),                )
 
                 _apply_speech_act_effects(session_id, state, committed)
                 state["active_call"] = None
@@ -3491,8 +3504,7 @@ def invoke_participant(
                     prompt_bytes=prompt_pkg["prompt_bytes"],
                     token_report=result.get("usage"),
                     native_session_id=failed_sid,
-                    is_retry=(retry_count > 0),
-                )
+                    is_retry=(retry_count > 0),                )
                 if failed_sid and err_type != "SESSION_NOT_FOUND":
                     p_state = state["participants"][participant]
                     p_state["native_session_id"] = failed_sid
@@ -3522,7 +3534,7 @@ def invoke_participant(
 
             if err_type == "SESSION_NOT_FOUND":
                 state["participants"][participant]["needs_recovery"] = True
-                state["participants"][participant]["instructed_role_context"] = None
+                state["participants"][participant]["framing_hash"] = None
             elif err_type in ("AUTH_EXPIRED", "QUOTA_EXCEEDED", "CLI_UNAVAILABLE"):
                 state["status"] = "paused"
                 state["halt_reason"] = f"{err_type} ({participant}): {err_msg}"
@@ -3858,7 +3870,12 @@ def step_session(
         st = get_status(session_id, compact_summary=True)
         invocation_res = {key: value for key, value in invocation_res.items() if key != "usage"}
         if isinstance(entry := invocation_res.get("entry"), dict):
-            invocation_res["entry"] = {key: value for key, value in entry.items() if key != "meta"}
+            invocation_res["entry"] = {
+                key: value for key, value in entry.items() if key not in ("meta", "effects", "session_generation")
+            }
+    if automatic_action is not None and isinstance(auto_entry := automatic_action.get("entry"), dict):
+        # meta is kept: callers read entry.meta.authorization_source for automatic approvals.
+        automatic_action = dict(automatic_action, entry={k: v for k, v in auto_entry.items() if k != "effects"})
 
     closing = None
     if st.get("recipe"):

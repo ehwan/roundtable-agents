@@ -71,7 +71,8 @@ class AgyAdapter(AgentAdapter):
     model_example = "gemini-4-neon-high"
     effort_description = (
         "Antigravity reasoning effort passed via `--effort <level>` "
-        "(low, medium, high, xhigh, or max). Unset uses Antigravity CLI default."
+        "(low, medium, high, xhigh, or max). Unset uses the profile/turn default tier, "
+        "then the Antigravity CLI default."
     )
     effort_example = "high"
     token_budget_max_description = "Optional cumulative reported token cap for Antigravity sub-CLI calls."

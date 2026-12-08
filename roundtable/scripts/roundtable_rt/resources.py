@@ -79,6 +79,22 @@ def load_schema_text() -> str:
     return json.dumps(parsed, indent=2) + "\n"
 
 
+def _strip_descriptions(node: Any) -> Any:
+    if isinstance(node, dict):
+        return {k: _strip_descriptions(v) for k, v in node.items() if k != "description"}
+    if isinstance(node, list):
+        return [_strip_descriptions(v) for v in node]
+    return node
+
+
+def load_delivery_schema_text(role: str | None = None) -> str:
+    """Compact, description-free speech-act schema for provider CLIs; non-reviewers get ``review: null``."""
+    parsed = _strip_descriptions(json.loads(load_schema_text()))
+    if role is not None and role != "reviewer":
+        parsed["properties"]["review"] = {"type": "null"}
+    return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+
+
 def load_manifest() -> dict[str, Any] | None:
     text = _read_bundled_text("manifest.json")
     if text is None:
@@ -88,9 +104,9 @@ def load_manifest() -> dict[str, Any] | None:
 
 
 @contextmanager
-def materialize_schema_file() -> Iterator[Path]:
-    """Write the bundled speech-act JSON schema to a private 0600 temp file and clean it up on exit."""
-    schema_bytes = load_schema_text().encode("utf-8")
+def materialize_schema_file(role: str | None = None) -> Iterator[Path]:
+    """Write the delivery speech-act JSON schema to a private 0600 temp file and clean it up on exit."""
+    schema_bytes = load_delivery_schema_text(role).encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(prefix="rt-schema-", suffix=".json", dir=private_temp_dir())
     tmp_path = Path(tmp_name)
     try:

@@ -54,7 +54,8 @@ class ClaudeAdapter(AgentAdapter):
     model_example = "claude-sonnet-4-6"
     effort_description = (
         "Claude Code thinking effort passed via `--effort <level>` "
-        "(low, medium, high, xhigh, or max). Unset uses Claude Code default."
+        "(low, medium, high, xhigh, or max). Unset uses the profile/turn default tier, "
+        "then the Claude Code default."
     )
     effort_example = "high"
     token_budget_max_description = "Optional cumulative reported token cap for Claude Code sub-CLI calls."
@@ -84,6 +85,11 @@ class ClaudeAdapter(AgentAdapter):
             "none",
             "--strict-mcp-config",
             "--disable-slash-commands",
+            # Load only trusted user settings (OAuth stays intact); repository project/local settings
+            # cannot add hooks, permissions, or ambient context. Never --bare: it disables OAuth.
+            "--setting-sources",
+            "user",
+            "--no-chrome",
         ]
         if ctx.mode == "read-only":
             cmd.extend(

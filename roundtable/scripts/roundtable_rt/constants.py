@@ -186,6 +186,21 @@ PROFILE_PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 
+# Effort used when neither invoke --effort nor effort.<cli> is set; a missing key keeps the CLI default.
+# Balanced and deep never lower implementer or reviewer effort.
+PROFILE_DEFAULT_EFFORT: dict[str, dict[str, str]] = {
+    "fast": {"discuss_opening": "low", "discuss_resume": "low", "implementer": "medium", "reviewer": "medium"},
+    "balanced": {"discuss_opening": "medium", "discuss_resume": "low"},
+    "deep": {},
+}
+
+
+def resolve_turn_effort(participant: str, profile: str | None, role: str, call_kind: str) -> str | None:
+    """Profile/turn default effort for ``participant``, or None to keep the CLI default."""
+    key = ("discuss_resume" if call_kind == "resume" else "discuss_opening") if role == "participant" else role
+    tier = PROFILE_DEFAULT_EFFORT.get(profile or "balanced", {}).get(key)
+    return tier if tier in EFFORT_LEVELS_BY_CLI.get(participant, ()) else None
+
 RECIPE_DEFINITIONS: dict[str, dict[str, Any]] = {
     "review": {
         "overrides": {

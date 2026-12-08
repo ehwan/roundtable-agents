@@ -185,19 +185,19 @@ class BlindDiscussionTests(HermeticUnitTestCase):
     def test_session_replacement_forgets_delivered_role_instructions(self) -> None:
         sid = self.start()["session_id"]
         state = self.state(sid)
-        state["participants"]["claude"]["instructed_role_context"] = "participant|discuss"
+        state["participants"]["claude"]["framing_hash"] = "stale"
         atomic_write_json(state_path(sid), state)
         replace_participant_session(sid, "claude", "Mock loss")
         claude = self.state(sid)["participants"]["claude"]
-        self.assertIsNone(claude["instructed_role_context"])
+        self.assertIsNone(claude["framing_hash"])
 
-        # The replacement's recovery call resends the full text; a delivery without it clears the record.
+        # The replacement's recovery call resends the full text; a delivery without a hash clears the record.
         package = self.prompt(sid, "claude")
         self.assertEqual(package["call_kind"], "recovery")
         self.assertIn(role_text_fixture("participant"), package["prompt"])
-        claude["instructed_role_context"] = "participant|discuss"
-        _apply_delivered_cursors(claude, {"delivered_up_to_seq": 0, "instructed_role_context": None}, 1)
-        self.assertIsNone(claude["instructed_role_context"])
+        claude["framing_hash"] = "stale"
+        _apply_delivered_cursors(claude, {"delivered_up_to_seq": 0, "framing_hash": None}, 1)
+        self.assertIsNone(claude["framing_hash"])
 
     def test_water_filling_and_recovery_fallback_preserve_contiguous_delivery(self) -> None:
         # The budget must keep the full headers (not the compact fallback) and still leave room to share,
